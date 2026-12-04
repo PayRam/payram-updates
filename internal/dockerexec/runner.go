@@ -2,6 +2,7 @@ package dockerexec
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -166,6 +167,60 @@ func (r *Runner) RunWithEnv(ctx context.Context, args []string, env []string) er
 
 	r.logf("Successfully executed docker command")
 	return nil
+}
+
+// ExecResult is what a program run inside a container answered.
+type ExecResult struct {
+	// ExitCode is the program's exit code (0 when it succeeded).
+	ExitCode int
+	Stdout   []byte
+	Stderr   []byte
+}
+
+// maxExecOutput caps what Exec keeps of each stream.
+const maxExecOutput = 64 * 1024
+
+// Exec runs argv inside a running container (`docker exec <container> argv...`)
+// and returns its exit code and output. A program that exits non-zero is not
+// an error: the caller decides what the code means. The error is for a
+// docker that could not be run at all. Nothing is passed in the environment
+// and the command line is logged as it is (argv must carry no secret).
+func (r *Runner) Exec(ctx context.Context, container string, argv ...string) (ExecResult, error) {
+	args := append([]string{"exec", container}, argv...)
+	r.logCommand(args)
+
+	cmd := exec.CommandContext(ctx, r.DockerBin, args...)
+	var stdout, stderr limitedBuffer
+	stdout.limit, stderr.limit = maxExecOutput, maxExecOutput
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	result := ExecResult{Stdout: stdout.buf, Stderr: stderr.buf}
+	if err == nil {
+		return result, nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		result.ExitCode = exitErr.ExitCode()
+		return result, nil
+	}
+	return result, fmt.Errorf("docker exec failed: %w", err)
+}
+
+// limitedBuffer keeps the first limit bytes written to it.
+type limitedBuffer struct {
+	buf   []byte
+	limit int
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if room := b.limit - len(b.buf); room > 0 {
+		if len(p) > room {
+			b.buf = append(b.buf, p[:room]...)
+		} else {
+			b.buf = append(b.buf, p...)
+		}
+	}
+	return len(p), nil
 }
 
 // Rename renames a container.

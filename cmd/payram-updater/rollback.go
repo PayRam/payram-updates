@@ -62,7 +62,8 @@ func beginContainerRollback(ctx context.Context, cfg *config.Config, targetVersi
 	}
 	name = container.ContainerName(name)
 
-	runtimeState, err := container.NewInspector(cfg.DockerBin, log.Default()).ExtractRuntimeState(ctx, name)
+	inspector := container.NewInspector(cfg.DockerBin, log.Default())
+	runtimeState, err := inspector.ExtractRuntimeState(ctx, name)
 	if err != nil {
 		return nil, fmt.Errorf("could not read PayRam's container, so nothing was changed: %w", err)
 	}
@@ -74,6 +75,21 @@ func beginContainerRollback(ctx context.Context, cfg *config.Config, targetVersi
 	if strings.HasSuffix(currentTag, "-arm64") && !strings.HasSuffix(tag, "-arm64") {
 		tag += "-arm64"
 	}
+
+	// A container that keeps its install key in a file is replaced by one
+	// without the key in its environment, unless the target is a release that
+	// only reads it from the environment: then the key is read from the file
+	// and handed over, so the older version starts with the key it sealed with.
+	inspector.CheckInstallKeyInFile(ctx, runtimeState)
+	if below, known := container.BelowKeysInFileVersion(tag); known && below && runtimeState.InstallKeyInFile {
+		key, err := inspector.ReadInstallKey(ctx, runtimeState)
+		if err != nil {
+			return nil, fmt.Errorf("nothing was changed: %w", err)
+		}
+		runtimeState.Env = withInstallKey(runtimeState.Env, key)
+		runtimeState.InstallKeyInFile = false
+	}
+	prepareFirst := container.RollsBackPastKeysInFile(currentTag, tag)
 
 	runner := &dockerexec.Runner{DockerBin: cfg.DockerBin, Logger: log.Default(), StopTimeoutSeconds: 60}
 	image := fmt.Sprintf("%s:%s", repo, tag)
@@ -102,6 +118,7 @@ func beginContainerRollback(ctx context.Context, cfg *config.Config, targetVersi
 	r := &containerRollback{
 		sw: &switchover.Switch{
 			Docker: runner,
+			Exec:   runner,
 			Record: cliRecorder{store: store},
 			// The older version gets as long as an update does to start.
 			Timing: switchover.Timing{HealthTimeout: time.Duration(cfg.HealthCheckTimeoutSeconds) * time.Second},
@@ -115,11 +132,26 @@ func beginContainerRollback(ctx context.Context, cfg *config.Config, targetVersi
 	if err == nil {
 		err = r.sw.CreateNext(ctx, job, spec)
 	}
+	if err == nil && prepareFirst {
+		// Last step before PayRam is stopped: it puts the secrets back in the
+		// older format and the database login the older version expects. A
+		// refusal leaves the newer version running as it is.
+		if prepErr := r.sw.PrepareRollback(ctx, name); prepErr != nil {
+			err = &rollbackPrepareError{err: prepErr}
+		}
+	}
 	if err == nil {
 		err = r.sw.Cutover(ctx, job, runtimeState.Image, container.FormatRestartPolicy(runtimeState.RestartPolicy))
 	}
 	if err == nil {
 		_, err = r.sw.WaitHealthy(ctx, name, alwaysUp{}, "")
+	}
+	var prepErr *rollbackPrepareError
+	if errors.As(err, &prepErr) {
+		if revertErr := r.Revert(ctx); revertErr != nil {
+			return nil, fmt.Errorf("%s: %v, and PayRam could not be put back to %s: %v", jobs.FailureRollbackPrepareRefused, prepErr.err, currentTag, revertErr)
+		}
+		return nil, fmt.Errorf("%s: PayRam could not be made ready to go back to %s: %v. Nothing was changed and PayRam keeps running %s. Restoring a database backup instead is a last resort and can make PayRam send a payout twice if one went out since that backup was taken: do not do it before talking to PayRam support", jobs.FailureRollbackPrepareRefused, tag, prepErr.err, currentTag)
 	}
 	if err != nil {
 		if revertErr := r.Revert(ctx); revertErr != nil {
@@ -182,4 +214,23 @@ func (r *containerRollback) finish(state jobs.JobState, code, cause, message str
 // daemon and the installer see an update in progress, not a dead one.
 func heartbeat(store *jobs.Store) func() {
 	return store.StartHeartbeat(20*time.Second, nil)
+}
+
+// rollbackPrepareError marks a failure of `payram prepare-rollback`, which
+// leaves PayRam on the newer version it ran (nothing was switched).
+type rollbackPrepareError struct{ err error }
+
+func (e *rollbackPrepareError) Error() string { return e.err.Error() }
+func (e *rollbackPrepareError) Unwrap() error { return e.err }
+
+// withInstallKey returns env with exactly one AES_KEY entry holding key.
+func withInstallKey(env []string, key string) []string {
+	out := make([]string, 0, len(env)+1)
+	for _, pair := range env {
+		if name, _, ok := strings.Cut(pair, "="); ok && name == container.InstallKeyEnv {
+			continue
+		}
+		out = append(out, pair)
+	}
+	return append(out, container.InstallKeyEnv+"="+key)
 }

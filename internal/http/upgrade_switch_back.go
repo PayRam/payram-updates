@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/payram/payram-updater/internal/backup"
+	"github.com/payram/payram-updater/internal/container"
 	"github.com/payram/payram-updater/internal/dbexec"
 	"github.com/payram/payram-updater/internal/jobs"
 	"github.com/payram/payram-updater/internal/recovery"
@@ -83,6 +84,42 @@ func (s *Server) makeDatabaseFitForSwitchBack(ctx context.Context, sw *switchove
 			target, reason, takenAt, from, err, target, left))
 	}
 	return false, false
+}
+
+// prepareOlderVersion runs `payram prepare-rollback` in the new version's
+// container before PayRam is switched back to a release older than v3.13.
+// Since v3.13 PayRam seals its secrets in a new format and the bundled
+// database wants a random password, neither of which the older release can
+// use; the command puts both back. It returns true when the switch back may
+// go ahead: nothing to prepare (the releases are on the same side of v3.13,
+// or the new version's container is not running, so it could not have
+// changed anything the older one reads), or the command succeeded. When it
+// refuses or fails, the older version is not started: the new version's
+// programs are started again, PayRam stays on the new version and the job
+// ends with ROLLBACK_PREPARE_REFUSED.
+func (s *Server) prepareOlderVersion(ctx context.Context, sw *switchover.Switch, job *jobs.Job, causeCode, reason string) bool {
+	from, target := versionNames(job)
+	state, err := sw.Docker.State(ctx, job.ContainerName)
+	if err != nil || !state.Exists {
+		return true
+	}
+	_, currentTag := container.SplitImage(state.Image)
+	_, olderTag := container.SplitImage(job.PreviousImage)
+	if !container.RollsBackPastKeysInFile(currentTag, olderTag) {
+		return true
+	}
+	if !state.Running {
+		s.jobStore.AppendLog(fmt.Sprintf("The new version's container is not running, so `payram prepare-rollback` cannot be run in it; switching back to %s without it", from))
+		return true
+	}
+	if err := sw.PrepareRollback(ctx, job.ContainerName); err != nil {
+		sw.LeaveFailedVersion(ctx, job, job.ContainerName)
+		s.finishFailed(job, jobs.FailureRollbackPrepareRefused, causeCode, fmt.Sprintf(
+			"The update to %s did not complete (%s), and PayRam could not be made ready to go back to %s: %v. %s cannot open the secrets or log in to the database the way the new version left them, so the updater did not switch back: PayRam was left on %s (container %s). Restoring the pre-update backup by hand is a last resort and can send a payout twice if one was sent since the backup was taken: do not do it before talking to PayRam support. The backup is kept at %s.",
+			target, reason, from, err, from, target, recovery.ShellQuote(job.ContainerName), backupPathOrUnknown(job.BackupPath)))
+		return false
+	}
+	return true
 }
 
 // versionNames are the versions a job's messages name.

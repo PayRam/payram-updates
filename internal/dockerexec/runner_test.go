@@ -477,3 +477,28 @@ func TestParseContainerState_SaysWhetherTheContainerEverStarted(t *testing.T) {
 		t.Fatal("an answer without the start time must be refused")
 	}
 }
+
+func TestExec_ReturnsExitCodeAndOutputWithoutTreatingNonZeroAsAnError(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "docker")
+	script := "#!/bin/sh\necho \"$@\" > " + filepath.Join(dir, "args") + "\necho '{\"status\":\"refused\"}'\necho oops >&2\nexit 2\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r := &Runner{DockerBin: bin}
+	result, err := r.Exec(context.Background(), "payram", "/payram", "prepare-rollback")
+	if err != nil {
+		t.Fatalf("a program's non-zero exit is not an error: %v", err)
+	}
+	if result.ExitCode != 2 || strings.TrimSpace(string(result.Stdout)) != `{"status":"refused"}` || strings.TrimSpace(string(result.Stderr)) != "oops" {
+		t.Errorf("result = %+v", result)
+	}
+	args, _ := os.ReadFile(filepath.Join(dir, "args"))
+	if strings.TrimSpace(string(args)) != "exec payram /payram prepare-rollback" {
+		t.Errorf("docker args = %q", args)
+	}
+
+	if _, err := (&Runner{DockerBin: filepath.Join(dir, "missing")}).Exec(context.Background(), "payram", "true"); err == nil {
+		t.Error("a docker that cannot be run is an error")
+	}
+}

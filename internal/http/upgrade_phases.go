@@ -144,6 +144,14 @@ func (s *Server) prepareHop(ctx context.Context, job *jobs.Job, containerName st
 	s.jobStore.AppendLog(fmt.Sprintf("Runtime state extracted: %d ports, %d mounts, %d env vars",
 		len(runtimeState.Ports), len(runtimeState.Mounts), len(runtimeState.Env)))
 
+	// A running container that keeps its install key in a file does not get
+	// the key in the new container's environment; one that does not (v3.12
+	// and older) keeps today's behaviour so the update still starts.
+	inspector.CheckInstallKeyInFile(ctx, runtimeState)
+	if runtimeState.InstallKeyInFile {
+		s.jobStore.AppendLog("The install key stays in PayRam's keys folder; it is not copied into the new container's environment")
+	}
+
 	tag := s.applyArchSuffix(job, runtimeState.ImageTag, baseVersionTag(baseTag), archSupport)
 
 	builder := container.NewDockerRunBuilder(logger.StdLogger())
@@ -263,6 +271,9 @@ func (s *Server) putPayramBack(ctx context.Context, sw *switchover.Switch, job *
 			neverStarted = notStarted
 		}
 		restored := job.DatabaseCheck == jobs.DatabaseCheckRestored
+		if changed && !s.prepareOlderVersion(ctx, sw, job, causeCode, reason) {
+			return
+		}
 		s.setProgress(job, jobs.JobStateVerifying, fmt.Sprintf("Putting PayRam %s back", from))
 		if err := sw.Restore(ctx, job); err != nil {
 			if restored {
@@ -370,6 +381,7 @@ func (s *Server) newSwitch() *switchover.Switch {
 		Timing:   s.switchTiming,
 		Programs: supervisorPrograms{s: s},
 		Database: switchDatabase{containers: s.containerBackupExec, restorer: s.backupManager},
+		Exec:     s.dockerRunner,
 	}
 	if s.switchWiring != nil {
 		s.switchWiring(sw)

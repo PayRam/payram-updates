@@ -278,6 +278,25 @@ var playbooks = map[string]Playbook{
 		PayRamState: PayRamUncertain,
 	},
 
+	jobs.FailureRollbackPrepareRefused: {
+		Code:        jobs.FailureRollbackPrepareRefused,
+		Severity:    SeverityManual,
+		Title:       "Going Back Needs Preparation That Failed",
+		UserMessage: "PayRam was left on the new version, which failed its checks, and it is running. Your payments have not been deleted. Since v3.13 PayRam keeps its secrets in a newer format and gives its database a random password. Before the older version can run, PayRam has to put both back (payram prepare-rollback). That step was refused or could not run, so the updater did not start the older version: it would not be able to open its secrets or reach its database. Restoring the pre-update backup by hand is only a last resort, and it can make PayRam send a payout twice if one went out since the backup. Contact PayRam support first.",
+		SSHSteps: numbered(
+			stepCheckHealth,
+			stepListContainers+". <container_name> is the new version, running; <previous_container> is the version that ran before, stopped.",
+			stepReadReason,
+			"See why the new version failed (read-only): docker logs --tail 300 <container_name>",
+			stepContactSupport,
+			"Do not start <previous_container> and do not restore a backup unless PayRam support asks you to: either could leave PayRam unable to open its secrets, or send a payout twice.",
+			stepKeepData,
+		),
+		DocsURL:     "https://docs.payram.com/recovery",
+		DataRisk:    DataRiskPossible,
+		PayRamState: PayRamUncertain,
+	},
+
 	jobs.FailureUpgradeDatabaseUnchecked: {
 		Code:        jobs.FailureUpgradeDatabaseUnchecked,
 		Severity:    SeverityManual,

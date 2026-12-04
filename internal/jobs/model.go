@@ -66,6 +66,11 @@ const (
 	// FailureRollbackFailed: the new version failed and switching back failed
 	// too. PayRam may be down; a person has to look.
 	FailureRollbackFailed = "ROLLBACK_FAILED"
+	// FailureRollbackPrepareRefused: the switch back to an older version than
+	// v3.13 needs `payram prepare-rollback` (secrets in the older format, the
+	// database login the older version expects) and it was refused or could
+	// not be run. PayRam was left on the new version, running.
+	FailureRollbackPrepareRefused = "ROLLBACK_PREPARE_REFUSED"
 	// FailureUpgradeInterrupted: the updater stopped in the middle of an
 	// update (restart, crash, reboot) and put PayRam back when it came up.
 	FailureUpgradeInterrupted = "UPGRADE_INTERRUPTED"

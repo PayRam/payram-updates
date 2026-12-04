@@ -1,0 +1,225 @@
+package container
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/payram/payram-updater/internal/manifest"
+)
+
+func keysState(env []string, mounts ...Mount) *RuntimeState {
+	return &RuntimeState{Name: "/payram", Image: "payramapp/payram:3.13.0", Env: env, Mounts: mounts}
+}
+
+var dataMount = Mount{Type: "bind", Source: "/home/me/.payraminfo", Destination: "/root/payram", RW: true}
+
+// fakeDockerExec writes a docker that answers `exec <c> test -f <path>` with
+// exitCode and `exec <c> cat <path>` with catOutput, and records its arguments.
+func fakeDockerExec(t *testing.T, testExit int, catOutput string) (bin, calls string) {
+	t.Helper()
+	dir := t.TempDir()
+	calls = filepath.Join(dir, "calls")
+	bin = filepath.Join(dir, "docker")
+	script := "#!/bin/sh\necho \"$@\" >> " + calls + "\n" +
+		"if [ \"$3\" = test ]; then exit " + itoa(testExit) + "; fi\n" +
+		"if [ \"$3\" = cat ]; then printf '%s\\n' '" + catOutput + "'; fi\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return bin, calls
+}
+
+func itoa(n int) string { return string(rune('0' + n)) }
+
+func TestKeysPaths_FollowPayramDataDir(t *testing.T) {
+	if got := KeysDir(nil); got != "/root/payram/keys" {
+		t.Errorf("default keys dir = %s", got)
+	}
+	env := []string{"PAYRAM_DATA_DIR=/srv/payram/"}
+	if got := KeysDir(env); got != "/srv/payram/keys" {
+		t.Errorf("keys dir = %s, want it taken from PAYRAM_DATA_DIR", got)
+	}
+	if got := InstallKeyMarkerPath(env); got != "/srv/payram/keys/.install-key-in-file" {
+		t.Errorf("marker = %s", got)
+	}
+	if got := InstallKeyPath(env); got != "/srv/payram/keys/install.key" {
+		t.Errorf("install key = %s", got)
+	}
+}
+
+func TestCheckInstallKeyInFile_MarkerPresentOnAMount(t *testing.T) {
+	bin, calls := fakeDockerExec(t, 0, "")
+	state := keysState([]string{"AES_KEY=k"}, dataMount)
+	NewInspector(bin, &mockLogger{}).CheckInstallKeyInFile(context.Background(), state)
+	if !state.InstallKeyInFile {
+		t.Fatal("a marker inside a mounted data directory means the key lives in a file")
+	}
+	got, _ := os.ReadFile(calls)
+	if strings.TrimSpace(string(got)) != "exec payram test -f /root/payram/keys/.install-key-in-file" {
+		t.Errorf("docker was called with %q", got)
+	}
+}
+
+func TestCheckInstallKeyInFile_MarkerMissingKeepsTheKeyInTheEnvironment(t *testing.T) {
+	bin, _ := fakeDockerExec(t, 1, "")
+	state := keysState([]string{"AES_KEY=k"}, dataMount)
+	state.InstallKeyInFile = true // a stale answer must be cleared
+	NewInspector(bin, &mockLogger{}).CheckInstallKeyInFile(context.Background(), state)
+	if state.InstallKeyInFile {
+		t.Fatal("no marker (a v3.12 container): the key must keep travelling in the environment")
+	}
+}
+
+func TestCheckInstallKeyInFile_KeysFolderOutsideEveryMountIsNotTrusted(t *testing.T) {
+	// A key file in the container's own writable layer is lost with the old
+	// container. The marker is there, but the update must not rely on it.
+	bin, calls := fakeDockerExec(t, 0, "")
+	state := keysState([]string{"AES_KEY=k"}, Mount{Type: "volume", Source: "pg", Destination: "/var/lib/payram"})
+	NewInspector(bin, &mockLogger{}).CheckInstallKeyInFile(context.Background(), state)
+	if state.InstallKeyInFile {
+		t.Fatal("keys that are not on a mount would be lost; the key must stay in the environment")
+	}
+	if _, err := os.Stat(calls); err == nil {
+		t.Error("nothing should be asked of the container when the folder cannot be trusted anyway")
+	}
+}
+
+func TestCheckInstallKeyInFile_DockerFailureIsNotAYes(t *testing.T) {
+	state := keysState(nil, dataMount)
+	NewInspector(filepath.Join(t.TempDir(), "no-such-docker"), &mockLogger{}).CheckInstallKeyInFile(context.Background(), state)
+	if state.InstallKeyInFile {
+		t.Fatal("when the marker cannot be checked the key stays in the environment")
+	}
+}
+
+func TestKeysOnMount(t *testing.T) {
+	cases := []struct {
+		name   string
+		mounts []Mount
+		want   bool
+	}{
+		{"data dir mounted", []Mount{dataMount}, true},
+		{"keys folder mounted on its own", []Mount{{Destination: "/root/payram/keys"}}, true},
+		{"a sibling of the data dir", []Mount{{Destination: "/root/payram2"}}, false},
+		{"only the database volume", []Mount{{Destination: "/var/lib/payram"}}, false},
+		{"root mount is not a data mount", []Mount{{Destination: "/"}}, false},
+		{"empty destination", []Mount{{Destination: ""}}, false},
+		{"no mounts", nil, false},
+	}
+	for _, tc := range cases {
+		if got := KeysOnMount(keysState(nil, tc.mounts...), "/root/payram/keys"); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestReadInstallKey_ReturnsTheKeyAndNeverPutsItInAnError(t *testing.T) {
+	bin, calls := fakeDockerExec(t, 0, "  s3cr3t-aes-key  ")
+	state := keysState(nil, dataMount)
+	key, err := NewInspector(bin, &mockLogger{}).ReadInstallKey(context.Background(), state)
+	if err != nil || key != "s3cr3t-aes-key" {
+		t.Fatalf("key = %q, err = %v", key, err)
+	}
+	got, _ := os.ReadFile(calls)
+	if strings.Contains(string(got), "s3cr3t") {
+		t.Error("the key must never be on a command line")
+	}
+
+	_, err = NewInspector(filepath.Join(t.TempDir(), "nope"), &mockLogger{}).ReadInstallKey(context.Background(), state)
+	if err == nil || strings.Contains(err.Error(), "s3cr3t") {
+		t.Errorf("a failed read must say so without any key text: %v", err)
+	}
+}
+
+func TestBuildContainerSpec_InstallKeyInFileIsNotPassedAsAnEnvironmentVariable(t *testing.T) {
+	m := &manifest.Manifest{Image: manifest.Image{Repo: "payramapp/payram"}}
+	for _, inFile := range []bool{false, true} {
+		state := keysState([]string{"AES_KEY=secret-aes", "POSTGRES_HOST=db.example.com", "POSTGRES_PASSWORD=ext-pw", "CUSTOM=1"}, dataMount)
+		state.InstallKeyInFile = inFile
+		spec, err := NewDockerRunBuilder(&mockLogger{}).BuildContainerSpec(state, m, "3.13.1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		hasEnv := func(prefix string) bool {
+			for _, e := range spec.Env {
+				if strings.HasPrefix(e, prefix) {
+					return true
+				}
+			}
+			return false
+		}
+		hasOption := func(opt string) bool {
+			for _, o := range spec.Options {
+				if o == opt {
+					return true
+				}
+			}
+			return false
+		}
+		if inFile {
+			if hasEnv("AES_KEY=") || hasOption("AES_KEY") {
+				t.Errorf("AES_KEY must not reach the new container when its key is in a file: %v %v", spec.Options, spec.Env)
+			}
+		} else if !hasEnv("AES_KEY=secret-aes") || !hasOption("AES_KEY") {
+			t.Errorf("without the marker the key keeps travelling exactly as today: %v %v", spec.Options, spec.Env)
+		}
+		// Everything else, an external database's password included, is untouched.
+		if !hasEnv("POSTGRES_PASSWORD=ext-pw") || !hasEnv("CUSTOM=1") {
+			t.Errorf("other variables must be carried over unchanged: %v", spec.Env)
+		}
+		for _, o := range spec.Options {
+			if strings.Contains(o, "secret-aes") {
+				t.Errorf("a secret value in the create arguments: %q", o)
+			}
+		}
+	}
+}
+
+func TestBelowKeysInFileVersion(t *testing.T) {
+	cases := []struct {
+		tag          string
+		below, known bool
+	}{
+		{"3.12.0", true, true},
+		{"3.12.9-arm64", true, true},
+		{"v3.12.0", true, true},
+		{"2.0.0", true, true},
+		{"3.13.0", false, true},
+		{"3.13.0-rc1", false, true},
+		{"3.13.2-arm64", false, true},
+		{"3.14.0", false, true},
+		{"4.0.0", false, true},
+		{"develop", false, false},
+		{"sha-abc123", false, false},
+		{"", false, false},
+	}
+	for _, tc := range cases {
+		below, known := BelowKeysInFileVersion(tc.tag)
+		if below != tc.below || known != tc.known {
+			t.Errorf("%q: got below=%v known=%v, want %v/%v", tc.tag, below, known, tc.below, tc.known)
+		}
+	}
+}
+
+func TestRollsBackPastKeysInFile(t *testing.T) {
+	cases := []struct {
+		current, target string
+		want            bool
+	}{
+		{"3.13.0", "3.12.0", true},
+		{"3.14.1-arm64", "3.12.4-arm64", true},
+		{"3.13.0", "3.13.1", false},
+		{"3.12.0", "3.11.0", false}, // never had keys in files: nothing to undo
+		{"3.12.0", "3.13.0", false}, // a forward update
+		{"develop", "3.12.0", false},
+		{"3.13.0", "develop", false},
+	}
+	for _, tc := range cases {
+		if got := RollsBackPastKeysInFile(tc.current, tc.target); got != tc.want {
+			t.Errorf("%s -> %s: got %v, want %v", tc.current, tc.target, got, tc.want)
+		}
+	}
+}

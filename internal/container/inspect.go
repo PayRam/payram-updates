@@ -55,6 +55,13 @@ type RuntimeState struct {
 	// AutoRemove is HostConfig.AutoRemove (`docker run --rm`): Docker deletes
 	// the container as soon as it stops.
 	AutoRemove bool
+
+	// InstallKeyInFile says the running container keeps its install key in a
+	// file on a persistent mount (see CheckInstallKeyInFile), so a container
+	// made from it does not need the key in its environment. Set by
+	// CheckInstallKeyInFile, never by ExtractRuntimeState: false means "not
+	// known to be", and the key keeps travelling in the environment.
+	InstallKeyInFile bool
 }
 
 // PortMapping represents a port mapping from host to container.

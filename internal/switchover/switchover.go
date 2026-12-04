@@ -104,6 +104,10 @@ type Switch struct {
 	// Database reaches PayRam's database for CheckDatabase and
 	// RestoreDatabase. Nil: the database cannot be checked.
 	Database Database
+	// Exec runs `payram prepare-rollback` in the container that is replaced
+	// by an older release (PrepareRollback). Nil: it cannot be run, and a
+	// rollback past v3.13 is refused.
+	Exec Executor
 }
 
 // StepError is a failed switch step. Code is the step's failure code

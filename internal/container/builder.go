@@ -241,6 +241,13 @@ func (b *DockerRunBuilder) BuildContainerSpec(
 		if !hasValue || key == "" {
 			continue
 		}
+		if key == InstallKeyEnv && runtimeState.InstallKeyInFile {
+			// The running container keeps the key in a file on a mount the
+			// new container gets too. Leaving it out keeps it out of the
+			// new container's `docker inspect` and process environments.
+			b.logger.Printf("Not passing %s to the new container: it reads the install key from %s", InstallKeyEnv, InstallKeyPath(runtimeState.Env))
+			continue
+		}
 		if dockerCommandReads(key) {
 			// Set in docker's environment, it would change how docker
 			// itself runs (which daemon, config or proxy it uses).

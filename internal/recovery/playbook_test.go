@@ -270,6 +270,7 @@ func TestPlaybookClassification(t *testing.T) {
 		{jobs.FailureUpgradeRolledBackRestored, PayRamRestored, SeverityInfo, DataRiskPossible},
 		{jobs.FailureUpgradeMoneyMoved, PayRamUncertain, SeverityManual, DataRiskPossible},
 		{jobs.FailureUpgradeDatabaseUnchecked, PayRamUncertain, SeverityManual, DataRiskPossible},
+		{jobs.FailureRollbackPrepareRefused, PayRamUncertain, SeverityManual, DataRiskPossible},
 		{jobs.FailureUpgradeRestoreFailed, PayRamUncertain, SeverityManual, DataRiskPossible},
 		{jobs.FailureUpgradeRestoreDeclined, PayRamUncertain, SeverityManual, DataRiskPossible},
 		{"DATABASE_READ_FAILED", PayRamUnchanged, SeverityRetryable, DataRiskNone},
