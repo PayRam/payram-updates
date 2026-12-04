@@ -51,6 +51,24 @@ CREATE SCHEMA public;
 GRANT USAGE ON SCHEMA public TO PUBLIC;
 `
 
+// restorePreambleFor is restorePreamble for the login the restore runs with.
+// A peer login is the postgres superuser, whose tables would belong to
+// postgres and be out of PayRam's reach: the transaction therefore runs as
+// the database's own user (SET LOCAL ROLE), so every table, sequence and
+// schema is created with the owner PayRam expects, exactly as when the
+// restore connects as that user.
+func restorePreambleFor(db DBContext) string {
+	if db.Access != AccessPeer || db.Creds.Username == "" || db.Creds.Username == peerUser {
+		return restorePreamble
+	}
+	return strings.Replace(restorePreamble, "BEGIN;\n", "BEGIN;\nSET LOCAL ROLE "+quoteIdentifier(db.Creds.Username)+";\n", 1)
+}
+
+// quoteIdentifier quotes a PostgreSQL identifier.
+func quoteIdentifier(name string) string {
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
+}
+
 // restoreEpilogue is sent only after the whole backup was streamed without
 // an error. The check inside the transaction refuses a backup that restored
 // nothing, and COMMIT is the only commit in the stream: if the stream stops
@@ -181,7 +199,12 @@ func TruncateOutput(out []byte) string {
 }
 
 // connArgs are the connection flags shared by psql, pg_dump and pg_isready.
+// A peer login names no host (the local socket) and no user (the operating
+// system user is the database user).
 func connArgs(db DBContext) []string {
+	if db.Access == AccessPeer {
+		return []string{"-p", db.Creds.Port, "-d", db.Creds.Database}
+	}
 	return []string{
 		"-h", db.Creds.Host,
 		"-p", db.Creds.Port,
@@ -570,7 +593,7 @@ func restoreFromFile(ctx context.Context, tc toolCommander, db DBContext, inFile
 // written only after the backup was streamed completely; commitSent says
 // whether it was.
 func writeRestoreStream(ctx context.Context, tc toolCommander, db DBContext, src *os.File, format string, w io.Writer) (commitSent bool, err error) {
-	if _, err := io.WriteString(w, restorePreamble); err != nil {
+	if _, err := io.WriteString(w, restorePreambleFor(db)); err != nil {
 		return false, err
 	}
 	switch format {

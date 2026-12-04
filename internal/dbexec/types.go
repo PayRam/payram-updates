@@ -72,9 +72,36 @@ func (c *DBCreds) Validate() error {
 	return nil
 }
 
+// DBAccess is how a client tool inside the PayRam container logs in to the
+// bundled database.
+type DBAccess string
+
+const (
+	// AccessAuto (the zero value) lets DockerPGExecutor choose: the peer
+	// login when it works, otherwise the configured password.
+	AccessAuto DBAccess = ""
+	// AccessPassword connects over TCP as the configured user with the
+	// configured password, the way every release up to v3.12 was reached.
+	AccessPassword DBAccess = "password"
+	// AccessPeer runs the tool as the container's postgres operating-system
+	// user and connects over the local socket: PostgreSQL trusts the OS user
+	// (peer authentication), so no password is read, sent or stored. From
+	// v3.13 the database password is random and lives in a file only the
+	// application can read; this is the one login that needs none.
+	AccessPeer DBAccess = "peer"
+)
+
+// peerUser is the operating-system (and database superuser) account the
+// bundled PostgreSQL runs as.
+const peerUser = "postgres"
+
 // DBContext contains all information needed to execute database operations.
 type DBContext struct {
-	Mode          DBMode
+	Mode DBMode
+	// Access says how the tools log in to a bundled database. Left at
+	// AccessAuto, DockerPGExecutor probes for AccessPeer and falls back to
+	// the configured password; an external database always uses the password.
+	Access        DBAccess
 	Creds         DBCreds
 	CredSource    CredentialSource
 	ContainerName string // set only for in_container mode

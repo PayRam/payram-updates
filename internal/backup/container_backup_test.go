@@ -69,11 +69,35 @@ func TestExecuteBackup_BundledDBWritesCompressedVerifiedPrivateDump(t *testing.T
 	if dump.Name != "docker" || !cmdHasArg(dump, "-Fc") || !cmdHasArg(dump, "payram") {
 		t.Errorf("expected docker exec pg_dump -Fc, got %s %v", dump.Name, dump.Args)
 	}
-	if !cmdHasArg(dump, "PGPASSWORD") || !cmdHasEnv(dump, "PGPASSWORD=s3cret-pw") {
-		t.Errorf("PGPASSWORD must be passed by name with the value in the environment: %v", dump.Args)
+	// The bundled database is reached as the container's postgres user over
+	// its local socket: no password is passed at all (v3.13 has none to pass).
+	if !cmdHasArg(dump, "-u") || !cmdHasArg(dump, "postgres") || cmdHasArg(dump, "PGPASSWORD") || cmdHasEnv(dump, "PGPASSWORD=s3cret-pw") {
+		t.Errorf("a bundled dump must run as the postgres user without a password: %v", dump.Args)
 	}
 	if len(runner.callsOf("pg_restore --list")) != 1 {
 		t.Errorf("the backup must be verified with pg_restore --list: %v", runner.steps())
+	}
+	runner.assertNoSecretInArgs(t, "s3cret-pw")
+}
+
+// A container whose PostgreSQL refuses the postgres OS user on the local
+// socket is still backed up the way every release before v3.13 was.
+func TestExecuteBackup_BundledDBFallsBackToThePasswordLogin(t *testing.T) {
+	runner := &fakeRunner{handle: postgresTools(func(step string, cmd dbexec.Command, stdin []byte, stdout io.Writer) (bool, []byte, error) {
+		if cmdHasArg(cmd, "-u") {
+			return true, []byte(`psql: error: FATAL:  Peer authentication failed for user "postgres"`), &mockError{msg: "exit status 2"}
+		}
+		return false, nil, nil
+	})}
+	e := newTestContainerBackupExecutor(t, dockerAnswers("localhost", true, true), runner)
+
+	result := e.ExecuteBackup(context.Background(), "payram", BackupMeta{FromVersion: "3.12.0", TargetVersion: "3.13.0"})
+	if !result.Success {
+		t.Fatalf("backup failed: %s %s", result.FailureCode, result.ErrorMessage)
+	}
+	dump := runner.callsOf("pg_dump")[0].Cmd
+	if cmdHasArg(dump, "-u") || !cmdHasArg(dump, "PGPASSWORD") || !cmdHasEnv(dump, "PGPASSWORD=s3cret-pw") {
+		t.Errorf("expected the old password login: %v", dump.Args)
 	}
 	runner.assertNoSecretInArgs(t, "s3cret-pw")
 }
@@ -174,8 +198,8 @@ func TestCheckBackupReady_HealthySetupChangesNothing(t *testing.T) {
 			t.Errorf("readiness may only ask for versions and SELECT 1, ran %q", step)
 		}
 	}
-	if len(runner.callsOf("psql ping")) != 1 {
-		t.Errorf("expected one SELECT 1, got %v", runner.steps())
+	if len(runner.callsOf("psql ping")) < 1 {
+		t.Errorf("expected a SELECT 1, got %v", runner.steps())
 	}
 	if _, err := os.Stat(e.BackupDir); !os.IsNotExist(err) {
 		t.Error("the readiness check must not create the backup directory")

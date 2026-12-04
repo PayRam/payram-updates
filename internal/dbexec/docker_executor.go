@@ -3,6 +3,7 @@ package dbexec
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -43,12 +44,22 @@ func (e *DockerPGExecutor) checkTarget(db DBContext) error {
 	return nil
 }
 
-// toolCommand builds `docker exec [-i] [-e PGPASSWORD] <container> <tool> ...`.
-// The password travels in the docker client's environment, never in argv.
+// toolCommand builds the docker exec invocation of one client tool:
+//   - AccessPeer: `docker exec [-i] -u postgres <container> <tool> ...`. The
+//     tool runs as the postgres OS user and reaches the database over the
+//     local socket; no password exists anywhere in the command or its
+//     environment.
+//   - otherwise: `docker exec [-i] [-e PGPASSWORD] <container> <tool> ...`.
+//     The password travels in the docker client's environment, never in argv.
 func (e *DockerPGExecutor) toolCommand(db DBContext, tool string, withStdin bool, args ...string) Command {
 	argv := []string{"exec"}
 	if withStdin {
 		argv = append(argv, "-i")
+	}
+	if db.Access == AccessPeer {
+		argv = append(argv, "-u", peerUser, db.ContainerName, tool)
+		argv = append(argv, args...)
+		return Command{Name: e.dockerBin(), Args: argv, Env: ClientEnv("", "")}
 	}
 	if db.Creds.Password != "" {
 		argv = append(argv, "-e", "PGPASSWORD")
@@ -56,6 +67,40 @@ func (e *DockerPGExecutor) toolCommand(db DBContext, tool string, withStdin bool
 	argv = append(argv, db.ContainerName, tool)
 	argv = append(argv, args...)
 	return Command{Name: e.dockerBin(), Args: argv, Env: ClientEnv(db.Creds.Password, "")}
+}
+
+// withAccess settles how the tools log in to the bundled database, once per
+// operation, and returns db with Access set. A caller that set Access keeps
+// it. Otherwise the peer login is tried first (SELECT 1 as the postgres OS
+// user over the local socket): it works on v3.13 and later, where the
+// database password is random and kept in a file, and on every earlier
+// container whose PostgreSQL accepts local connections from its own OS user
+// (trust or peer). Only when it does not work (no postgres user, no local
+// socket) does the configured password login stay in use, so a container
+// from before v3.13 is still backed up the way it always was.
+//
+// The answer is not remembered between operations: a container name can be
+// recreated with another version while the updater runs.
+func (e *DockerPGExecutor) withAccess(ctx context.Context, db DBContext) DBContext {
+	if db.Mode != DBModeInContainer || db.ContainerName == "" || db.Access != AccessAuto {
+		return db
+	}
+	peer := db
+	peer.Access = AccessPeer
+	out, err := runQuery(ctx, e, peer, "SELECT 1")
+	if err == nil && strings.TrimSpace(out) == "1" {
+		e.logger().Printf("Database login: the postgres user over the container's local socket (no password)")
+		return peer
+	}
+	e.logger().Printf("Database login: the local socket login did not work (%s); using the configured user and password", describeProbeFailure(err))
+	return db
+}
+
+func describeProbeFailure(err error) string {
+	if err == nil {
+		return "unexpected answer"
+	}
+	return TruncateOutput([]byte(messageOf(err)))
 }
 
 func (e *DockerPGExecutor) where(db DBContext) string {
@@ -85,7 +130,7 @@ func (e *DockerPGExecutor) dockerBin() string {
 
 // Dump implements PGExecutor.
 func (e *DockerPGExecutor) Dump(ctx context.Context, db DBContext, outFile string, format string) error {
-	return dumpToFile(ctx, e, db, outFile, format)
+	return dumpToFile(ctx, e, e.withAccess(ctx, db), outFile, format)
 }
 
 // VerifyDumpFile implements PGExecutor.
@@ -98,27 +143,27 @@ func (e *DockerPGExecutor) VerifyDumpFile(ctx context.Context, db DBContext, fil
 
 // Restore implements PGExecutor.
 func (e *DockerPGExecutor) Restore(ctx context.Context, db DBContext, inFile string, format string) error {
-	return restoreFromFile(ctx, e, db, inFile, format)
+	return restoreFromFile(ctx, e, e.withAccess(ctx, db), inFile, format)
 }
 
 // DescribeDatabase implements PGExecutor.
 func (e *DockerPGExecutor) DescribeDatabase(ctx context.Context, db DBContext) (DatabaseSummary, error) {
-	return describeDatabase(ctx, e, db)
+	return describeDatabase(ctx, e, e.withAccess(ctx, db))
 }
 
 // CheckTools implements PGExecutor.
 func (e *DockerPGExecutor) CheckTools(ctx context.Context, db DBContext) error {
-	return checkTools(ctx, e, db)
+	return checkTools(ctx, e, e.withAccess(ctx, db))
 }
 
 // Query implements PGExecutor.
 func (e *DockerPGExecutor) Query(ctx context.Context, db DBContext, queries ...string) (string, error) {
-	return readOnlyQuery(ctx, e, db, queries...)
+	return readOnlyQuery(ctx, e, e.withAccess(ctx, db), queries...)
 }
 
 // Ping implements PGExecutor.
 func (e *DockerPGExecutor) Ping(ctx context.Context, db DBContext) error {
-	return ping(ctx, e, db)
+	return ping(ctx, e, e.withAccess(ctx, db))
 }
 
 // WaitReady implements PGExecutor.

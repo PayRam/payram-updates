@@ -126,9 +126,13 @@ func hasEnv(cmd Command, kv string) bool {
 	return false
 }
 
+// containerDB is a bundled database reached with the configured password (the
+// way containers up to v3.12 are); peerDB is the same database over the
+// postgres user's local socket.
 func containerDB() DBContext {
 	return DBContext{
 		Mode:          DBModeInContainer,
+		Access:        AccessPassword,
 		ContainerName: "payram",
 		Creds: DBCreds{
 			Host: "localhost", Port: "5432", Database: "payramdb", Username: "payram", Password: "s3cret-pw",
