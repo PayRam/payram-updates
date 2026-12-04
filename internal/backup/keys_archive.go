@@ -23,7 +23,7 @@ const KeysArchiveSuffix = ".keys.tar"
 
 // KeysBackupWarning is what the dashboard's backup card shows next to a
 // backup that has a keys archive. It is plain text, one paragraph.
-const KeysBackupWarning = "This backup has two files. The .dump holds your payment data; the .keys.tar next to it holds PayRam's keys: the install key that opens every sealed secret and, from v3.13, the wallet key that opens your hot-wallet private keys. The database cannot be read without them. Keep both files together, but not in the same place the server's disk is stored: anyone who gets both can open your hot wallets. Restoring a backup restores both."
+const KeysBackupWarning = "This backup is two files: the database dump (.dump) and a keys archive (.keys.tar) next to it. The keys archive holds PayRam's install key and, from v3.13, the wallet key. The database cannot be opened without it, and anyone who has both files can open your hot wallets. Keep both, store them apart from each other, and never send the keys archive to anyone you do not trust, support included. Restoring a backup restores both."
 
 // ErrNoKeysFolder means the container has no keys folder (PayRam v3.12 and
 // older keep their key in the environment), so there is nothing to archive.

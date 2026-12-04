@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/payram/payram-updater/internal/dockerexec"
 )
@@ -15,6 +16,12 @@ import (
 type Executor interface {
 	Exec(ctx context.Context, container string, argv ...string) (dockerexec.ExecResult, error)
 }
+
+// prepareRollbackTimeout bounds the command. It re-seals every secret in the
+// database, which takes seconds; a command that has not answered in this long
+// is stuck (an image without the command would start the server instead), and
+// a rollback must not wait on it forever.
+var prepareRollbackTimeout = 10 * time.Minute
 
 // prepareRollbackExitRefused is the exit code with which `payram
 // prepare-rollback` says it could not make the database fit the older
@@ -48,9 +55,14 @@ func (w *Switch) PrepareRollback(ctx context.Context, container string) error {
 	if w.Exec == nil {
 		return errors.New("the updater cannot run commands inside PayRam's container")
 	}
+	ctx, cancel := context.WithTimeout(ctx, prepareRollbackTimeout)
+	defer cancel()
 	w.logf("Preparing %s for the older version: payram prepare-rollback (re-seals secrets in the older format and puts the database login back)", container)
 	result, err := w.Exec.Exec(ctx, container, "/payram", "prepare-rollback")
 	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return fmt.Errorf("payram prepare-rollback did not finish within %s in %s", prepareRollbackTimeout, container)
+		}
 		return fmt.Errorf("payram prepare-rollback could not be run in %s: %s", container, shortError(err))
 	}
 	answer := describePrepareAnswer(result)

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/payram/payram-updater/internal/dockerexec"
 )
@@ -78,5 +79,24 @@ func TestPrepareRollback_AnswerNeverShowsASecret(t *testing.T) {
 	err := w.PrepareRollback(context.Background(), "payram")
 	if err == nil || strings.Contains(err.Error(), "topsecretvalue") {
 		t.Fatalf("a secret reached the error: %v", err)
+	}
+}
+
+type blockingExec struct{}
+
+func (blockingExec) Exec(ctx context.Context, container string, argv ...string) (dockerexec.ExecResult, error) {
+	<-ctx.Done()
+	return dockerexec.ExecResult{}, ctx.Err()
+}
+
+func TestPrepareRollback_StuckCommandIsAFailureNotAHang(t *testing.T) {
+	old := prepareRollbackTimeout
+	prepareRollbackTimeout = 30 * time.Millisecond
+	defer func() { prepareRollbackTimeout = old }()
+
+	w := &Switch{Record: &memoryRecorder{}, Exec: blockingExec{}}
+	err := w.PrepareRollback(context.Background(), "payram")
+	if err == nil || !strings.Contains(err.Error(), "did not finish") {
+		t.Fatalf("err = %v", err)
 	}
 }
