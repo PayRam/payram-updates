@@ -1,6 +1,8 @@
 package backup
 
 import (
+	"archive/tar"
+	"bytes"
 	"context"
 	"io"
 	"path/filepath"
@@ -100,7 +102,7 @@ func cmdHasEnv(cmd dbexec.Command, kv string) bool {
 func stepOf(cmd dbexec.Command) string {
 	args := strings.Join(cmd.Args, " ")
 	tool := filepath.Base(cmd.Name)
-	for _, t := range []string{"supervisorctl", "pg_dump", "pg_restore", "psql", "pg_isready"} {
+	for _, t := range []string{"supervisorctl", "pg_dump", "pg_restore", "psql", "pg_isready", "tar", "test"} {
 		if cmdHasArg(cmd, t) {
 			tool = t
 		}
@@ -109,6 +111,13 @@ func stepOf(cmd dbexec.Command) string {
 		return tool + " --version"
 	}
 	switch tool {
+	case "tar":
+		if cmdHasArg(cmd, "-cf") {
+			return "tar keys create"
+		}
+		return "tar keys extract"
+	case "test":
+		return "test keys folder"
 	case "supervisorctl":
 		for _, verb := range []string{"status", "stop", "start"} {
 			if cmdHasArg(cmd, verb) {
@@ -144,6 +153,10 @@ func postgresTools(override func(step string, cmd dbexec.Command, stdin []byte, 
 			}
 		}
 		switch step {
+		case "test keys folder", "tar keys create", "tar keys extract":
+			// A container without a keys folder (v3.12 and older): unless a
+			// test says otherwise (withKeysFolder), `test -d` fails.
+			return []byte("no keys folder"), &mockError{msg: "exit status 1"}
 		case "supervisorctl status":
 			io.WriteString(stdout, "payram-core                      RUNNING   pid 10, uptime 1:00:00\n"+
 				"payram-eth-listener              RUNNING   pid 11, uptime 1:00:00\n"+
@@ -165,5 +178,60 @@ func postgresTools(override func(step string, cmd dbexec.Command, stdin []byte, 
 			}
 		}
 		return nil, nil
+	}
+}
+
+// keysTar is a keys folder as tar writes it: keys/ with an install key, a
+// marker and a wallet key.
+func keysTar(t *testing.T) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	w := tar.NewWriter(&buf)
+	for _, f := range []struct {
+		name, body string
+		mode       int64
+		dir        bool
+	}{
+		{"keys/", "", 0o750, true},
+		{"keys/install.key", "install-key-secret", 0o440, false},
+		{"keys/.install-key-in-file", "", 0o644, false},
+		{"keys/wallet.key", "wallet-key-secret", 0o400, false},
+	} {
+		h := &tar.Header{Name: f.name, Mode: f.mode, Size: int64(len(f.body)), Typeflag: tar.TypeReg}
+		if f.dir {
+			h.Typeflag = tar.TypeDir
+		}
+		if err := w.WriteHeader(h); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(f.body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// withKeysFolder makes the container of a fake runner a v3.13 one: it has a
+// keys folder, which tar writes out and reads back. extracted receives what a
+// restore sent to tar.
+func withKeysFolder(t *testing.T, inner func(dbexec.Command, []byte, io.Writer) ([]byte, error), extracted *[]byte) func(dbexec.Command, []byte, io.Writer) ([]byte, error) {
+	archive := keysTar(t)
+	return func(cmd dbexec.Command, stdin []byte, stdout io.Writer) ([]byte, error) {
+		switch stepOf(cmd) {
+		case "test keys folder":
+			return nil, nil
+		case "tar keys create":
+			stdout.Write(archive)
+			return nil, nil
+		case "tar keys extract":
+			if extracted != nil {
+				*extracted = append([]byte(nil), stdin...)
+			}
+			return nil, nil
+		}
+		return inner(cmd, stdin, stdout)
 	}
 }

@@ -326,7 +326,7 @@ func dumpToFile(ctx context.Context, tc toolCommander, db DBContext, outFile, fo
 	if err := os.Rename(partial, absOut); err != nil {
 		return fail(&DBError{Code: ErrCodeBackupFailed, Message: "could not move the finished backup into place", Err: err})
 	}
-	if err := syncDir(filepath.Dir(absOut)); err != nil {
+	if err := SyncDir(filepath.Dir(absOut)); err != nil {
 		os.Remove(absOut)
 		return &DBError{Code: ErrCodeBackupFailed, Message: "could not write the backup directory to disk", Err: err}
 	}
@@ -334,9 +334,9 @@ func dumpToFile(ctx context.Context, tc toolCommander, db DBContext, outFile, fo
 	return nil
 }
 
-// syncDir flushes a directory entry (a rename) to disk. Filesystems that do
+// SyncDir flushes a directory entry (a rename) to disk. Filesystems that do
 // not support syncing a directory are accepted as they are.
-func syncDir(dir string) error {
+func SyncDir(dir string) error {
 	d, err := os.Open(dir)
 	if err != nil {
 		return err

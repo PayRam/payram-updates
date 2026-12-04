@@ -32,6 +32,11 @@ type BackupInfo struct {
 	Database      string    `json:"database"`
 	Host          string    `json:"host"`
 	Port          int       `json:"port"`
+	// KeysFile is the archive of PayRam's keys folder that belongs to this
+	// backup, "" when there is none. KeysWarning is the dashboard backup
+	// card's text for it.
+	KeysFile    string `json:"keysFile,omitempty"`
+	KeysWarning string `json:"keysWarning,omitempty"`
 }
 
 // BackupListItem contains metadata for a backup file discovered from filesystem.
@@ -43,6 +48,10 @@ type BackupListItem struct {
 	ToVersion   string `json:"toVersion"`   // Parsed or "unknown"
 	CreatedAt   string `json:"createdAt"`   // RFC3339 if parseable, else empty
 	SizeBytes   int64  `json:"sizeBytes"`
+	// KeysFile is the keys archive stored next to the backup ("" when none);
+	// KeysWarning is the dashboard backup card's text for it.
+	KeysFile    string `json:"keysFile,omitempty"`
+	KeysWarning string `json:"keysWarning,omitempty"`
 }
 
 // HasUpgradeVersions reports whether the backup records the versions of an
@@ -278,6 +287,11 @@ func (m *Manager) CreateBackup(ctx context.Context, meta BackupMeta) (*BackupInf
 	if err := pgExec.Dump(ctx, dbCtx, backupPath, "dump"); err != nil {
 		return nil, err
 	}
+	keys, err := m.backUpKeys(ctx, dbCtx, backupPath)
+	if err != nil {
+		os.Remove(backupPath)
+		return nil, err
+	}
 
 	// Persist credentials if this is a local database
 	// Only persist after successful backup, and only for localhost/127.0.0.1
@@ -308,7 +322,7 @@ func (m *Manager) CreateBackup(ctx context.Context, meta BackupMeta) (*BackupInf
 		checksum = ""
 	}
 
-	return &BackupInfo{
+	info := &BackupInfo{
 		ID:            fmt.Sprintf("%s-%s", now.Format("20060102-150405"), sanitizeVersion(meta.FromVersion)),
 		Path:          backupPath,
 		Filename:      filename,
@@ -321,7 +335,45 @@ func (m *Manager) CreateBackup(ctx context.Context, meta BackupMeta) (*BackupInf
 		Database:      dbCtx.Creds.Database,
 		Host:          dbCtx.Creds.Host,
 		Port:          mustParsePort(dbCtx.Creds.Port),
-	}, nil
+	}
+	if keys != nil {
+		info.KeysFile, info.KeysWarning = keys.Path, KeysBackupWarning
+	}
+	return info, nil
+}
+
+// keys copies PayRam's keys folder out of (and back into) a PayRam container.
+func (m *Manager) keys() keysArchiver {
+	return keysArchiver{dockerBin: m.Config.DockerBin, runner: m.runner(), inspector: NewDockerInspector(m.Config.DockerBin, m.Executor), logger: m.Logger}
+}
+
+// appContainer is the PayRam container whose keys folder belongs to dbCtx:
+// the application container, whether the database is bundled or external.
+func appContainer(dbCtx dbexec.DBContext) string {
+	if dbCtx.AppContainer != "" {
+		return dbCtx.AppContainer
+	}
+	return dbCtx.ContainerName
+}
+
+// backUpKeys writes the keys archive that belongs to backupPath. It returns
+// nil, nil when there is nothing to archive: no known container (a backup
+// taken from persisted credentials while PayRam is down) or a container
+// without a keys folder (v3.12 and older).
+func (m *Manager) backUpKeys(ctx context.Context, dbCtx dbexec.DBContext, backupPath string) (*KeysArchive, error) {
+	name := appContainer(dbCtx)
+	if name == "" {
+		m.Logger.Printf("Warning: the PayRam container is not known, so its keys folder was not backed up")
+		return nil, nil
+	}
+	keys, err := m.keys().backUp(ctx, name, backupPath)
+	if errors.Is(err, ErrNoKeysFolder) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("BACKUP_FAILED: the keys folder could not be backed up: %w", err)
+	}
+	return keys, nil
 }
 
 // mustParsePort converts a port string to int, returns 0 if invalid.
@@ -350,7 +402,7 @@ func DescribeBackupFile(path string) (BackupListItem, error) {
 	}
 	filename := filepath.Base(path)
 	meta := parseBackupFilename(filename)
-	return BackupListItem{
+	item := BackupListItem{
 		File:        abs,
 		Filename:    filename,
 		Format:      detectBackupFormat(filename),
@@ -358,7 +410,16 @@ func DescribeBackupFile(path string) (BackupListItem, error) {
 		ToVersion:   meta.ToVersion,
 		CreatedAt:   meta.CreatedAt,
 		SizeBytes:   info.Size(),
-	}, nil
+	}
+	if keys := KeysArchivePath(abs); fileExists(keys) {
+		item.KeysFile, item.KeysWarning = keys, KeysBackupWarning
+	}
+	return item, nil
+}
+
+func fileExists(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
 }
 
 // ListBackups returns all backups by scanning the filesystem.
@@ -535,6 +596,9 @@ func (m *Manager) PruneBackups(retention int, protectedPaths ...string) ([]Backu
 		if err := os.Remove(backup.File); err != nil && !os.IsNotExist(err) {
 			m.Logger.Printf("Warning: failed to remove backup file %s: %v", backup.File, err)
 			continue
+		}
+		if err := removeKeysArchive(backup.File); err != nil {
+			m.Logger.Printf("Warning: failed to remove the keys archive of %s: %v", backup.Filename, err)
 		}
 		m.Logger.Printf("Pruned backup: %s", backup.Filename)
 		pruned = append(pruned, backup)
@@ -737,6 +801,9 @@ func (m *Manager) RestoreBackup(ctx context.Context, backupPath string, opts Res
 	if err != nil {
 		return nil, fmt.Errorf("backup verification failed: %w", err)
 	}
+	if err := verifyKeysArchiveOf(backupPath); err != nil {
+		return nil, fmt.Errorf("backup verification failed, nothing was changed: %w", err)
+	}
 
 	if !opts.ContainerLockHeld {
 		release, err := m.lockContainer()
@@ -805,6 +872,14 @@ func (m *Manager) RestoreBackup(ctx context.Context, backupPath string, opts Res
 	}
 	result.DBRestored = true
 
+	if err := m.restoreKeys(ctx, dbCtx, backupPath); err != nil {
+		// The database is replaced but its keys are not: the restore is
+		// neither done nor undone, and nothing may run on it as it is.
+		return result, &dbexec.RestoreError{Unchanged: false, Err: err,
+			Reason: "The database was restored, but the keys folder from the same backup could not be: " + err.Error() +
+				". The restored data cannot be opened without those keys. Restore them by hand from " + KeysArchivePath(backupPath) + " (tar -xpf into the container's data directory) before starting PayRam."}
+	}
+
 	summary, err := pgExec.DescribeDatabase(ctx, dbCtx)
 	if err != nil {
 		result.Warnings = append(result.Warnings, fmt.Sprintf("the restore was committed but the tables could not be counted: %v", err))
@@ -821,6 +896,32 @@ func (m *Manager) RestoreBackup(ctx context.Context, backupPath string, opts Res
 	return result, nil
 }
 
+// verifyKeysArchiveOf checks the keys archive that belongs to backupPath, if
+// it has one, before anything is changed.
+func verifyKeysArchiveOf(backupPath string) error {
+	if archive := KeysArchivePath(backupPath); fileExists(archive) {
+		if _, err := VerifyKeysArchive(archive); err != nil {
+			return fmt.Errorf("%s: %w", filepath.Base(archive), err)
+		}
+	}
+	return nil
+}
+
+// restoreKeys puts back the keys archive that was taken with backupPath, when
+// there is one. A backup without it (v3.12 and older, or a manual dump) has
+// nothing to restore.
+func (m *Manager) restoreKeys(ctx context.Context, dbCtx dbexec.DBContext, backupPath string) error {
+	archive := KeysArchivePath(backupPath)
+	if !fileExists(archive) {
+		return nil
+	}
+	name := appContainer(dbCtx)
+	if name == "" {
+		return fmt.Errorf("the PayRam container is not known")
+	}
+	return m.keys().restore(ctx, name, archive)
+}
+
 // dumpSafetyBackup dumps the current database to a safety backup.
 func (m *Manager) dumpSafetyBackup(ctx context.Context, dbCtx dbexec.DBContext, pgExec dbexec.PGExecutor) (string, error) {
 	if err := SecureBackupDir(m.Config.Dir, m.Logger); err != nil {
@@ -829,6 +930,12 @@ func (m *Manager) dumpSafetyBackup(ctx context.Context, dbCtx dbexec.DBContext, 
 	path := filepath.Join(m.Config.Dir, safetyBackupFilename(time.Now()))
 	m.Logger.Printf("Taking a safety backup of the current database: %s", path)
 	if err := pgExec.Dump(ctx, dbCtx, path, "dump"); err != nil {
+		return "", err
+	}
+	// A restore also replaces the keys folder, so the current keys are kept
+	// next to the safety dump: restoring the dump alone would not undo it.
+	if _, err := m.backUpKeys(ctx, dbCtx, path); err != nil {
+		os.Remove(path)
 		return "", err
 	}
 	return path, nil
@@ -852,6 +959,9 @@ func (m *Manager) CreateSafetyBackup(ctx context.Context, containerName string) 
 // database it would be restored into. It changes nothing.
 func (m *Manager) CheckBackupFile(ctx context.Context, backupPath string, containerName string) error {
 	if err := m.VerifyBackupFile(backupPath); err != nil {
+		return err
+	}
+	if err := verifyKeysArchiveOf(backupPath); err != nil {
 		return err
 	}
 	format := detectBackupFormat(backupPath)

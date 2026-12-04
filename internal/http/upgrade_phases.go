@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -838,6 +839,11 @@ func (s *Server) takePreUpgradeBackup(ctx context.Context, job *jobs.Job, contai
 				"targetVersion": imageTag,
 				"backupPath":    backupResult.Path,
 				"sizeBytes":     fmt.Sprintf("%d", backupResult.Size),
+			}
+			if backupResult.KeysPath != "" {
+				job.BackupKeysPath, job.BackupKeysWarning = backupResult.KeysPath, backupResult.KeysWarning
+				backupData["keysPath"] = backupResult.KeysPath
+				s.jobStore.AppendLog(fmt.Sprintf("Keys archive created: %s (a separate file, kept next to the database backup). %s", filepath.Base(backupResult.KeysPath), backupResult.KeysWarning))
 			}
 			if backupResult.DBConfig != nil {
 				backupData["dbHost"] = backupResult.DBConfig.Host

@@ -11,6 +11,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -20,6 +21,7 @@ import (
 	"github.com/payram/payram-updater/internal/backup"
 	"github.com/payram/payram-updater/internal/config"
 	"github.com/payram/payram-updater/internal/container"
+	"github.com/payram/payram-updater/internal/dbexec"
 	"github.com/payram/payram-updater/internal/history"
 	"github.com/payram/payram-updater/internal/jobs"
 )
@@ -128,6 +130,10 @@ func runBackupCreate(mgr *backup.Manager, cfg *config.Config) {
 			"sizeBytes":     fmt.Sprintf("%d", info.Size),
 		},
 	})
+
+	if info.KeysFile != "" {
+		fmt.Fprintf(os.Stderr, "\nKeys archive: %s\n%s\n", info.KeysFile, info.KeysWarning)
+	}
 
 	// Prune old backups (never the recovery point of a failed update)
 	pruned, _ := mgr.PruneBackups(mgr.Config.Retention)
@@ -319,7 +325,10 @@ func printRestoreSummary(out io.Writer, item backup.BackupListItem, now time.Tim
 		fmt.Fprintf(out, "Versions:    not recorded (from %q to %q)\n", item.FromVersion, item.ToVersion)
 	}
 	fmt.Fprintf(out, "\nWARNING: every payment, deposit and payout recorded after this backup was taken\n")
-	fmt.Fprintf(out, "will be removed from the database.\n")
+	fmt.Fprintf(out, "will be removed from the database. A payout sent since then can be sent a second time.\n")
+	if item.KeysFile != "" {
+		fmt.Fprintf(out, "\nThe keys folder saved with this backup (%s) is restored too.\n", filepath.Base(item.KeysFile))
+	}
 }
 
 func runBackupRestore(mgr *backup.Manager, cfg *config.Config) {
@@ -472,6 +481,12 @@ func runBackupRestore(mgr *backup.Manager, cfg *config.Config) {
 	if err != nil {
 		if safetyBackupPath != "" {
 			err = fmt.Errorf("%w\nThe database as it was before this attempt is saved in %s", err, safetyBackupPath)
+		}
+		var restoreErr *dbexec.RestoreError
+		if rollback != nil && errors.As(err, &restoreErr) && !restoreErr.Unchanged {
+			// The database was replaced (or may have been), so the newer
+			// version, whose database it no longer is, must not be started again.
+			fail(fmt.Errorf("%w\nPayRam was rolled back to %s and left as it is; do not start the newer version on this database", err, item.FromVersion))
 		}
 		if rollback != nil {
 			// The restore is all-or-nothing: the database is unchanged.

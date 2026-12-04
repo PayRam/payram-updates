@@ -154,16 +154,22 @@ type Question struct {
 
 // Job represents an update job with its current state.
 type Job struct {
-	JobID           string    `json:"jobId"`
-	Mode            JobMode   `json:"mode"`
-	RequestedTarget string    `json:"requestedTarget"`
-	ResolvedTarget  string    `json:"resolvedTarget"`
-	State           JobState  `json:"state"`
-	FailureCode     string    `json:"failureCode"`
-	Message         string    `json:"message"`
-	BackupPath      string    `json:"backupPath,omitempty"`
-	CreatedAt       time.Time `json:"createdAt"`
-	UpdatedAt       time.Time `json:"updatedAt"`
+	JobID           string   `json:"jobId"`
+	Mode            JobMode  `json:"mode"`
+	RequestedTarget string   `json:"requestedTarget"`
+	ResolvedTarget  string   `json:"resolvedTarget"`
+	State           JobState `json:"state"`
+	FailureCode     string   `json:"failureCode"`
+	Message         string   `json:"message"`
+	BackupPath      string   `json:"backupPath,omitempty"`
+	// BackupKeysPath is the archive of PayRam's keys folder taken with the
+	// pre-update backup, a separate file next to it ("" when the container
+	// had no keys folder). BackupKeysWarning is the dashboard backup card's
+	// text for it.
+	BackupKeysPath    string    `json:"backupKeysPath,omitempty"`
+	BackupKeysWarning string    `json:"backupKeysWarning,omitempty"`
+	CreatedAt         time.Time `json:"createdAt"`
+	UpdatedAt         time.Time `json:"updatedAt"`
 
 	// CauseCode is the failing step's code when FailureCode only says where
 	// PayRam ended up (UPGRADE_ROLLED_BACK, ROLLBACK_FAILED).
