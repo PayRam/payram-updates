@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"os/exec"
 	"path"
-	"regexp"
-	"strconv"
 	"strings"
 	"time"
+
+	goversion "github.com/hashicorp/go-version"
 )
 
 // From v3.13 PayRam keeps its install key (the AES key that seals hot-wallet
@@ -176,35 +176,74 @@ func SignedPayoutsLogPath(env []string) string {
 	return path.Join(KeysDir(env), SignedPayoutsLogName)
 }
 
-var leadingVersion = regexp.MustCompile(`^v?(\d+)\.(\d+)\.(\d+)`)
+// VersionLabel is the image label that says which release an image is.
+const VersionLabel = "org.opencontainers.image.version"
 
-// BelowKeysInFileVersion reports whether an image tag is an older release
-// than KeysInFileVersion. known is false for a tag that is no release number
-// (develop, sha-abc123): such a tag is never judged. A pre-release or
-// architecture suffix is ignored, so 3.13.0-rc1 and 3.12.0-arm64 compare as
-// 3.13.0 and 3.12.0.
-func BelowKeysInFileVersion(tag string) (below, known bool) {
-	m := leadingVersion.FindStringSubmatch(tag)
-	if m == nil {
-		return false, false
+// ParseRelease reads a release number: three numeric parts, an optional leading
+// v, and any pre-release or architecture suffix ignored (3.13.0-rc1 and
+// 3.12.0-arm64 read as 3.13.0 and 3.12.0). It is false for anything else
+// (latest, develop, sha-abc123, a date, 3.13).
+func ParseRelease(version string) (*goversion.Version, bool) {
+	core := strings.TrimPrefix(strings.TrimSpace(version), "v")
+	if i := strings.IndexAny(core, "-+"); i >= 0 {
+		core = core[:i]
 	}
-	want := leadingVersion.FindStringSubmatch(KeysInFileVersion)
-	for n := 1; n <= 3; n++ {
-		got, _ := strconv.Atoi(m[n])
-		min, _ := strconv.Atoi(want[n])
-		if got != min {
-			return got < min, true
-		}
+	if strings.Count(core, ".") != 2 {
+		return nil, false
 	}
-	return false, true
+	parsed, err := goversion.NewVersion(core)
+	if err != nil {
+		return nil, false
+	}
+	return parsed, true
 }
 
-// RollsBackPastKeysInFile reports whether going from the version running
-// (currentTag) to targetTag leaves the release line that keeps its keys in
-// files and talks to a password-protected database, for one that does not.
-// Both tags must be known release numbers; anything else is never judged.
-func RollsBackPastKeysInFile(currentTag, targetTag string) bool {
-	currentBelow, currentKnown := BelowKeysInFileVersion(currentTag)
-	targetBelow, targetKnown := BelowKeysInFileVersion(targetTag)
+// ReleaseVersion says which release an image is: the one rule every decision
+// about a version uses. The image's version label comes first, then its tag,
+// then each fallback (the version the job recorded); the first that reads as a
+// release number wins. "" when none does.
+func ReleaseVersion(labels map[string]string, tag string, fallbacks ...string) string {
+	candidates := append([]string{labels[VersionLabel], tag}, fallbacks...)
+	for _, candidate := range candidates {
+		if _, ok := ParseRelease(candidate); ok {
+			return strings.TrimSpace(candidate)
+		}
+	}
+	return ""
+}
+
+// BelowKeysInFileVersion reports whether a version is an older release than
+// KeysInFileVersion. known is false for one that is no release number
+// (see ParseRelease).
+func BelowKeysInFileVersion(version string) (below, known bool) {
+	parsed, ok := ParseRelease(version)
+	if !ok {
+		return false, false
+	}
+	want, _ := ParseRelease(KeysInFileVersion)
+	return parsed.LessThan(want), true
+}
+
+// MustPrepareRollback reports whether going back from the version running to
+// an older one needs `payram prepare-rollback` first: the one running is a
+// known release that keeps its keys in files, and the older one is not known
+// to. An older version that cannot be told (an image with no label and a tag
+// that is no number) counts as old, as in the installer, so a "latest" image
+// never skips the command. A running version that cannot be told is not judged.
+func MustPrepareRollback(currentVersion, olderVersion string) bool {
+	currentBelow, currentKnown := BelowKeysInFileVersion(currentVersion)
+	if !currentKnown || currentBelow {
+		return false
+	}
+	olderBelow, olderKnown := BelowKeysInFileVersion(olderVersion)
+	return !olderKnown || olderBelow
+}
+
+// RollsBackPastKeysInFile is the strict form of MustPrepareRollback, for
+// recognising a rollback from a job's record: both versions must be known
+// release numbers, anything else is never judged.
+func RollsBackPastKeysInFile(currentVersion, targetVersion string) bool {
+	currentBelow, currentKnown := BelowKeysInFileVersion(currentVersion)
+	targetBelow, targetKnown := BelowKeysInFileVersion(targetVersion)
 	return currentKnown && targetKnown && !currentBelow && targetBelow
 }

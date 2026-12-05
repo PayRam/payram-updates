@@ -10,6 +10,7 @@ import (
 
 	"github.com/payram/payram-updater/internal/backup"
 	"github.com/payram/payram-updater/internal/container"
+	"github.com/payram/payram-updater/internal/corecompat"
 	"github.com/payram/payram-updater/internal/dbexec"
 	"github.com/payram/payram-updater/internal/jobs"
 	"github.com/payram/payram-updater/internal/recovery"
@@ -113,7 +114,9 @@ func (s *Server) prepareOlderVersion(ctx context.Context, sw *switchover.Switch,
 	}
 	_, currentTag := container.SplitImage(state.Image)
 	_, olderTag := container.SplitImage(job.PreviousImage)
-	if !container.RollsBackPastKeysInFile(currentTag, olderTag) {
+	currentVersion := s.releaseVersion(ctx, name, currentTag)
+	olderVersion := s.releaseVersion(ctx, switchover.PreviousName(name), olderTag, job.FromVersion)
+	if !container.MustPrepareRollback(currentVersion, olderVersion) {
 		return true
 	}
 	if !state.HasStarted {
@@ -172,6 +175,23 @@ func (s *Server) prepareOlderVersion(ctx context.Context, sw *switchover.Switch,
 		"The update to %s did not complete (%s), and PayRam could not be made ready to go back to %s: %v. %s cannot open the secrets or log in to the database the way the new version left them, so the updater did not switch back: PayRam was left on %s. %s Restoring the pre-update backup by hand is a last resort and can send a payout twice if one was sent since the backup was taken: do not do it before talking to PayRam support. The backup is kept at %s.",
 		target, reason, from, prepErr, from, target, whereItIs, backupPathOrUnknown(job.BackupPath)))
 	return false
+}
+
+// releaseVersion says which release a container runs, by the one rule: its
+// image's version label, then its image tag, then the fallbacks (the version
+// the job recorded). "" when none reads as a release number.
+func (s *Server) releaseVersion(ctx context.Context, containerName, tag string, fallbacks ...string) string {
+	read := s.versionLabel
+	if read == nil {
+		read = func(ctx context.Context, name string) (string, error) {
+			return corecompat.VersionFromLabels(ctx, s.config.DockerBin, name)
+		}
+	}
+	var labels map[string]string
+	if label, err := read(ctx, containerName); err == nil {
+		labels = map[string]string{container.VersionLabel: label}
+	}
+	return container.ReleaseVersion(labels, tag, fallbacks...)
 }
 
 // versionNames are the versions a job's messages name.

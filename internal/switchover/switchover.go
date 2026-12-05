@@ -585,7 +585,7 @@ func (w *Switch) Restore(ctx context.Context, job *jobs.Job) error {
 // after `payram prepare-rollback` ran in that container, so it is locked.
 func (w *Switch) switchedBelowKeysInFile(job *jobs.Job) bool {
 	_, backTag := container.SplitImage(job.PreviousImage)
-	return container.RollsBackPastKeysInFile(backTag, job.ResolvedTarget)
+	return container.RollsBackPastKeysInFile(container.ReleaseVersion(nil, backTag, job.FromVersion), job.ResolvedTarget)
 }
 
 // StopFailedVersion stops the new version's container (named name, after a

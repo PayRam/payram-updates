@@ -93,6 +93,9 @@ type Server struct {
 	// switchWiring replaces newSwitch's Docker, programs and database in
 	// tests.
 	switchWiring func(*switchover.Switch)
+	// versionLabel reads a container's image version label (corecompat's
+	// reader unless a test replaces it).
+	versionLabel func(ctx context.Context, containerName string) (string, error)
 }
 
 // New creates a new HTTP server instance. It does not look for PayRam yet:

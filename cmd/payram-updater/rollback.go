@@ -83,7 +83,8 @@ func beginContainerRollback(ctx context.Context, cfg *config.Config, targetVersi
 	// a marker left from an earlier run; it is not trusted, its environment
 	// is what it is. Any other target keeps the key out of the environment
 	// only when it is known to read the file.
-	prepareFirst := container.RollsBackPastKeysInFile(currentTag, tag)
+	// The version the running container is: its image label, else its tag.
+	prepareFirst := container.MustPrepareRollback(container.ReleaseVersion(runtimeState.Labels, currentTag), tag)
 	if prepareFirst && inspector.InstallKeyFileHeld(ctx, runtimeState) {
 		key, err := inspector.ReadInstallKey(ctx, runtimeState)
 		if err != nil {

@@ -254,7 +254,11 @@ func TestBelowKeysInFileVersion(t *testing.T) {
 		{"4.0.0", false, true},
 		{"develop", false, false},
 		{"sha-abc123", false, false},
+		{"latest", false, false},
+		{"latest-arm64", false, false},
 		{"", false, false},
+		{"20261105", false, false}, // a date is no release number
+		{"3.13", false, false},     // a release number has three parts
 	}
 	for _, tc := range cases {
 		below, known := BelowKeysInFileVersion(tc.tag)
@@ -280,6 +284,58 @@ func TestRollsBackPastKeysInFile(t *testing.T) {
 	for _, tc := range cases {
 		if got := RollsBackPastKeysInFile(tc.current, tc.target); got != tc.want {
 			t.Errorf("%s -> %s: got %v, want %v", tc.current, tc.target, got, tc.want)
+		}
+	}
+}
+
+// One rule says which release an image is: its version label first, then its
+// tag, then what the job recorded. The first that reads as a release number wins.
+func TestReleaseVersion(t *testing.T) {
+	label := func(v string) map[string]string { return map[string]string{VersionLabel: v} }
+	cases := []struct {
+		name      string
+		labels    map[string]string
+		tag       string
+		fallbacks []string
+		want      string
+	}{
+		{"label beats tag", label("3.12.4"), "latest", nil, "3.12.4"},
+		{"label beats a different numeric tag", label("3.13.0"), "3.12.0", nil, "3.13.0"},
+		{"no label: the tag", nil, "3.12.4-arm64", nil, "3.12.4-arm64"},
+		{"label that is no release: the tag", label("develop-abc"), "3.12.4", nil, "3.12.4"},
+		{"latest tag, no label: what the job recorded", nil, "latest", []string{"3.12.4"}, "3.12.4"},
+		{"latest-arm64 and an empty label", label(""), "latest-arm64", []string{"junk", "3.12.4"}, "3.12.4"},
+		{"nothing reads as a release", nil, "latest", []string{"develop"}, ""},
+		{"v prefix", label("v3.13.1"), "latest", nil, "v3.13.1"},
+	}
+	for _, tc := range cases {
+		if got := ReleaseVersion(tc.labels, tc.tag, tc.fallbacks...); got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+// The prepare-rollback decision: a rollback from a known v3.13 or later to
+// anything not known to be v3.13 or later. An older version that cannot be
+// told is treated as old, like the installer does, so a "latest" image never
+// skips the command.
+func TestMustPrepareRollback(t *testing.T) {
+	cases := []struct {
+		current, older string
+		want           bool
+	}{
+		{"3.13.0", "3.12.4", true},
+		{"3.13.0", "", true}, // unknown older = old
+		{"3.14.0", "", true}, // unknown older = old
+		{"3.13.0", "3.13.0", false},
+		{"3.13.0", "3.14.0", false},
+		{"3.12.0", "3.11.0", false}, // never had keys in files
+		{"", "3.12.0", false},       // the running one cannot be told: not judged
+		{"", "", false},
+	}
+	for _, tc := range cases {
+		if got := MustPrepareRollback(tc.current, tc.older); got != tc.want {
+			t.Errorf("%q -> %q: got %v, want %v", tc.current, tc.older, got, tc.want)
 		}
 	}
 }

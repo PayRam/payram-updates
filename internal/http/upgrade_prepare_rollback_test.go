@@ -354,3 +354,38 @@ func TestPutPayramBack_NewVersionThatNeverRanIsSwitchedBackWithoutPrepare(t *tes
 		t.Errorf("payram = %+v, want 3.12.0 running", c)
 	}
 }
+
+// One version rule: the image's label, then its tag, then what the job
+// recorded. An install whose previous image is tagged latest (the installer
+// falls back to it when it cannot look the version up) is still prepared.
+func TestPutPayramBack_PreparesWhenThePreviousImageIsTaggedLatest(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		label       map[string]string // container -> version label ("" = unreadable)
+		fromVersion string
+		wantPrepare bool
+	}{
+		{"label says 3.12.0", map[string]string{"payram-previous": "3.12.0"}, "", true},
+		{"no label, the job recorded 3.12.0", nil, "3.12.0", true},
+		{"nothing can be told: counts as old", nil, "", true},
+		{"label says the previous one is 3.14.0: same line, nothing to prepare", map[string]string{"payram-previous": "3.14.0"}, "3.12.0", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			exec := &prepareExec{result: dockerexec.ExecResult{Stdout: []byte(`{"ok":true,"changed":true}` + "\n")}}
+			srv, _, job, _ := failedV313Update(t, "running", exec)
+			job.PreviousImage = "payramapp/payram:latest"
+			job.FromVersion = tc.fromVersion
+			srv.jobStore.Save(job)
+			srv.versionLabel = func(_ context.Context, name string) (string, error) {
+				if v := tc.label[name]; v != "" {
+					return v, nil
+				}
+				return "", errors.New("no version label")
+			}
+			runFailedSwitchBack(srv, job)
+			if got := len(exec.prepareCalls()) == 1; got != tc.wantPrepare {
+				t.Fatalf("prepare-rollback ran = %v, want %v: %v", got, tc.wantPrepare, exec.calls)
+			}
+		})
+	}
+}
