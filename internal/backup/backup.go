@@ -777,7 +777,7 @@ type RestoreResult struct {
 // keys folder that this data was never cut over; until the fingerprints are
 // rebuilt it refuses secrets saved in the retired format.
 func fingerprintsRebuildNote(containerName string) string {
-	return "The restored data was saved before v3.13, and the PayRam that runs is v3.13 or later: it refuses secrets saved in the old format until their fingerprints are rebuilt. Run this once, as root on this server (it prints one JSON line; check that it says ok): `docker exec " + containerName + " /payram fingerprints rebuild`. The restore removed everything PayRam recorded after the backup, so check payouts before sending any again."
+	return "The restored data was saved before v3.13, and the PayRam that runs is v3.13 or later: it refuses secrets saved in the old format until their fingerprints are rebuilt. Run this once, as root on this server (it prints one JSON line; check that it says \"ok\":true): `docker exec " + containerName + " /payram fingerprints rebuild`. The restore removed everything PayRam recorded after the backup, so check payouts before sending any again."
 }
 
 // restoredDumpNeedsFingerprints says the data just restored is from before

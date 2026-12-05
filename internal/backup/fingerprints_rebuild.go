@@ -3,6 +3,7 @@ package backup
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -14,6 +15,9 @@ import (
 
 // fingerprintsRebuildTimeout bounds `payram fingerprints rebuild`, which signs
 // every payout and secret again from what the database holds.
+// RebuildFingerprints holds the command and the programs' restart to this one
+// limit together, so PayRam core, which waits longer than five minutes for
+// the answer, never sees a rebuild that worked reported as failed.
 const fingerprintsRebuildTimeout = 5 * time.Minute
 
 // FingerprintsRebuildResult is what running `payram fingerprints rebuild`
@@ -45,6 +49,8 @@ func (m *Manager) RebuildFingerprints(ctx context.Context, containerName string)
 	}
 	defer release()
 
+	ctx, cancel := context.WithTimeout(ctx, fingerprintsRebuildTimeout)
+	defer cancel()
 	result := m.execFingerprintsRebuild(ctx, containerName)
 	if !result.OK {
 		return result
@@ -87,6 +93,16 @@ func (m *Manager) execFingerprintsRebuild(ctx context.Context, containerName str
 		return FingerprintsRebuildResult{Output: output, Error: fmt.Sprintf("could not run payram fingerprints rebuild in %s: %v", containerName, err)}
 	case run.ExitCode != 0:
 		return FingerprintsRebuildResult{Output: output, Error: fmt.Sprintf("payram fingerprints rebuild failed in %s (exit status %d): %s", containerName, run.ExitCode, dbexec.TruncateOutput([]byte(output)))}
+	}
+	// Core's one JSON line says ok. A line that says it did not work is a
+	// failure whatever the exit code was; a line without ok (an older core)
+	// leaves the exit code to decide.
+	var line struct {
+		OK    *bool  `json:"ok"`
+		Error string `json:"error"`
+	}
+	if first, _, _ := strings.Cut(strings.TrimSpace(stdout.String()), "\n"); json.Unmarshal([]byte(first), &line) == nil && line.OK != nil && !*line.OK {
+		return FingerprintsRebuildResult{Output: output, Error: fmt.Sprintf("payram fingerprints rebuild in %s said it did not work: %s", containerName, dbexec.TruncateOutput([]byte(output)))}
 	}
 	return FingerprintsRebuildResult{OK: true, Output: output}
 }

@@ -531,7 +531,7 @@ func runBackupRestore(mgr *backup.Manager, cfg *config.Config) {
 		fmt.Fprintf(os.Stderr, "To undo this restore: payram-updater backup restore --file %s --mode db-only\n", safetyBackupPath)
 	}
 	if rebuilt := result.FingerprintsRebuilt; rebuilt != nil && rebuilt.OK {
-		fmt.Fprintf(os.Stderr, "\nThe restored data was saved before v3.13, so PayRam's fingerprints were rebuilt for you (payram fingerprints rebuild): %s\n", strings.SplitN(rebuilt.Output, "\n", 2)[0])
+		fmt.Fprintf(os.Stderr, "\nThe restored data was saved before v3.13, so PayRam's fingerprints were rebuilt for you (payram fingerprints rebuild said ok): %s\n", strings.SplitN(rebuilt.Output, "\n", 2)[0])
 	}
 	if result.FingerprintsRebuild != "" {
 		fmt.Fprintf(os.Stderr, "\nNEXT STEP: %s\n", result.FingerprintsRebuild)

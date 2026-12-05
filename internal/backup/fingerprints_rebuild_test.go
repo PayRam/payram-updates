@@ -10,7 +10,7 @@ import (
 	"github.com/payram/payram-updater/internal/jobs"
 )
 
-const rebuildLine = `{"command":"fingerprints rebuild","payoutsSealed":3,"spentLedger":"kept"}`
+const rebuildLine = `{"ok":true,"command":"fingerprints rebuild","payoutsSealed":3,"spentLedger":"kept"}`
 
 // rebuildTools answers the fingerprints command with core's JSON line, and
 // supervisorctl with signing programs in the given states.
@@ -141,5 +141,37 @@ func TestRebuildFingerprints_NeedsAContainer(t *testing.T) {
 	result := mgr.RebuildFingerprints(context.Background(), "")
 	if result.OK || result.Error == "" || len(runner.steps()) != 0 {
 		t.Fatalf("result = %+v, steps %v", result, runner.steps())
+	}
+}
+
+// Core prints one JSON line with ok. A command that exits 0 but says ok:false
+// is a failure; so is one that cannot be read as ok when it printed a line.
+func TestRebuildFingerprints_TheLinesOkDecidesNotOnlyTheExitCode(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		stdout string
+		wantOK bool
+	}{
+		{"ok true", rebuildLine, true},
+		{"ok false", `{"ok":false,"command":"fingerprints rebuild","error":"spent ledger is shorter than recorded"}`, false},
+		{"a line without ok is no proof", `{"command":"fingerprints rebuild"}`, true}, // older core: the exit code decides
+		{"no line at all", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr, _, _ := newRestoreManager(t, func(step string, cmd dbexec.Command, _ []byte, stdout io.Writer) (bool, []byte, error) {
+				if step == "payram fingerprints rebuild" {
+					io.WriteString(stdout, tc.stdout+"\n")
+					return true, nil, nil
+				}
+				return false, nil, nil
+			})
+			result := mgr.execFingerprintsRebuild(context.Background(), restoreContainer)
+			if result.OK != tc.wantOK {
+				t.Fatalf("result = %+v, want ok=%v", result, tc.wantOK)
+			}
+			if !tc.wantOK && !strings.Contains(result.Error, "spent ledger is shorter than recorded") {
+				t.Errorf("the error must carry what core said: %q", result.Error)
+			}
+		})
 	}
 }
