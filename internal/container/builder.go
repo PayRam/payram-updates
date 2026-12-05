@@ -66,6 +66,58 @@ func PublishesDatabasePort(state *RuntimeState) bool {
 	return false
 }
 
+const (
+	// APIListenEnv is the setting that says which address PayRam's API binds
+	// to inside the container: v3.13 and later default to loopback, releases
+	// before bind every interface.
+	APIListenEnv = "PAYRAM_API_LISTEN"
+	// apiContainerPort is the API's own port inside the container.
+	apiContainerPort = "8080"
+	// APIListenCarryNote is the line a job logs when the update carried the
+	// open API port over.
+	APIListenCarryNote = "Port 8080 stays open as before; close it by dropping the 8080 mapping and setting " + APIListenEnv + "=127.0.0.1"
+)
+
+// PublishesAPIPort reports whether a container publishes the API's own port
+// (8080) on the host, on any host port or address.
+func PublishesAPIPort(state *RuntimeState) bool {
+	if state == nil || state.NetworkMode == "host" {
+		return false
+	}
+	for _, port := range state.Ports {
+		if port.ContainerPort == apiContainerPort && port.HostPort != "" && (port.Protocol == "" || port.Protocol == "tcp") {
+			return true
+		}
+	}
+	return false
+}
+
+// shouldCarryAPIListen decides whether an update must set PAYRAM_API_LISTEN=0.0.0.0
+// so a published API port keeps answering: the target is a known release of
+// v3.13 or later (which binds loopback unless told), the running container is
+// not one (a release before 3.13 binds everywhere, so its 8080 mapping works
+// today; on 3.13 or later a mapping with no setting is closed and stays so,
+// whether the container is updated or recreated), it publishes 8080, and its
+// environment does not already set PAYRAM_API_LISTEN. The running version is
+// the image label, else the tag; one that cannot be told counts as old.
+func shouldCarryAPIListen(state *RuntimeState, targetTag string) bool {
+	if below, known := BelowKeysInFileVersion(targetTag); !known || below {
+		return false
+	}
+	if below, known := BelowKeysInFileVersion(ReleaseVersion(state.Labels, state.ImageTag)); known && !below {
+		return false
+	}
+	if !PublishesAPIPort(state) {
+		return false
+	}
+	for _, pair := range state.Env {
+		if key, _, _ := strings.Cut(pair, "="); key == APIListenEnv {
+			return false
+		}
+	}
+	return true
+}
+
 // DockerRunBuilder constructs docker run arguments from runtime state and manifest.
 type DockerRunBuilder struct {
 	logger Logger
@@ -95,6 +147,9 @@ type ContainerSpec struct {
 	// ExtraNetworks are attached after creation (docker create attaches one).
 	ExtraNetworks []string
 	Image         string
+	// CarriedAPIListen says the build added PAYRAM_API_LISTEN=0.0.0.0 so the
+	// published API port keeps working on v3.13 or later (see APIListenCarryNote).
+	CarriedAPIListen bool
 }
 
 // CreateArgs returns `docker create --name <name> ...` arguments, so the new
@@ -258,6 +313,12 @@ func (b *DockerRunBuilder) BuildContainerSpec(
 		args = append(args, "-e", key)
 		env = append(env, pair)
 	}
+	carriedAPIListen := shouldCarryAPIListen(runtimeState, newImageTag)
+	if carriedAPIListen {
+		args = append(args, "-e", APIListenEnv)
+		env = append(env, APIListenEnv+"=0.0.0.0")
+		b.logger.Printf("%s", APIListenCarryNote)
+	}
 	b.logger.Printf("Environment variables: %d passed (%d from runtime, %d added from manifest, %d left to the new image's defaults)",
 		len(env), len(runtimeState.Env), reconciled.AddedEnvs, len(reconciled.Env)-len(env))
 
@@ -292,7 +353,7 @@ func (b *DockerRunBuilder) BuildContainerSpec(
 	args = append(args, newImage)
 	b.logger.Printf("Image: %s (UPGRADED from %s)", newImage, runtimeState.Image)
 
-	return &ContainerSpec{Options: args, Env: env, RestartPolicy: restartPolicy, ExtraNetworks: extraNetworks, Image: newImage}, nil
+	return &ContainerSpec{Options: args, Env: env, RestartPolicy: restartPolicy, ExtraNetworks: extraNetworks, Image: newImage, CarriedAPIListen: carriedAPIListen}, nil
 }
 
 // dockerCommandReads reports whether the docker command itself reads an

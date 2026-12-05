@@ -1007,3 +1007,62 @@ func TestPublishesDatabasePort(t *testing.T) {
 		t.Error("a host-network container publishes nothing")
 	}
 }
+
+// TestBuildContainerSpec_CarriesTheOpenAPIPortToV313: a release below 3.13
+// serves its API on every interface; 3.13 binds loopback unless told. An
+// install that publishes container port 8080 keeps working through the
+// update to 3.13 or later, and one that does not publish it gets nothing.
+func TestBuildContainerSpec_CarriesTheOpenAPIPortToV313(t *testing.T) {
+	published := PortMapping{HostIP: "10.0.0.5", HostPort: "18080", ContainerPort: "8080", Protocol: "tcp"}
+	web := PortMapping{HostPort: "443", ContainerPort: "443", Protocol: "tcp"}
+	tests := []struct {
+		name        string
+		state       RuntimeState
+		target      string
+		wantListen  string // "" means PAYRAM_API_LISTEN must not be set
+		wantCarried bool
+	}{
+		{"8080 published, 3.12 to 3.13", RuntimeState{Image: "payramapp/payram:3.12.0", Ports: []PortMapping{web, published}}, "3.13.0", "PAYRAM_API_LISTEN=0.0.0.0", true},
+		{"8080 published on the default address", RuntimeState{Image: "payramapp/payram:3.12.0", Ports: []PortMapping{{HostPort: "8080", ContainerPort: "8080"}}}, "v3.14.1-arm64", "PAYRAM_API_LISTEN=0.0.0.0", true},
+		{"8080 published, old image is a branch tag with no label", RuntimeState{Image: "payramapp/payram:latest", Ports: []PortMapping{published}}, "3.13.0", "PAYRAM_API_LISTEN=0.0.0.0", true},
+		{"8080 not published", RuntimeState{Image: "payramapp/payram:3.12.0", Ports: []PortMapping{web}}, "3.13.0", "", false},
+		{"8080 published for another container port", RuntimeState{Image: "payramapp/payram:3.12.0", Ports: []PortMapping{{HostPort: "8080", ContainerPort: "9090", Protocol: "tcp"}}}, "3.13.0", "", false},
+		{"an existing value is kept", RuntimeState{Image: "payramapp/payram:3.12.0", Env: []string{"PAYRAM_API_LISTEN=127.0.0.1"}, Ports: []PortMapping{published}}, "3.13.0", "PAYRAM_API_LISTEN=127.0.0.1", false},
+		{"an existing empty value is kept", RuntimeState{Image: "payramapp/payram:3.12.0", Env: []string{"PAYRAM_API_LISTEN="}, Ports: []PortMapping{published}}, "3.13.0", "PAYRAM_API_LISTEN=", false},
+		{"target below 3.13", RuntimeState{Image: "payramapp/payram:3.11.0", Ports: []PortMapping{published}}, "3.12.0", "", false},
+		{"target that is no release number", RuntimeState{Image: "payramapp/payram:3.12.0", Ports: []PortMapping{published}}, "develop", "", false},
+		{"host network publishes nothing", RuntimeState{Image: "payramapp/payram:3.12.0", NetworkMode: "host", Ports: []PortMapping{published}}, "3.13.0", "", false},
+		// A container already on 3.13 that publishes 8080 has a closed port
+		// (loopback default): recreating it or updating it must not open it.
+		{"already on 3.13, same settings", RuntimeState{Image: "payramapp/payram:3.13.0", Ports: []PortMapping{published}}, "3.13.0", "", false},
+		{"already on 3.13, update to 3.14", RuntimeState{Image: "payramapp/payram:3.13.0", Ports: []PortMapping{published}}, "3.14.0", "", false},
+		{"image label says 3.13 under a branch tag", RuntimeState{Image: "payramapp/payram:latest", Labels: map[string]string{VersionLabel: "3.13.0"}, Ports: []PortMapping{published}}, "3.14.0", "", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			state := tc.state
+			state.Name = "payram"
+			_, state.ImageTag = SplitImage(state.Image)
+			m := &manifest.Manifest{Image: manifest.Image{Repo: "payramapp/payram"}}
+			spec, err := NewDockerRunBuilder(&mockLogger{}).BuildContainerSpec(&state, m, tc.target)
+			if err != nil {
+				t.Fatalf("BuildContainerSpec: %v", err)
+			}
+			got := ""
+			for _, pair := range spec.Env {
+				if strings.HasPrefix(pair, "PAYRAM_API_LISTEN=") {
+					got = pair
+				}
+			}
+			if got != tc.wantListen {
+				t.Errorf("PAYRAM_API_LISTEN in env = %q, want %q", got, tc.wantListen)
+			}
+			if tc.wantListen != "" && !strings.Contains(strings.Join(spec.Options, " "), "-e PAYRAM_API_LISTEN") {
+				t.Errorf("the variable is in Env but the options do not pass it: %v", spec.Options)
+			}
+			if spec.CarriedAPIListen != tc.wantCarried {
+				t.Errorf("CarriedAPIListen = %v, want %v", spec.CarriedAPIListen, tc.wantCarried)
+			}
+		})
+	}
+}

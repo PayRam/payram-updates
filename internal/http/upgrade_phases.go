@@ -163,6 +163,9 @@ func (s *Server) prepareHop(ctx context.Context, job *jobs.Job, containerName st
 		return nil, nil, "", false
 	}
 	s.jobStore.AppendLog("New container settings built (same ports, mounts, settings and networks)")
+	if spec.CarriedAPIListen {
+		s.jobStore.AppendLog(container.APIListenCarryNote)
+	}
 	return runtimeState, spec, tag, true
 }
 

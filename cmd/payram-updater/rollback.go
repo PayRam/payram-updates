@@ -107,6 +107,10 @@ func beginContainerRollback(ctx context.Context, cfg *config.Config, targetVersi
 		return nil, fmt.Errorf("could not build the container settings for %s, so nothing was changed: %w", tag, err)
 	}
 
+	if spec.CarriedAPIListen {
+		log.Print(container.APIListenCarryNote)
+	}
+
 	store := jobs.NewStore(cfg.StateDir)
 	job := jobs.NewJob(fmt.Sprintf("rollback-%d", time.Now().UnixNano()), jobs.JobModeManual, tag)
 	job.ResolvedTarget = tag
