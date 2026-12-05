@@ -561,3 +561,21 @@ func TestRenderPlaybook_QuotesAContainerNameFromTheManifest(t *testing.T) {
 		}
 	}
 }
+
+// The updater owns the words for ROLLBACK_PREPARE_REFUSED (the dashboard shows
+// a headline, then this): they must name every outcome and the payout warning,
+// and must not claim that PayRam always runs.
+func TestRollbackPrepareRefusedWordsNameEveryOutcome(t *testing.T) {
+	entry := playbooks[jobs.FailureRollbackPrepareRefused]
+	text := entry.UserMessage + " " + strings.Join(entry.SSHSteps, " ")
+	for _, want := range []string{"keeps running", "stopped, as it was", "cancel-rollback", "restarted it", "recreate", "-prepared", "PayRam is stopped", "a payout can be sent twice", "Do not restore"} {
+		if !strings.Contains(strings.ToLower(text), strings.ToLower(want)) {
+			t.Errorf("the words miss %q:\n%s", want, text)
+		}
+	}
+	for _, banned := range []string{"It is running (restarted by the updater", "apply its own settings"} {
+		if strings.Contains(text, banned) {
+			t.Errorf("stale claim %q", banned)
+		}
+	}
+}
