@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/payram/payram-updater/internal/dockerexec"
+	"github.com/payram/payram-updater/internal/recovery"
 )
 
 // Executor runs a program inside a running container.
@@ -69,8 +70,10 @@ func (e *PrepareRollbackError) Error() string {
 //
 // It returns nil when the command succeeds and a *PrepareRollbackError in
 // every other case. After a nil return, and after an error whose Changed is
-// true, the container is remembered as prepared: if the older version then
-// does not end up running, Restore restarts it.
+// true, the container is remembered as prepared (locked: PayRam leaves a
+// marker in it that makes it exit at once on every start until `payram
+// cancel-rollback` removes it): if the older version then does not end up
+// running, UndoPrepare, or Restore, puts it back to work.
 func (w *Switch) PrepareRollback(ctx context.Context, container string) error {
 	if w.Exec == nil {
 		return &PrepareRollbackError{Reason: "the updater cannot run commands inside PayRam's container"}
@@ -84,7 +87,7 @@ func (w *Switch) PrepareRollback(ctx context.Context, container string) error {
 	w.logf("Preparing %s for the older version: payram prepare-rollback (re-seals secrets in the older format and puts the database login back)", container)
 	result, err := w.Exec.Exec(ctx, container, "timeout", fmt.Sprintf("%d", seconds), "/payram", "prepare-rollback")
 	if err != nil {
-		w.prepared = true
+		w.preparedName = container
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return &PrepareRollbackError{Reason: fmt.Sprintf("payram prepare-rollback did not finish within %s in %s", prepareRollbackTimeout, container), Changed: true}
 		}
@@ -93,23 +96,25 @@ func (w *Switch) PrepareRollback(ctx context.Context, container string) error {
 	answer := parsePrepareAnswer(result)
 	switch {
 	case result.ExitCode == 0 && !answer.explicitlyNotOK:
-		w.prepared = true
+		w.preparedName = container
 		w.logf("payram prepare-rollback finished: %s", answer.text)
 		return nil
 	case result.ExitCode == 0:
-		w.prepared = true
+		w.preparedName = container
 		return &PrepareRollbackError{Reason: answer.text, Changed: true}
 	case result.ExitCode == prepareRollbackExitRefused:
 		// PayRam says nothing was changed; if its answer says otherwise, the
 		// more careful of the two is believed.
 		changed := answer.changedReported && answer.changed
-		w.prepared = w.prepared || changed
+		if changed {
+			w.preparedName = container
+		}
 		return &PrepareRollbackError{Reason: answer.text, Changed: changed}
 	case result.ExitCode == prepareRollbackExitTimeout:
-		w.prepared = true
+		w.preparedName = container
 		return &PrepareRollbackError{Reason: fmt.Sprintf("payram prepare-rollback did not finish within %s in %s and was stopped", prepareRollbackTimeout, container), Changed: true}
 	default:
-		w.prepared = true
+		w.preparedName = container
 		return &PrepareRollbackError{Reason: fmt.Sprintf("payram prepare-rollback failed in %s (exit %d): %s", container, result.ExitCode, answer.text), Changed: true}
 	}
 }
@@ -170,20 +175,176 @@ func (w *Switch) StartForPrepare(ctx context.Context, container string) error {
 	return nil
 }
 
-// RestartPrepared restarts the container prepare-rollback ran in, when it may
-// have been changed, so its startup applies its own version's settings again.
-// It is for a rollback that ends with the newer version still the one that
-// runs; Restore does the same by itself when it finds it running.
-func (w *Switch) RestartPrepared(ctx context.Context, container string) error {
-	if !w.prepared {
-		return nil
+// cancelRollbackTimeout bounds `payram cancel-rollback`, which removes a
+// marker and answers at once.
+const cancelRollbackTimeout = 60
+
+// PreparedOutcome says where UndoPrepare left a container that had been
+// prepared for a rollback.
+type PreparedOutcome string
+
+const (
+	// PreparedRestarted: the marker was removed in the running container
+	// (`payram cancel-rollback`) and the container restarted.
+	PreparedRestarted PreparedOutcome = "restarted"
+	// PreparedRecreated: the container could not be unlocked in place (or
+	// was stopped), so a new one was created from the same image and
+	// settings and started; the locked one is kept aside, stopped.
+	PreparedRecreated PreparedOutcome = "recreated"
+	// PreparedStopped: neither worked. PayRam is stopped, and the locked
+	// container exits at once if it is started.
+	PreparedStopped PreparedOutcome = "stopped"
+)
+
+// UndoResult is what UndoPrepare did, in words a job message can carry.
+type UndoResult struct {
+	Outcome PreparedOutcome
+	Message string
+}
+
+// PreparedName is the name a locked container is kept under once it has been
+// replaced by a new one made from its image and settings.
+func PreparedName(name string) string { return name + "-prepared" }
+
+// UndoPrepare puts back to work a container `payram prepare-rollback` ran in,
+// when the older version does not end up running. PayRam's prepare leaves a
+// marker in the container's own filesystem that makes it exit at once on every
+// start and restart (the older version's secrets and database login are in
+// place, which this version cannot use) until `payram cancel-rollback`
+// removes it. So:
+//   - a running container is unlocked with `payram cancel-rollback` and then
+//     restarted, so its startup applies its own login and secrets again;
+//   - a stopped one is never started: a new container is created from the
+//     same image and settings (it has no marker), and the locked one is kept
+//     aside as PreparedName;
+//   - when unlocking fails, the container is replaced the same way.
+//
+// restartPolicy is the policy the container gets back ("" keeps the one it
+// has). The message says what actually happened. Every path that puts a
+// prepared container back goes through here.
+func (w *Switch) UndoPrepare(ctx context.Context, name, restartPolicy string) UndoResult {
+	result := w.undoPrepare(ctx, name, restartPolicy)
+	w.undone = &result
+	return result
+}
+
+func (w *Switch) undoPrepare(ctx context.Context, name, restartPolicy string) UndoResult {
+	state, err := w.Docker.State(ctx, name)
+	if err == nil && state.Running {
+		if cancelled, why := w.cancelRollback(ctx, name); cancelled {
+			w.logf("Restarting %s so it puts its own database login and secrets back", name)
+			if err := w.Docker.Restart(ctx, name); err == nil {
+				w.preparedName = ""
+				return UndoResult{PreparedRestarted, fmt.Sprintf("The container %s had been prepared for the older version; the updater removed that lock (`payram cancel-rollback`) and restarted it, and it is running.", recovery.ShellQuote(name))}
+			} else {
+				w.logf("Could not restart %s after unlocking it (%s); recreating it instead", name, shortError(err))
+			}
+		} else {
+			w.logf("Could not unlock %s (%s); recreating it instead", name, why)
+		}
 	}
-	w.logf("Restarting %s so it puts its own database login and secrets back", container)
-	if err := w.Docker.Restart(ctx, container); err != nil {
-		return fmt.Errorf("could not restart %s: %w", container, err)
+	return w.recreatePrepared(ctx, name, name, restartPolicy)
+}
+
+// cancelRollback runs `payram cancel-rollback` in a running container.
+func (w *Switch) cancelRollback(ctx context.Context, name string) (bool, string) {
+	if w.Exec == nil {
+		return false, "the updater cannot run commands inside PayRam's container"
 	}
-	w.prepared = false
-	return nil
+	ctx, cancel := context.WithTimeout(ctx, (cancelRollbackTimeout+30)*time.Second)
+	defer cancel()
+	w.logf("Removing the rollback lock: payram cancel-rollback in %s", name)
+	result, err := w.Exec.Exec(ctx, name, "timeout", fmt.Sprintf("%d", cancelRollbackTimeout), "/payram", "cancel-rollback")
+	switch {
+	case err != nil:
+		return false, shortError(err)
+	case result.ExitCode != 0:
+		return false, fmt.Sprintf("exit %d: %s", result.ExitCode, parsePrepareAnswer(result).text)
+	}
+	return true, ""
+}
+
+// recreatePrepared replaces the locked container `from` with a new one named
+// `name`, made from the same image and settings, and starts it. `from` is
+// stopped first and kept as PreparedName(name). When it cannot, `from` is
+// left stopped (named as it was when this is possible) and the result says
+// exactly what to do.
+func (w *Switch) recreatePrepared(ctx context.Context, from, name, restartPolicy string) UndoResult {
+	result := w.replaceLocked(ctx, from, name, restartPolicy)
+	w.undone = &result
+	return result
+}
+
+func (w *Switch) replaceLocked(ctx context.Context, from, name, restartPolicy string) UndoResult {
+	aside := PreparedName(name)
+	stopped := func(why string) UndoResult {
+		kept := from
+		if state, err := w.Docker.State(ctx, aside); err == nil && state.Exists {
+			kept = aside
+		}
+		return UndoResult{PreparedStopped, fmt.Sprintf(
+			"PayRam is stopped: its container %s was prepared for the older version, which locks it so that it exits at once when started (`docker start` will not work), and the updater could not replace it (%s). Recreate it from the same image and settings: remove it with `docker rm %s`, then run PayRam's installer again (it recreates the container on the same data folder). The data is untouched. Contact PayRam support if that does not bring PayRam up.",
+			recovery.ShellQuote(kept), why, recovery.ShellQuote(kept))}
+	}
+	if w.RecreateSpec == nil {
+		return stopped("the updater has no way to read the container's settings")
+	}
+	spec, err := w.RecreateSpec(ctx, from)
+	if err != nil {
+		return stopped("its settings could not be read: " + shortError(err))
+	}
+	if restartPolicy == "" {
+		restartPolicy = spec.RestartPolicy
+	}
+
+	// It must not come back by itself, nor run beside its replacement.
+	if err := w.Docker.UpdateRestartPolicy(ctx, from, "no"); err != nil {
+		return stopped("it could not be kept from restarting: " + shortError(err))
+	}
+	if state, err := w.Docker.State(ctx, from); err == nil && state.Running {
+		w.logf("Stopping %s", from)
+		if err := w.Docker.Stop(ctx, from); err != nil {
+			return stopped("it could not be stopped: " + shortError(err))
+		}
+	}
+	w.removeQuietly(ctx, aside)
+	if err := w.Docker.Rename(ctx, from, aside); err != nil {
+		return stopped("it could not be set aside: " + shortError(err))
+	}
+	w.logf("Creating %s again from the same image and settings (a new container has no rollback lock); the locked one is kept as %s", name, aside)
+	if err := w.Docker.RunWithEnv(ctx, spec.CreateArgs(name), spec.Env); err != nil {
+		w.removeQuietly(ctx, name)
+		w.putBack(ctx, aside, from)
+		return stopped("the new container could not be created: " + shortError(err))
+	}
+	for _, network := range spec.ExtraNetworks {
+		if err := w.Docker.ConnectNetwork(ctx, network, name); err != nil {
+			w.removeQuietly(ctx, name)
+			w.putBack(ctx, aside, from)
+			return stopped(fmt.Sprintf("the new container could not join network %s: %s", network, shortError(err)))
+		}
+	}
+	if err := w.Docker.UpdateRestartPolicy(ctx, name, restartPolicy); err != nil {
+		w.logf("Warning: the new container could not be given the restart policy %s (%s)", restartPolicy, shortError(err))
+	}
+	w.logf("Starting %s", name)
+	if err := w.Docker.Start(ctx, name); err != nil {
+		w.Docker.UpdateRestartPolicy(ctx, name, "no")
+		return UndoResult{PreparedStopped, fmt.Sprintf(
+			"PayRam is stopped: the updater recreated its container %s from the same image and settings, but it did not start (%s). Check `docker logs %s`. The locked original is kept, stopped, as %s: do not start it, it exits at once.",
+			recovery.ShellQuote(name), shortError(err), recovery.ShellQuote(name), recovery.ShellQuote(aside))}
+	}
+	w.preparedName = ""
+	return UndoResult{PreparedRecreated, fmt.Sprintf(
+		"The container %s had been prepared for the older version, which locks it so that it exits at once when started, so the updater recreated it from the same image and settings and started it. The locked original is kept, stopped, as %s (remove it with `docker rm %s` when you no longer need it). PayRam's data is untouched.",
+		recovery.ShellQuote(name), recovery.ShellQuote(aside), recovery.ShellQuote(aside))}
+}
+
+// putBack gives a container set aside its name back after a recreate failed.
+func (w *Switch) putBack(ctx context.Context, aside, name string) {
+	if err := w.Docker.Rename(ctx, aside, name); err != nil {
+		w.logf("Warning: %s could not be renamed back to %s: %s", aside, name, shortError(err))
+	}
 }
 
 // prepareAnswer is what the command printed.

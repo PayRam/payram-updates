@@ -150,20 +150,27 @@ func beginContainerRollback(ctx context.Context, cfg *config.Config, targetVersi
 	}
 	var prepErr *rollbackPrepareError
 	if errors.As(err, &prepErr) {
-		// Revert puts the version that ran back: when the command may have
-		// changed its container, Switch.Restore restarts it, so its startup
-		// applies its own login and secrets again.
+		// Revert puts the version that ran back. When the command may have
+		// changed its container, that container is locked (it exits at once
+		// on every start until `payram cancel-rollback`): Switch.Restore
+		// unlocks and restarts it, or replaces it with a new one made from
+		// its own settings, and says which.
 		revertErr := r.Revert(ctx)
 		changed := prepErr.changed()
+		const lastResort = "Restoring a database backup instead is a last resort and can make PayRam send a payout twice if one went out since that backup was taken: do not do it before talking to PayRam support"
 		switch {
 		case revertErr != nil && changed:
-			return nil, fmt.Errorf("%s: %v. The container may have been partly changed and PayRam could not be put back to %s: %v. Run `docker restart %s`, and contact PayRam support if it does not come up", jobs.FailureRollbackPrepareRefused, prepErr.err, currentTag, revertErr, name)
+			return nil, fmt.Errorf("%s: PayRam could not be made ready to go back to %s: %v. Its container may have been changed, and PayRam could not be put back to %s: %v. %s", jobs.FailureRollbackPrepareRefused, tag, prepErr.err, currentTag, revertErr, lastResort)
 		case revertErr != nil:
-			return nil, fmt.Errorf("%s: %v, and PayRam could not be put back to %s: %v", jobs.FailureRollbackPrepareRefused, prepErr.err, currentTag, revertErr)
+			return nil, fmt.Errorf("%s: PayRam could not be made ready to go back to %s: %v, and PayRam could not be put back to %s: %v. %s", jobs.FailureRollbackPrepareRefused, tag, prepErr.err, currentTag, revertErr, lastResort)
 		case changed:
-			return nil, fmt.Errorf("%s: PayRam could not be made ready to go back to %s: %v. Its container may have been partly changed, so it was restarted to apply its own settings again and keeps running %s. Restoring a database backup instead is a last resort and can make PayRam send a payout twice if one went out since that backup was taken: do not do it before talking to PayRam support", jobs.FailureRollbackPrepareRefused, tag, prepErr.err, currentTag)
+			what := "Its container may have been changed; it keeps running " + currentTag + "."
+			if undone := r.sw.Undone(); undone != nil {
+				what = undone.Message + " It keeps running " + currentTag + "."
+			}
+			return nil, fmt.Errorf("%s: PayRam could not be made ready to go back to %s: %v. %s %s", jobs.FailureRollbackPrepareRefused, tag, prepErr.err, what, lastResort)
 		default:
-			return nil, fmt.Errorf("%s: PayRam could not be made ready to go back to %s: %v. Nothing was changed and PayRam keeps running %s. Restoring a database backup instead is a last resort and can make PayRam send a payout twice if one went out since that backup was taken: do not do it before talking to PayRam support", jobs.FailureRollbackPrepareRefused, tag, prepErr.err, currentTag)
+			return nil, fmt.Errorf("%s: PayRam could not be made ready to go back to %s: %v. Nothing was changed and PayRam keeps running %s. %s", jobs.FailureRollbackPrepareRefused, tag, prepErr.err, currentTag, lastResort)
 		}
 	}
 	if err != nil {
@@ -206,8 +213,11 @@ func (r *containerRollback) Revert(ctx context.Context) error {
 			fmt.Sprintf("PayRam was switched back to %s, but its container does not stay up: %v. Check `docker logs %s`.", r.job.FromVersion, err, r.job.ContainerName))
 		return errors.New("the switched-back container does not stay up")
 	}
-	r.finish(jobs.JobStateFailed, jobs.FailureUpgradeRolledBack, "",
-		fmt.Sprintf("The rollback to %s was not completed, so PayRam was switched back to %s and is running.", r.job.ResolvedTarget, r.job.FromVersion))
+	message := fmt.Sprintf("The rollback to %s was not completed, so PayRam was switched back to %s and is running.", r.job.ResolvedTarget, r.job.FromVersion)
+	if undone := r.sw.Undone(); undone != nil {
+		message += " " + undone.Message
+	}
+	r.finish(jobs.JobStateFailed, jobs.FailureUpgradeRolledBack, "", message)
 	return nil
 }
 

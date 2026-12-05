@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/payram/payram-updater/internal/container"
 	"github.com/payram/payram-updater/internal/dockerexec"
 	"github.com/payram/payram-updater/internal/jobs"
 	"github.com/payram/payram-updater/internal/switchover"
@@ -19,6 +20,11 @@ type prepareExec struct {
 	calls  [][]string
 	result dockerexec.ExecResult
 	err    error
+	// docker holds the containers prepare-rollback locks and cancel-rollback
+	// unlocks (nil: the marker is not modelled).
+	docker *switchDocker
+	// cancel is what `payram cancel-rollback` answers; exit 0 removes the marker.
+	cancel dockerexec.ExecResult
 	// notReady makes pg_isready fail (the database is not up).
 	notReady bool
 }
@@ -33,6 +39,26 @@ func (p *prepareExec) Exec(_ context.Context, container string, argv ...string) 
 		}
 		return dockerexec.ExecResult{}, nil
 	}
+	command := strings.Join(argv, " ")
+	if strings.HasSuffix(command, "cancel-rollback") {
+		if p.docker != nil {
+			p.docker.mu.Lock()
+			defer p.docker.mu.Unlock()
+			if c, ok := p.docker.containers[container]; !ok || c.status != "running" {
+				return dockerexec.ExecResult{ExitCode: 1, Stderr: []byte("container " + container + " is not running")}, nil
+			} else if p.cancel.ExitCode == 0 {
+				c.locked = false
+			}
+		}
+		return p.cancel, nil
+	}
+	if strings.HasSuffix(command, "prepare-rollback") && p.docker != nil {
+		p.docker.mu.Lock()
+		if c, ok := p.docker.containers[container]; ok && (p.err != nil || p.result.ExitCode != 2) {
+			c.locked = true
+		}
+		p.docker.mu.Unlock()
+	}
 	return p.result, p.err
 }
 
@@ -42,7 +68,7 @@ func (p *prepareExec) prepareCalls() [][]string {
 	defer p.mu.Unlock()
 	var out [][]string
 	for _, c := range p.calls {
-		if strings.Contains(strings.Join(c, " "), "prepare-rollback") {
+		if strings.HasSuffix(strings.Join(c, " "), "prepare-rollback") {
 			out = append(out, c)
 		}
 	}
@@ -68,10 +94,14 @@ func failedV313UpdateOn(t *testing.T, db *switchBackDatabase, newStatus string, 
 	if err := srv.jobStore.Save(job); err != nil {
 		t.Fatal(err)
 	}
+	exec.docker = docker
 	wire := srv.switchWiring
 	srv.switchWiring = func(sw *switchover.Switch) {
 		wire(sw)
 		sw.Exec = exec
+		sw.RecreateSpec = func(_ context.Context, name string) (*container.ContainerSpec, error) {
+			return &container.ContainerSpec{Options: []string{"-p", "443:443/tcp", docker.get(name).image}, RestartPolicy: "unless-stopped", Image: docker.get(name).image}, nil
+		}
 	}
 	return srv, docker, job, db
 }
@@ -132,11 +162,15 @@ func TestPutPayramBack_FailedPrepareLeavesPayramOnTheNewVersion(t *testing.T) {
 			if restarted := docker.did("restart payram"); restarted != tc.wantChanged {
 				t.Errorf("restarted = %v, want %v: the newer container must restart after a prepare that may have changed it, and only then (%v)", restarted, tc.wantChanged, docker.calls)
 			}
-			if tc.wantChanged && !strings.Contains(saved.Message, "restarted") {
-				t.Errorf("message does not say the container was restarted:\n%s", saved.Message)
+			if tc.wantChanged {
+				for _, want := range []string{"cancel-rollback", "restarted it, and it is running"} {
+					if !strings.Contains(saved.Message, want) {
+						t.Errorf("message must say what was done (%q):\n%s", want, saved.Message)
+					}
+				}
 			}
-			if c := docker.get("payram"); c.status != "running" || c.image != "payramapp/payram:3.13.0" {
-				t.Errorf("payram = %+v, want 3.13.0 left running", c)
+			if c := docker.get("payram"); c.status != "running" || c.image != "payramapp/payram:3.13.0" || c.locked {
+				t.Errorf("payram = %+v, want 3.13.0 left running and not locked", c)
 			}
 			if prev := docker.get("payram-previous"); prev.status == "running" {
 				t.Errorf("the older version must not have been started: %+v", prev)
@@ -145,20 +179,69 @@ func TestPutPayramBack_FailedPrepareLeavesPayramOnTheNewVersion(t *testing.T) {
 	}
 }
 
-func TestPutPayramBack_FailedRestartAfterPrepareSaysHowToDoItByHand(t *testing.T) {
+// The marker cannot be removed, or the restart after it fails: the container
+// is replaced by a new one made from the same image and settings.
+func TestPutPayramBack_ALockedContainerThatCannotBeUnlockedIsRecreated(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(*switchDocker, *prepareExec)
+	}{
+		{"the restart fails", func(d *switchDocker, _ *prepareExec) { d.failRestart = true }},
+		{"cancel-rollback fails", func(_ *switchDocker, e *prepareExec) {
+			e.cancel = dockerexec.ExecResult{ExitCode: 1, Stderr: []byte("cannot remove the marker")}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			exec := &prepareExec{result: dockerexec.ExecResult{ExitCode: 3, Stdout: []byte(`{"ok":false,"changed":true,"error":"half done"}` + "\n")}}
+			srv, docker, job, _ := failedV313Update(t, "running", exec)
+			tc.setup(docker, exec)
+			runFailedSwitchBack(srv, job)
+
+			saved, _ := srv.jobStore.LoadLatest()
+			if saved.FailureCode != jobs.FailureRollbackPrepareRefused {
+				t.Fatalf("job %s: %s", saved.FailureCode, saved.Message)
+			}
+			for _, want := range []string{"recreated it from the same image and settings", "payram-prepared", "docker rm"} {
+				if !strings.Contains(saved.Message, want) {
+					t.Errorf("message misses %q:\n%s", want, saved.Message)
+				}
+			}
+			if c := docker.get("payram"); c.status != "running" || c.image != "payramapp/payram:3.13.0" || c.locked {
+				t.Errorf("payram = %+v, want a new 3.13.0 running", c)
+			}
+			if aside := docker.get("payram-prepared"); aside.status == "running" || aside.image == "" || (tc.name == "cancel-rollback fails" && !aside.locked) {
+				t.Errorf("the old container is kept aside, stopped: %+v", aside)
+			}
+		})
+	}
+}
+
+// When nothing can bring the locked container back, the message says PayRam
+// is stopped and how to recreate it, and nothing starts it.
+func TestPutPayramBack_ALockedContainerThatCannotBeReplacedSaysSo(t *testing.T) {
 	exec := &prepareExec{result: dockerexec.ExecResult{ExitCode: 3, Stdout: []byte(`{"ok":false,"changed":true,"error":"half done"}` + "\n")}}
 	srv, docker, job, _ := failedV313Update(t, "running", exec)
 	docker.failRestart = true
+	wire := srv.switchWiring
+	srv.switchWiring = func(sw *switchover.Switch) {
+		wire(sw)
+		sw.RecreateSpec = func(context.Context, string) (*container.ContainerSpec, error) {
+			return nil, errors.New("docker inspect failed")
+		}
+	}
 	runFailedSwitchBack(srv, job)
 
 	saved, _ := srv.jobStore.LoadLatest()
 	if saved.FailureCode != jobs.FailureRollbackPrepareRefused {
 		t.Fatalf("job %s: %s", saved.FailureCode, saved.Message)
 	}
-	for _, want := range []string{"docker restart payram", "could not be restarted"} {
+	for _, want := range []string{"PayRam is stopped", "docker rm payram", "`docker start` will not work", "can send a payout twice"} {
 		if !strings.Contains(saved.Message, want) {
 			t.Errorf("message misses %q:\n%s", want, saved.Message)
 		}
+	}
+	if strings.Contains(saved.Message, "keeps running") || strings.Contains(saved.Message, "restarted") {
+		t.Errorf("message must not say PayRam runs:\n%s", saved.Message)
 	}
 }
 

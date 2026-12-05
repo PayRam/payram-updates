@@ -384,6 +384,9 @@ func (s *Server) newSwitch() *switchover.Switch {
 		Programs: supervisorPrograms{s: s},
 		Database: switchDatabase{containers: s.containerBackupExec, restorer: s.backupManager},
 		Exec:     s.dockerRunner,
+		RecreateSpec: func(ctx context.Context, name string) (*container.ContainerSpec, error) {
+			return container.NewInspector(s.config.DockerBin, logger.StdLogger()).SameSpec(ctx, name)
+		},
 	}
 	if s.switchWiring != nil {
 		s.switchWiring(sw)

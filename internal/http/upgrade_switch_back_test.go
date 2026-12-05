@@ -35,10 +35,24 @@ type dockerContainer struct {
 	image   string
 	status  string // created, running, exited
 	restart string
+	// locked models core's rollback marker: `payram prepare-rollback` writes
+	// it, and the container then exits at once on every start and restart
+	// until `payram cancel-rollback` removes it. A new container has none.
+	locked bool
 }
 
-func (d *switchDocker) RunWithEnv(context.Context, []string, []string) error {
-	return errors.New("not used")
+func (d *switchDocker) RunWithEnv(_ context.Context, args []string, _ []string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(args) < 3 || args[0] != "create" {
+		return errors.New("not used")
+	}
+	d.calls = append(d.calls, "create "+args[2])
+	if _, taken := d.containers[args[2]]; taken {
+		return fmt.Errorf("name %s in use", args[2])
+	}
+	d.containers[args[2]] = &dockerContainer{image: args[len(args)-1], status: "created", restart: "no"}
+	return nil
 }
 func (d *switchDocker) ConnectNetwork(context.Context, string, string) error { return nil }
 
@@ -54,6 +68,9 @@ func (d *switchDocker) Start(_ context.Context, name string) error {
 		return errors.New("injected start failure")
 	}
 	c.status = "running"
+	if c.locked {
+		c.status = "exited"
+	}
 	return nil
 }
 
@@ -69,6 +86,9 @@ func (d *switchDocker) Restart(_ context.Context, name string) error {
 		return fmt.Errorf("No such container: %s", name)
 	}
 	c.status = "running"
+	if c.locked {
+		c.status = "exited"
+	}
 	return nil
 }
 

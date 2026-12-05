@@ -1,6 +1,7 @@
 package container
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
@@ -349,4 +350,18 @@ func FormatRestartPolicy(policy RestartPolicy) string {
 		return fmt.Sprintf("on-failure:%d", policy.MaximumRetryCount)
 	}
 	return policy.Name
+}
+
+// SameSpec reads a container's settings and builds the settings of a new
+// container made from the same image, ports, mounts, environment and
+// networks (what `docker create` needs to make an identical one). It is how
+// a container that cannot be started again, because `payram prepare-rollback`
+// locked it, is replaced by one that can. Nothing about the container changes.
+func (i *Inspector) SameSpec(ctx context.Context, name string) (*ContainerSpec, error) {
+	state, err := i.ExtractRuntimeState(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	repo, tag := SplitImage(state.Image)
+	return NewDockerRunBuilder(i.logger).BuildContainerSpec(state, &manifest.Manifest{Image: manifest.Image{Repo: repo}}, tag)
 }

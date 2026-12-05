@@ -445,7 +445,11 @@ func runBackupRestore(mgr *backup.Manager, cfg *config.Config) {
 		if revertErr := rollback.Revert(ctx); revertErr != nil {
 			fail(fmt.Errorf("%v\nDatabase NOT restored, and PayRam could not be switched back to the newer version: %v", cause, revertErr))
 		}
-		fail(fmt.Errorf("%v\nDatabase NOT restored; PayRam was switched back to the version it ran before this restore and is running", cause))
+		back := "PayRam was switched back to the version it ran before this restore and is running"
+		if undone := rollback.sw.Undone(); undone != nil {
+			back += ". " + undone.Message
+		}
+		fail(fmt.Errorf("%v\nDatabase NOT restored; %s", cause, back))
 	}
 	if fullRecovery {
 		// The safety backup comes first: once the container is rolled back the

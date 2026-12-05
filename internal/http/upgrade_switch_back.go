@@ -147,18 +147,23 @@ func (s *Server) prepareOlderVersion(ctx context.Context, sw *switchover.Switch,
 	var whereItIs string
 	switch {
 	case changed:
-		// It may be on a state its own version cannot use: restart it so its
-		// startup puts its login and secrets back.
-		if restartErr := sw.RestartPrepared(ctx, name); restartErr != nil {
-			whereItIs = fmt.Sprintf("The new version's container %s may have been partly changed by it and could not be restarted (%v): run `docker restart %s` so it applies its own settings again.", recovery.ShellQuote(name), restartErr, recovery.ShellQuote(name))
-		} else {
-			whereItIs = fmt.Sprintf("The new version's container %s may have been partly changed by it, so the updater restarted it to apply its own settings again.", recovery.ShellQuote(name))
+		// The command locks the container it ran in (it exits at once on every
+		// start until `payram cancel-rollback`), so it is unlocked and
+		// restarted, or replaced by a new one made from its own settings, and
+		// the message says which.
+		result := sw.UndoPrepare(ctx, name, "")
+		s.jobStore.AppendLog(result.Message)
+		switch result.Outcome {
+		case switchover.PreparedStopped:
+			whereItIs = result.Message
+		default:
+			whereItIs = result.Message + " It runs the new version again; check `docker logs " + recovery.ShellQuote(name) + "` if it does not answer."
 		}
 	case startedHere:
 		if err := sw.Docker.Stop(ctx, name); err != nil {
 			s.jobStore.AppendLog(fmt.Sprintf("Warning: %s could not be stopped again: %v", name, err))
 		}
-		whereItIs = fmt.Sprintf("Nothing was changed; the new version's container %s is stopped, as it was.", recovery.ShellQuote(name))
+		whereItIs = fmt.Sprintf("Nothing was changed; the new version's container %s is stopped, as it was. Start it with `docker start %s`.", recovery.ShellQuote(name), recovery.ShellQuote(name))
 	default:
 		sw.LeaveFailedVersion(ctx, job, name)
 		whereItIs = fmt.Sprintf("Nothing was changed and the new version's container %s keeps running.", recovery.ShellQuote(name))
