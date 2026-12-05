@@ -224,9 +224,17 @@ func describeToolFailure(err error, stderr []byte) string {
 	return err.Error()
 }
 
+// Mode bits of a tar header (octal 04000, 02000 and 01000).
+const (
+	modeSetuid = 0o4000
+	modeSetgid = 0o2000
+	modeSticky = 0o1000
+)
+
 // VerifyKeysArchive reads a keys archive to its end and checks that it holds
 // only the keys folder: every entry is keys or below it, with no absolute
-// path, no ".." and no link that could point outside. It returns the number
+// path, no ".." and no link that could point outside, and no setuid, setgid
+// or sticky bit. It returns the number
 // of entries. It never returns an entry's content.
 func VerifyKeysArchive(archivePath string) (int, error) {
 	f, err := os.Open(archivePath)
@@ -255,6 +263,10 @@ func VerifyKeysArchive(archivePath string) (int, error) {
 		case tar.TypeReg, tar.TypeDir:
 		default:
 			return 0, fmt.Errorf("the keys archive holds %q, which is not a plain file or folder", header.Name)
+		}
+		// tar -xp, run as root, restores these bits as they are.
+		if header.Mode&(modeSetuid|modeSetgid|modeSticky) != 0 {
+			return 0, fmt.Errorf("the keys archive holds %q with a setuid, setgid or sticky bit, which no key file has", header.Name)
 		}
 		if _, err := io.Copy(io.Discard, reader); err != nil {
 			return 0, fmt.Errorf("the keys archive is damaged or incomplete: %w", err)

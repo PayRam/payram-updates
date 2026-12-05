@@ -160,13 +160,20 @@ func TestVerifyKeysArchive(t *testing.T) {
 		{"absolute path", tarOf(t, tar.Header{Name: "/root/payram/keys/install.key", Size: 3}), "outside the keys folder"},
 		{"symlink", tarOf(t, tar.Header{Name: "keys/link", Typeflag: tar.TypeSymlink, Linkname: "/etc/shadow"}), "not a plain file"},
 		{"similar prefix", tarOf(t, tar.Header{Name: "keys2/install.key", Size: 3}), "outside the keys folder"},
+		// tar -xp as root would restore these bits: a setuid file in the
+		// keys folder is a way to run as its owner.
+		{"setuid file", tarOf(t, tar.Header{Name: "keys/helper", Size: 3, Mode: 0o4755}), "setuid"},
+		{"setgid file", tarOf(t, tar.Header{Name: "keys/helper", Size: 3, Mode: 0o2755}), "setuid"},
+		{"sticky file", tarOf(t, tar.Header{Name: "keys/helper", Size: 3, Mode: 0o1644}), "setuid"},
+		{"setgid folder", tarOf(t, tar.Header{Name: "keys/sub/", Typeflag: tar.TypeDir, Mode: 0o2775}), "setuid"},
+		{"plain modes are fine", tarOf(t, tar.Header{Name: "keys/install.key", Size: 3, Mode: 0o440}, tar.Header{Name: "keys/", Typeflag: tar.TypeDir, Mode: 0o750}), ""},
 	}
 	for _, tc := range cases {
 		_, err := VerifyKeysArchive(write(tc.data))
 		switch {
-		case tc.name == "good":
+		case tc.name == "good" || tc.wantErr == "" && tc.name != "parent traversal":
 			if err != nil {
-				t.Errorf("good: %v", err)
+				t.Errorf("%s: %v", tc.name, err)
 			}
 		case tc.name == "parent traversal":
 			if err == nil {

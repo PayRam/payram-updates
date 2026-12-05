@@ -572,6 +572,10 @@ func restoreFromFile(ctx context.Context, tc toolCommander, db DBContext, inFile
 	case streamErr != nil && !psqlDiedFirst && !interrupted:
 		// The backup itself could not be streamed to the end; psql got end of
 		// input inside the open transaction and nothing was committed.
+		var refused *guardError
+		if errors.As(streamErr, &refused) {
+			return unchanged("The backup was not restored, and nothing was changed: "+refused.Error(), streamErr)
+		}
 		return unchanged("The backup could not be read to the end: "+messageOf(streamErr), streamErr)
 	}
 
@@ -596,16 +600,27 @@ func writeRestoreStream(ctx context.Context, tc toolCommander, db DBContext, src
 	if _, err := io.WriteString(w, restorePreambleFor(db)); err != nil {
 		return false, err
 	}
+	// The backup's SQL reaches psql through the guard when psql is the
+	// postgres superuser (see restoreGuard).
+	body := w
+	var guard *restoreGuard
+	if db.Access == AccessPeer {
+		guard = newRestoreGuard(w)
+		body = guard
+	}
 	switch format {
 	case "sql":
-		if _, err := io.Copy(w, src); err != nil {
-			return false, err
+		if _, err := io.Copy(body, src); err != nil {
+			return false, guardOr(guard, err)
 		}
 	case "dump":
 		// pg_restore turns the archive into SQL text; it never connects.
 		cmd := tc.toolCommand(db, "pg_restore", true, "--no-owner", "--no-privileges", "-f", "-")
 		logCommand(tc.logger(), cmd)
-		stderr, err := tc.runner().Run(ctx, cmd, src, w)
+		stderr, err := tc.runner().Run(ctx, cmd, src, body)
+		if guard != nil && guard.err != nil {
+			return false, guard.err
+		}
 		if err != nil {
 			return false, &DBError{
 				Code:    failureCode(err, stderr, ErrCodeBackupDamaged),
@@ -614,10 +629,23 @@ func writeRestoreStream(ctx context.Context, tc toolCommander, db DBContext, src
 			}
 		}
 	}
+	if guard != nil {
+		if err := guard.Close(); err != nil {
+			return false, err
+		}
+	}
 	if _, err := io.WriteString(w, restoreEpilogue); err != nil {
 		return true, err
 	}
 	return true, nil
+}
+
+// guardOr is the guard's refusal when it caused err, else err.
+func guardOr(guard *restoreGuard, err error) error {
+	if guard != nil && guard.err != nil {
+		return guard.err
+	}
+	return err
 }
 
 // messageOf is an error's text without a DBError code prefix.
