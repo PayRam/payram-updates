@@ -117,6 +117,9 @@ func stepOf(cmd dbexec.Command) string {
 		}
 		return "tar keys extract"
 	case "test":
+		if cmdHasArg(cmd, "-e") {
+			return "test payout ledger"
+		}
 		return "test keys folder"
 	case "supervisorctl":
 		for _, verb := range []string{"status", "stop", "start"} {
@@ -153,7 +156,7 @@ func postgresTools(override func(step string, cmd dbexec.Command, stdin []byte, 
 			}
 		}
 		switch step {
-		case "test keys folder", "tar keys create", "tar keys extract":
+		case "test keys folder", "test payout ledger", "tar keys create", "tar keys extract":
 			// A container without a keys folder (v3.12 and older): unless a
 			// test says otherwise (withKeysFolder), `test -d` fails.
 			return []byte("no keys folder"), &mockError{msg: "exit status 1"}
@@ -196,6 +199,7 @@ func keysTar(t *testing.T) []byte {
 		{"keys/install.key", "install-key-secret", 0o440, false},
 		{"keys/.install-key-in-file", "", 0o644, false},
 		{"keys/wallet.key", "wallet-key-secret", 0o400, false},
+		{"keys/signed-payouts.log", "payout-1\npayout-2\n", 0o640, false},
 	} {
 		h := &tar.Header{Name: f.name, Mode: f.mode, Size: int64(len(f.body)), Typeflag: tar.TypeReg}
 		if f.dir {

@@ -35,6 +35,11 @@ const (
 	// writes once the install key is safely in InstallKeyFileName. Only
 	// when it exists may a container be created without AES_KEY.
 	InstallKeyMarkerName = ".install-key-in-file"
+	// SignedPayoutsLogName is core's append-only record of the payouts it has
+	// signed, kept in the keys folder and owned by the signing user. It is the
+	// replay ledger: an older copy would let a payout be signed twice, so no
+	// restore ever overwrites it.
+	SignedPayoutsLogName = "signed-payouts.log"
 	// InstallKeyEnv is the variable that carried the install key up to v3.12.
 	InstallKeyEnv = "AES_KEY"
 
@@ -155,6 +160,20 @@ func (i *Inspector) ReadInstallKey(ctx context.Context, state *RuntimeState) (st
 		return "", fmt.Errorf("the install key file %s in %s is empty", InstallKeyPath(state.Env), ContainerName(state.Name))
 	}
 	return key, nil
+}
+
+// SigningPrograms are the supervisord programs that sign or broadcast
+// transactions with the keys in the keys folder. They must not run while the
+// folder's files are replaced.
+var SigningPrograms = []string{
+	"account-processor",
+	"erc20-sweep-approval-processor",
+	"broadcast-scw-deposit-wallet-processor",
+}
+
+// SignedPayoutsLogPath is the replay ledger's file.
+func SignedPayoutsLogPath(env []string) string {
+	return path.Join(KeysDir(env), SignedPayoutsLogName)
 }
 
 var leadingVersion = regexp.MustCompile(`^v?(\d+)\.(\d+)\.(\d+)`)

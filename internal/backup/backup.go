@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/payram/payram-updater/internal/container"
 	"github.com/payram/payram-updater/internal/dbexec"
 	"github.com/payram/payram-updater/internal/jobs"
 )
@@ -749,6 +750,9 @@ type RestoreResult struct {
 	SafetyBackupPath string
 	// Database is what the database holds after the restore.
 	Database dbexec.DatabaseSummary
+	// PayoutLedgerKept says the keys were restored but the container's own
+	// payout log was left as it is (see PayoutLedgerNote).
+	PayoutLedgerKept bool
 	// Warnings are problems that did not stop the restore.
 	Warnings []string
 }
@@ -832,7 +836,7 @@ func (m *Manager) RestoreBackup(ctx context.Context, backupPath string, opts Res
 		return nil, fmt.Errorf("the backup file is damaged or incomplete, so nothing was changed: %w", err)
 	}
 
-	startAgain, err := m.stopAppPrograms(ctx, dbCtx.AppContainer)
+	startAgain, err := m.stopAppPrograms(ctx, dbCtx.AppContainer, fileExists(KeysArchivePath(backupPath)))
 	if err != nil {
 		return nil, err
 	}
@@ -872,13 +876,15 @@ func (m *Manager) RestoreBackup(ctx context.Context, backupPath string, opts Res
 	}
 	result.DBRestored = true
 
-	if err := m.restoreKeys(ctx, dbCtx, backupPath); err != nil {
+	keptLedger, err := m.restoreKeys(ctx, dbCtx, backupPath)
+	if err != nil {
 		// The database is replaced but its keys are not: the restore is
 		// neither done nor undone, and nothing may run on it as it is.
 		return result, &dbexec.RestoreError{Unchanged: false, Err: err,
 			Reason: "The database was restored, but the keys folder from the same backup could not be: " + err.Error() +
-				". The restored data cannot be opened without those keys. Restore them by hand from " + KeysArchivePath(backupPath) + " (tar -xpf into the container's data directory) before starting PayRam."}
+				". The restored data cannot be opened without those keys. Restore them by hand from " + KeysArchivePath(backupPath) + " (tar -xpf into the container's data directory, with --exclude=keys/" + container.SignedPayoutsLogName + " if the container has that file: it is never rolled back) before starting PayRam."}
 	}
+	result.PayoutLedgerKept = keptLedger
 
 	summary, err := pgExec.DescribeDatabase(ctx, dbCtx)
 	if err != nil {
@@ -910,14 +916,14 @@ func verifyKeysArchiveOf(backupPath string) error {
 // restoreKeys puts back the keys archive that was taken with backupPath, when
 // there is one. A backup without it (v3.12 and older, or a manual dump) has
 // nothing to restore.
-func (m *Manager) restoreKeys(ctx context.Context, dbCtx dbexec.DBContext, backupPath string) error {
+func (m *Manager) restoreKeys(ctx context.Context, dbCtx dbexec.DBContext, backupPath string) (keptLedger bool, err error) {
 	archive := KeysArchivePath(backupPath)
 	if !fileExists(archive) {
-		return nil
+		return false, nil
 	}
 	name := appContainer(dbCtx)
 	if name == "" {
-		return fmt.Errorf("the PayRam container is not known")
+		return false, fmt.Errorf("the PayRam container is not known")
 	}
 	return m.keys().restore(ctx, name, archive)
 }

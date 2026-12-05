@@ -2,11 +2,13 @@ package backup
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/payram/payram-updater/internal/container"
 	"github.com/payram/payram-updater/internal/dbexec"
 )
 
@@ -26,50 +28,77 @@ const programsStartTimeout = 2 * time.Minute
 // STARTING programs are stopped. The returned function starts exactly those
 // again; call it once, always, whatever happened in between.
 //
+// The signing programs (container.SigningPrograms) are stopped even when the
+// configured exclusions name them: nothing may sign while keys are replaced.
+//
 // When the container is unknown or has no supervisorctl, the restore goes
 // on with a warning: PostgreSQL's locks then keep the replacement consistent,
-// but a writer may see errors while it runs.
-func (m *Manager) stopAppPrograms(ctx context.Context, container string) (func() error, error) {
+// but a writer may see errors while it runs. With keysToRestore it does not
+// go on: the signing programs would run while their keys are replaced, so it
+// stops before anything was changed.
+func (m *Manager) stopAppPrograms(ctx context.Context, containerName string, keysToRestore bool) (func() error, error) {
 	nothing := func() error { return nil }
-	if container == "" {
-		m.Logger.Printf("Warning: the PayRam container is not known, so its programs were not stopped; make sure nothing writes to the database during the restore")
+	if containerName == "" {
+		if keysToRestore {
+			return nil, errors.New("the PayRam containerName is not known, so its signing programs cannot be stopped while the keys are restored; nothing was changed")
+		}
+		m.Logger.Printf("Warning: the PayRam containerName is not known, so its programs were not stopped; make sure nothing writes to the database during the restore")
 		return nothing, nil
 	}
 
-	status, err := m.runSupervisorctl(ctx, container, "status")
+	status, err := m.runSupervisorctl(ctx, containerName, "status")
 	programs, parsed := ParseSupervisorStatus(status)
 	if err != nil && !parsed {
 		// supervisorctl exits 3 when some program is not RUNNING; that output
 		// still parses. Anything else means it is not usable here.
-		m.Logger.Printf("Warning: supervisorctl is not available in %s (%s); PayRam's programs were not stopped for the restore", container, dbexec.TruncateOutput([]byte(err.Error())))
+		if keysToRestore {
+			return nil, fmt.Errorf("supervisorctl is not available in %s (%s), so its signing programs cannot be stopped while the keys are restored; nothing was changed", containerName, dbexec.TruncateOutput([]byte(err.Error())))
+		}
+		m.Logger.Printf("Warning: supervisorctl is not available in %s (%s); PayRam's programs were not stopped for the restore", containerName, dbexec.TruncateOutput([]byte(err.Error())))
 		return nothing, nil
 	}
 
-	toStop := AppPrograms(programs, nil, m.Config.SupervisorExclude, "RUNNING", "STARTING")
+	exclude := withoutSigningPrograms(m.Config.SupervisorExclude)
+	toStop := AppPrograms(programs, nil, exclude, "RUNNING", "STARTING")
 	if len(toStop) == 0 {
-		m.Logger.Printf("No PayRam programs are running in %s; nothing to stop", container)
+		m.Logger.Printf("No PayRam programs are running in %s; nothing to stop", containerName)
 		return nothing, nil
 	}
 
 	startAgain := func() error {
 		startCtx, cancel := context.WithTimeout(context.Background(), programsStartTimeout)
 		defer cancel()
-		m.Logger.Printf("Starting PayRam's programs again in %s: %s", container, strings.Join(toStop, ", "))
-		if _, err := m.runSupervisorctl(startCtx, container, append([]string{"start"}, toStop...)...); err != nil {
+		m.Logger.Printf("Starting PayRam's programs again in %s: %s", containerName, strings.Join(toStop, ", "))
+		if _, err := m.runSupervisorctl(startCtx, containerName, append([]string{"start"}, toStop...)...); err != nil {
 			return fmt.Errorf("PayRam's programs (%s) could not be started again: %v. Start them with: docker exec %s supervisorctl start %s",
-				strings.Join(toStop, ", "), err, container, strings.Join(toStop, " "))
+				strings.Join(toStop, ", "), err, containerName, strings.Join(toStop, " "))
 		}
 		return nil
 	}
 
-	m.Logger.Printf("Stopping PayRam's programs in %s so nothing writes to the database: %s", container, strings.Join(toStop, ", "))
-	if _, err := m.runSupervisorctl(ctx, container, append([]string{"stop"}, toStop...)...); err != nil {
+	m.Logger.Printf("Stopping PayRam's programs in %s so nothing writes to the database: %s", containerName, strings.Join(toStop, ", "))
+	if _, err := m.runSupervisorctl(ctx, containerName, append([]string{"stop"}, toStop...)...); err != nil {
 		if startErr := startAgain(); startErr != nil {
 			m.Logger.Printf("Warning: %v", startErr)
 		}
-		return nil, fmt.Errorf("could not stop PayRam's programs in %s before the restore, so nothing was changed: %v", container, err)
+		return nil, fmt.Errorf("could not stop PayRam's programs in %s before the restore, so nothing was changed: %v", containerName, err)
 	}
 	return startAgain, nil
+}
+
+// withoutSigningPrograms is exclude minus the signing programs.
+func withoutSigningPrograms(exclude []string) []string {
+	signing := make(map[string]bool, len(container.SigningPrograms))
+	for _, name := range container.SigningPrograms {
+		signing[name] = true
+	}
+	var kept []string
+	for _, name := range exclude {
+		if !signing[name] {
+			kept = append(kept, name)
+		}
+	}
+	return kept
 }
 
 // AppPrograms returns, sorted, the PayRam programs among a parsed

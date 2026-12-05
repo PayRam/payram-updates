@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/payram/payram-updater/internal/container"
 	"github.com/payram/payram-updater/internal/dbexec"
 )
 
@@ -53,7 +54,7 @@ func TestExecuteBackup_KeysFolderIsASeparatePrivateArchiveNextToTheDump(t *testi
 	if result.KeysSize != info.Size() || result.KeysWarning != KeysBackupWarning || !strings.Contains(result.KeysWarning, "keys") {
 		t.Errorf("result = %+v", result)
 	}
-	if n, err := VerifyKeysArchive(result.KeysPath); err != nil || n != 4 {
+	if n, err := VerifyKeysArchive(result.KeysPath); err != nil || n != 5 {
 		t.Errorf("the archive must be readable: %d entries, %v", n, err)
 	}
 
@@ -283,4 +284,141 @@ func TestPruneBackups_RemovesTheKeysArchiveWithItsBackup(t *testing.T) {
 
 func asRestoreError(err error, target **dbexec.RestoreError) bool {
 	return errors.As(err, target)
+}
+
+// entryNames lists the entries of a tar stream.
+func entryNames(t *testing.T, stream []byte) []string {
+	t.Helper()
+	var names []string
+	r := tar.NewReader(bytes.NewReader(stream))
+	for {
+		h, err := r.Next()
+		if err == io.EOF {
+			return names
+		}
+		if err != nil {
+			t.Fatalf("tar stream: %v", err)
+		}
+		names = append(names, h.Name)
+	}
+}
+
+// keysRestore describes a restore of a backup that has a keys archive.
+type keysRestore struct {
+	ledgerExists bool     // the container already has signed-payouts.log
+	exclude      []string // SUPERVISOR_EXCLUDE
+	status       string   // supervisorctl status output; "" is the default
+	noSupervisor bool     // supervisorctl cannot be run at all
+}
+
+// run restores and returns what tar was given, the runner and the error.
+func (k keysRestore) run(t *testing.T) (extracted []byte, runner *fakeRunner, err error) {
+	t.Helper()
+	mgr, runner, backupPath := newRestoreManager(t, nil)
+	if k.exclude != nil {
+		mgr.Config.SupervisorExclude = k.exclude
+	}
+	base := withKeysFolder(t, postgresTools(nil), &extracted)
+	runner.handle = func(cmd dbexec.Command, stdin []byte, stdout io.Writer) ([]byte, error) {
+		switch step := stepOf(cmd); {
+		case step == "test payout ledger":
+			if k.ledgerExists {
+				return nil, nil
+			}
+			return nil, &mockError{msg: "exit status 1"}
+		case strings.HasPrefix(step, "supervisorctl") && k.noSupervisor:
+			return []byte("exec: \"supervisorctl\": executable file not found"), &mockError{msg: "exit status 127"}
+		case step == "supervisorctl status" && k.status != "":
+			io.WriteString(stdout, k.status)
+			return nil, nil
+		}
+		return base(cmd, stdin, stdout)
+	}
+	if err := os.WriteFile(KeysArchivePath(backupPath), keysTar(t), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = mgr.RestoreBackup(context.Background(), backupPath, RestoreOptions{Confirmed: true})
+	return extracted, runner, err
+}
+
+func TestRestoreKeys_NeverRollsBackThePayoutLedger(t *testing.T) {
+	// signed-payouts.log is core's append-only record of payouts already
+	// signed. An older copy would let a payout be signed twice.
+	extracted, runner, err := keysRestore{ledgerExists: true}.run(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := entryNames(t, extracted)
+	for _, n := range names {
+		if n == "keys/signed-payouts.log" {
+			t.Fatalf("the payout ledger of the running container must not be overwritten: %v", names)
+		}
+	}
+	for _, want := range []string{"keys/install.key", "keys/wallet.key", "keys/.install-key-in-file"} {
+		found := false
+		for _, n := range names {
+			found = found || n == want
+		}
+		if !found {
+			t.Errorf("%s must still be restored: %v", want, names)
+		}
+	}
+	if got := runner.callsOf("test payout ledger")[0].Cmd.Args; strings.Join(got, " ") != "exec payram-test test -e /root/payram/keys/signed-payouts.log" {
+		t.Errorf("the ledger is looked for with %v", got)
+	}
+}
+
+func TestRestoreKeys_LedgerComesBackOnlyWhereThereIsNoneToRollBack(t *testing.T) {
+	// A fresh container being restored from a backup has no ledger yet: the
+	// archive's copy is the only one there is.
+	extracted, _, err := keysRestore{}.run(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(extracted) != string(keysTar(t)) {
+		t.Error("with no ledger in the container the archive is streamed unchanged")
+	}
+}
+
+func TestRestoreKeys_SigningProgramsAreStoppedWhateverTheExcludeListSays(t *testing.T) {
+	var status strings.Builder
+	for _, p := range container.SigningPrograms {
+		status.WriteString(p + "   RUNNING   pid 20, uptime 1:00:00\n")
+	}
+	status.WriteString("postgres   RUNNING   pid 9, uptime 1:00:00\n")
+	_, runner, err := keysRestore{
+		ledgerExists: true,
+		exclude:      append([]string{"postgres"}, container.SigningPrograms...),
+		status:       status.String(),
+	}.run(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := strings.Join(runner.callsOf("supervisorctl stop")[0].Cmd.Args, " ")
+	for _, p := range container.SigningPrograms {
+		if !strings.Contains(stop, p) {
+			t.Errorf("%s keeps running during the keys restore: %s", p, stop)
+		}
+	}
+	if strings.Contains(stop, "postgres") {
+		t.Errorf("the database must keep running: %s", stop)
+	}
+	start := strings.Join(runner.callsOf("supervisorctl start")[0].Cmd.Args, " ")
+	for _, p := range container.SigningPrograms {
+		if !strings.Contains(start, p) {
+			t.Errorf("%s is not started again: %s", p, start)
+		}
+	}
+}
+
+func TestRestoreKeys_RefusedWhileSigningProgramsCannotBeStopped(t *testing.T) {
+	_, runner, err := keysRestore{ledgerExists: true, noSupervisor: true}.run(t)
+	if err == nil || !strings.Contains(err.Error(), "nothing was changed") {
+		t.Fatalf("a keys restore without a way to stop the signers must refuse before changing anything: %v", err)
+	}
+	for _, step := range runner.steps() {
+		if step == "psql restore" || step == "tar keys extract" {
+			t.Errorf("%s ran although the signing programs could not be stopped: %v", step, runner.steps())
+		}
+	}
 }

@@ -327,7 +327,7 @@ func printRestoreSummary(out io.Writer, item backup.BackupListItem, now time.Tim
 	fmt.Fprintf(out, "\nWARNING: every payment, deposit and payout recorded after this backup was taken\n")
 	fmt.Fprintf(out, "will be removed from the database. A payout sent since then can be sent a second time.\n")
 	if item.KeysFile != "" {
-		fmt.Fprintf(out, "\nThe keys folder saved with this backup (%s) is restored too.\n", filepath.Base(item.KeysFile))
+		fmt.Fprintf(out, "\nThe keys folder saved with this backup (%s) is restored too. %s\n", filepath.Base(item.KeysFile), backup.PayoutLedgerNote)
 	}
 }
 

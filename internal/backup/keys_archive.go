@@ -129,31 +129,92 @@ func (a keysArchiver) backUp(ctx context.Context, containerName, backupPath stri
 	return &KeysArchive{Path: target, Size: info.Size()}, nil
 }
 
+// PayoutLedgerNote is what a restore's summary says about the payout replay
+// ledger, so no message claims the restore wrote it.
+const PayoutLedgerNote = "The payout log (" + container.SignedPayoutsLogName + ") is never rolled back: it is the record of payouts already signed, and an older copy would let one be signed twice."
+
 // restore extracts a keys archive into containerName's data directory. Files
 // the archive holds replace the ones there; files it does not hold are left
 // alone. The archive is checked first (VerifyKeysArchive): only keys/... entries
 // are ever extracted.
-func (a keysArchiver) restore(ctx context.Context, containerName, archivePath string) error {
+//
+// The payout replay ledger is the exception: when the container already has
+// one it is left exactly as it is (the archive's copy is dropped from the
+// stream), because it only ever grows and the archive's copy is older. It is
+// restored only into a container that has none, where there is nothing to
+// roll back. keptLedger says the container's own was kept.
+//
+// The caller has stopped the signing programs; nothing is unlinked under a
+// running signer.
+func (a keysArchiver) restore(ctx context.Context, containerName, archivePath string) (keptLedger bool, err error) {
 	if _, err := VerifyKeysArchive(archivePath); err != nil {
-		return err
+		return false, err
 	}
-	dataDir, _, err := a.dirs(ctx, containerName)
+	dataDir, keysDir, err := a.dirs(ctx, containerName)
 	if err != nil {
-		return err
+		return false, err
 	}
 	src, err := os.Open(archivePath)
 	if err != nil {
-		return fmt.Errorf("cannot open the keys archive: %w", err)
+		return false, fmt.Errorf("cannot open the keys archive: %w", err)
 	}
 	defer src.Close()
+
+	var stream io.Reader = src
+	ledger := path.Join(keysDir, container.SignedPayoutsLogName)
+	if _, existsErr := a.runner.Run(ctx, a.docker(containerName, "test", "-e", ledger), nil, nil); existsErr == nil {
+		filtered, dropped, err := withoutPayoutLedger(src)
+		if err != nil {
+			return false, fmt.Errorf("could not prepare the keys archive for restoring: %w", err)
+		}
+		if dropped {
+			stream, keptLedger = filtered, true
+			a.logger.Printf("Keeping %s as it is in %s: the payout log is never rolled back", ledger, containerName)
+		} else if _, err := src.Seek(0, io.SeekStart); err != nil {
+			return false, err
+		}
+	}
+
 	a.logger.Printf("Restoring the keys folder from %s into %s", archivePath, containerName)
 	// -p keeps the modes (the files are 0400/0440/0444 for different owners),
 	// and tar run as root in the container restores the owners too.
-	stderr, err := a.runner.Run(ctx, a.docker("-i", containerName, "tar", "-C", dataDir, "-xpf", "-"), src, nil)
+	stderr, err := a.runner.Run(ctx, a.docker("-i", containerName, "tar", "-C", dataDir, "-xpf", "-"), stream, nil)
 	if err != nil {
-		return fmt.Errorf("tar could not extract the keys into %s: %s", containerName, describeToolFailure(err, stderr))
+		return false, fmt.Errorf("tar could not extract the keys into %s: %s", containerName, describeToolFailure(err, stderr))
 	}
-	return nil
+	return keptLedger, nil
+}
+
+// withoutPayoutLedger copies a tar stream without the payout ledger's entry.
+// dropped is false when the stream had none (the copy is then not needed).
+func withoutPayoutLedger(archive io.Reader) (copied io.Reader, dropped bool, err error) {
+	var out bytes.Buffer
+	writer := tar.NewWriter(&out)
+	reader := tar.NewReader(archive)
+	skip := path.Join(container.KeysFolderName, container.SignedPayoutsLogName)
+	for {
+		header, err := reader.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		if path.Clean(header.Name) == skip {
+			dropped = true
+			continue
+		}
+		if err := writer.WriteHeader(header); err != nil {
+			return nil, false, err
+		}
+		if _, err := io.Copy(writer, reader); err != nil {
+			return nil, false, err
+		}
+	}
+	if err := writer.Close(); err != nil {
+		return nil, false, err
+	}
+	return &out, dropped, nil
 }
 
 func describeToolFailure(err error, stderr []byte) string {
