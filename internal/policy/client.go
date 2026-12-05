@@ -11,6 +11,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	goversion "github.com/hashicorp/go-version"
 )
 
 const maxResponseSize = 1 * 1024 * 1024 // 1MB
@@ -34,10 +36,41 @@ type Breakpoint struct {
 // The dashboard will stop at the highest release below this version and
 // return MANUAL_UPGRADE_REQUIRED — the operator must SSH and upgrade
 // through this version before the dashboard can continue.
+//
+// MinUpdater names the first payram-updater release that knows how to take
+// PayRam through this version. An updater at or above it passes the stop
+// point as if it were not there; every older updater, which does not know
+// the field, stops at it as it always did. That is how a release that needs
+// a newer updater is kept from the ones that cannot handle it: a top-level
+// "minimum updater" field would simply be ignored by them.
 type StopPoint struct {
-	Version string `json:"version"`
-	Reason  string `json:"reason"`
-	Docs    string `json:"docs"`
+	Version    string `json:"version"`
+	Reason     string `json:"reason"`
+	Docs       string `json:"docs"`
+	MinUpdater string `json:"min_updater,omitempty"`
+}
+
+// PassedBy reports whether an updater at updaterVersion passes this stop
+// point: it names a minimum updater, and this one is at or above it. "dev"
+// (a local build) passes; a version that is empty or cannot be read does not.
+func (sp StopPoint) PassedBy(updaterVersion string) bool {
+	minimum := strings.TrimPrefix(strings.TrimSpace(sp.MinUpdater), "v")
+	if minimum == "" {
+		return false
+	}
+	have := strings.TrimPrefix(strings.TrimSpace(updaterVersion), "v")
+	if have == "dev" {
+		return true
+	}
+	haveVer, err := goversion.NewVersion(have)
+	if err != nil {
+		return false
+	}
+	minVer, err := goversion.NewVersion(minimum)
+	if err != nil {
+		return false
+	}
+	return haveVer.GreaterThanOrEqual(minVer)
 }
 
 // Policy represents the update policy fetched from GitHub.

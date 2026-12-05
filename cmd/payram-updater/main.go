@@ -3,6 +3,8 @@ package main
 import (
 	"fmt"
 	"os"
+
+	"github.com/payram/payram-updater/internal/config"
 )
 
 // version is the release this binary was built from. Release builds set it
@@ -10,6 +12,7 @@ import (
 var version = "dev"
 
 func main() {
+	config.SetUpdaterVersion(version)
 	if len(os.Args) < 2 {
 		// Default command is "serve"
 		runServe()

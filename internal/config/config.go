@@ -32,7 +32,18 @@ const (
 // Container runtime details (ports, env vars, mounts, networks) are discovered
 // via Docker inspection and overlaid with manifest settings. Only job state,
 // logs, and backups are persisted.
+// updaterVersion is the release of the running binary, set once by main
+// (SetUpdaterVersion) before any configuration is loaded.
+var updaterVersion string
+
+// SetUpdaterVersion records which release this binary is, so Load can put it
+// in Config.UpdaterVersion. "dev" is a local build.
+func SetUpdaterVersion(version string) { updaterVersion = version }
+
 type Config struct {
+	// UpdaterVersion is this updater's release ("dev" for a local build); the
+	// policy's stop points that name a minimum updater are compared with it.
+	UpdaterVersion            string
 	Port                      int
 	PolicyURL                 string
 	RuntimeManifestURL        string
@@ -85,6 +96,7 @@ func Load() (*Config, error) {
 	// testing mode that must be asked for (a missing key used to make dashboard
 	// updates silently do nothing).
 	cfg := &Config{
+		UpdaterVersion:            updaterVersion,
 		Port:                      getEnvInt("UPDATER_PORT", 2567),
 		PolicyURL:                 os.Getenv("POLICY_URL"),
 		RuntimeManifestURL:        os.Getenv("RUNTIME_MANIFEST_URL"),
