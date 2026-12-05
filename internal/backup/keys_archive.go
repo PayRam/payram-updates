@@ -131,7 +131,7 @@ func (a keysArchiver) backUp(ctx context.Context, containerName, backupPath stri
 
 // PayoutLedgerNote is what a restore's summary says about the payout replay
 // ledger, so no message claims the restore wrote it.
-const PayoutLedgerNote = "The payout log (" + container.SignedPayoutsLogName + ") is never rolled back: it is the record of payouts already signed, and an older copy would let one be signed twice."
+const PayoutLedgerNote = "The payout log (" + container.SignedPayoutsLogName + ", with its length record " + container.SignedPayoutsSizeName + ") is never rolled back: it is the record of payouts already signed, and an older copy would let one be signed twice."
 
 // restore extracts a keys archive into containerName's data directory. Files
 // the archive holds replace the ones there; files it does not hold are left
@@ -161,15 +161,14 @@ func (a keysArchiver) restore(ctx context.Context, containerName, archivePath st
 	defer src.Close()
 
 	var stream io.Reader = src
-	ledger := path.Join(keysDir, container.SignedPayoutsLogName)
-	if _, existsErr := a.runner.Run(ctx, a.docker(containerName, "test", "-e", ledger), nil, nil); existsErr == nil {
+	if a.hasPayoutLedger(ctx, containerName, keysDir) {
 		filtered, dropped, err := withoutPayoutLedger(src)
 		if err != nil {
 			return false, fmt.Errorf("could not prepare the keys archive for restoring: %w", err)
 		}
 		if dropped {
 			stream, keptLedger = filtered, true
-			a.logger.Printf("Keeping %s as it is in %s: the payout log is never rolled back", ledger, containerName)
+			a.logger.Printf("Keeping the payout log and its length record in %s as they are: the ledger is never rolled back", path.Join(keysDir, container.SignedPayoutsLogName))
 		} else if _, err := src.Seek(0, io.SeekStart); err != nil {
 			return false, err
 		}
@@ -185,13 +184,29 @@ func (a keysArchiver) restore(ctx context.Context, containerName, archivePath st
 	return keptLedger, nil
 }
 
-// withoutPayoutLedger copies a tar stream without the payout ledger's entry.
-// dropped is false when the stream had none (the copy is then not needed).
+// hasPayoutLedger says the container holds any file of the payout ledger (the
+// log or its length record): the two are one unit, so then neither is
+// restored.
+func (a *keysArchiver) hasPayoutLedger(ctx context.Context, containerName, keysDir string) bool {
+	for _, name := range container.PayoutLedgerFiles {
+		if _, err := a.runner.Run(ctx, a.docker(containerName, "test", "-e", path.Join(keysDir, name)), nil, nil); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// withoutPayoutLedger copies a tar stream without the payout ledger's entries
+// (the log and its length record). dropped is false when the stream had
+// none (the copy is then not needed).
 func withoutPayoutLedger(archive io.Reader) (copied io.Reader, dropped bool, err error) {
 	var out bytes.Buffer
 	writer := tar.NewWriter(&out)
 	reader := tar.NewReader(archive)
-	skip := path.Join(container.KeysFolderName, container.SignedPayoutsLogName)
+	skip := map[string]bool{}
+	for _, name := range container.PayoutLedgerFiles {
+		skip[path.Join(container.KeysFolderName, name)] = true
+	}
 	for {
 		header, err := reader.Next()
 		if err == io.EOF {
@@ -200,7 +215,7 @@ func withoutPayoutLedger(archive io.Reader) (copied io.Reader, dropped bool, err
 		if err != nil {
 			return nil, false, err
 		}
-		if path.Clean(header.Name) == skip {
+		if skip[path.Clean(header.Name)] {
 			dropped = true
 			continue
 		}

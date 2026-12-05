@@ -54,7 +54,7 @@ func TestExecuteBackup_KeysFolderIsASeparatePrivateArchiveNextToTheDump(t *testi
 	if result.KeysSize != info.Size() || result.KeysWarning != KeysBackupWarning || !strings.Contains(result.KeysWarning, "keys") {
 		t.Errorf("result = %+v", result)
 	}
-	if n, err := VerifyKeysArchive(result.KeysPath); err != nil || n != 5 {
+	if n, err := VerifyKeysArchive(result.KeysPath); err != nil || n != 6 {
 		t.Errorf("the archive must be readable: %d entries, %v", n, err)
 	}
 
@@ -312,10 +312,14 @@ func entryNames(t *testing.T, stream []byte) []string {
 
 // keysRestore describes a restore of a backup that has a keys archive.
 type keysRestore struct {
-	ledgerExists bool     // the container already has signed-payouts.log
+	ledgerExists bool     // the container already has signed-payouts.log (and .size, unless noSizeFile)
+	noSizeFile   bool     // ... but not signed-payouts.size
+	onlySizeFile bool     // the container has signed-payouts.size but no .log
 	exclude      []string // SUPERVISOR_EXCLUDE
 	status       string   // supervisorctl status output; "" is the default
 	noSupervisor bool     // supervisorctl cannot be run at all
+	failExtract  bool     // tar cannot write the keys back
+	noKeysFile   bool     // the backup has no keys archive
 }
 
 // run restores and returns what tar was given, the runner and the error.
@@ -329,10 +333,17 @@ func (k keysRestore) run(t *testing.T) (extracted []byte, runner *fakeRunner, er
 	runner.handle = func(cmd dbexec.Command, stdin []byte, stdout io.Writer) ([]byte, error) {
 		switch step := stepOf(cmd); {
 		case step == "test payout ledger":
-			if k.ledgerExists {
+			if k.ledgerExists && !k.onlySizeFile {
 				return nil, nil
 			}
 			return nil, &mockError{msg: "exit status 1"}
+		case step == "test payout ledger size":
+			if (k.ledgerExists && !k.noSizeFile) || k.onlySizeFile {
+				return nil, nil
+			}
+			return nil, &mockError{msg: "exit status 1"}
+		case step == "tar keys extract" && k.failExtract:
+			return []byte("tar: Cannot open: No space left on device"), &mockError{msg: "exit status 2"}
 		case strings.HasPrefix(step, "supervisorctl") && k.noSupervisor:
 			return []byte("exec: \"supervisorctl\": executable file not found"), &mockError{msg: "exit status 127"}
 		case step == "supervisorctl status" && k.status != "":
@@ -341,8 +352,10 @@ func (k keysRestore) run(t *testing.T) (extracted []byte, runner *fakeRunner, er
 		}
 		return base(cmd, stdin, stdout)
 	}
-	if err := os.WriteFile(KeysArchivePath(backupPath), keysTar(t), 0o600); err != nil {
-		t.Fatal(err)
+	if !k.noKeysFile {
+		if err := os.WriteFile(KeysArchivePath(backupPath), keysTar(t), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	_, err = mgr.RestoreBackup(context.Background(), backupPath, RestoreOptions{Confirmed: true})
 	return extracted, runner, err
@@ -357,8 +370,8 @@ func TestRestoreKeys_NeverRollsBackThePayoutLedger(t *testing.T) {
 	}
 	names := entryNames(t, extracted)
 	for _, n := range names {
-		if n == "keys/signed-payouts.log" {
-			t.Fatalf("the payout ledger of the running container must not be overwritten: %v", names)
+		if n == "keys/signed-payouts.log" || n == "keys/signed-payouts.size" {
+			t.Fatalf("the payout ledger of the running container must not be overwritten, nor its length record: %v", names)
 		}
 	}
 	for _, want := range []string{"keys/install.key", "keys/wallet.key", "keys/.install-key-in-file"} {
@@ -375,6 +388,33 @@ func TestRestoreKeys_NeverRollsBackThePayoutLedger(t *testing.T) {
 	}
 }
 
+// signed-payouts.size is core's floor for the ledger's length: it is what
+// catches a truncated or swapped ledger. Restoring an older, smaller one over
+// the current would lower that floor to the backup's length, so the two files
+// are one unit: kept together whichever of them the container has.
+func TestRestoreKeys_LedgerAndItsLengthRecordAreOneUnit(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		k    keysRestore
+	}{
+		{"both files exist", keysRestore{ledgerExists: true}},
+		{"the log exists, the length record does not", keysRestore{ledgerExists: true, noSizeFile: true}},
+		{"only the length record exists", keysRestore{ledgerExists: true, onlySizeFile: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			extracted, _, err := tc.k.run(t)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, n := range entryNames(t, extracted) {
+				if n == "keys/signed-payouts.log" || n == "keys/signed-payouts.size" {
+					t.Errorf("%s must not be restored over the container's own ledger unit", n)
+				}
+			}
+		})
+	}
+}
+
 func TestRestoreKeys_LedgerComesBackOnlyWhereThereIsNoneToRollBack(t *testing.T) {
 	// A fresh container being restored from a backup has no ledger yet: the
 	// archive's copy is the only one there is.
@@ -383,7 +423,7 @@ func TestRestoreKeys_LedgerComesBackOnlyWhereThereIsNoneToRollBack(t *testing.T)
 		t.Fatal(err)
 	}
 	if string(extracted) != string(keysTar(t)) {
-		t.Error("with no ledger in the container the archive is streamed unchanged")
+		t.Error("with no ledger (and no length record) in the container the archive is streamed unchanged")
 	}
 }
 
@@ -427,5 +467,87 @@ func TestRestoreKeys_RefusedWhileSigningProgramsCannotBeStopped(t *testing.T) {
 		if step == "psql restore" || step == "tar keys extract" {
 			t.Errorf("%s ran although the signing programs could not be stopped: %v", step, runner.steps())
 		}
+	}
+}
+
+func runningPrograms(names ...string) string {
+	var status strings.Builder
+	for _, name := range names {
+		status.WriteString(name + "   RUNNING   pid 20, uptime 1:00:00\n")
+	}
+	return status.String()
+}
+
+// With keys to restore the exclude list is not consulted at all: a signing
+// program core adds later must not be excludable by accident.
+func TestRestoreKeys_ExcludeListIsIgnoredWhileKeysAreRestored(t *testing.T) {
+	_, runner, err := keysRestore{
+		ledgerExists: true,
+		exclude:      []string{"web-ui", "newly-added-signer-processor"},
+		status:       runningPrograms("web-ui", "newly-added-signer-processor", "account-processor", "postgres"),
+	}.run(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := strings.Join(runner.callsOf("supervisorctl stop")[0].Cmd.Args, " ")
+	for _, want := range []string{"web-ui", "newly-added-signer-processor", "account-processor"} {
+		if !strings.Contains(stop, want) {
+			t.Errorf("%s keeps running during a keys restore: %s", want, stop)
+		}
+	}
+	if strings.Contains(stop, "postgres") {
+		t.Errorf("the database keeps running: %s", stop)
+	}
+}
+
+// Without keys to restore the exclude list is honoured, as it always was.
+func TestRestore_ExcludeListIsHonouredWhenThereAreNoKeysToRestore(t *testing.T) {
+	_, runner, err := keysRestore{
+		noKeysFile: true,
+		exclude:    []string{"web-ui"},
+		status:     runningPrograms("web-ui", "account-processor", "postgres"),
+	}.run(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := strings.Join(runner.callsOf("supervisorctl stop")[0].Cmd.Args, " ")
+	if strings.Contains(stop, "web-ui") || !strings.Contains(stop, "account-processor") {
+		t.Errorf("stop = %s: web-ui is excluded, the rest is stopped", stop)
+	}
+}
+
+// The database was restored but its keys were not: nothing may sign on it as
+// it is. The signing programs stay stopped, and the message says so and how to
+// start them; the other programs start again.
+func TestRestoreKeys_FailedKeysRestoreLeavesTheSigningProgramsStopped(t *testing.T) {
+	_, runner, err := keysRestore{
+		ledgerExists: true,
+		failExtract:  true,
+		status:       runningPrograms("web-ui", "account-processor", "erc20-sweep-approval-processor", "postgres"),
+	}.run(t)
+	var restoreErr *dbexec.RestoreError
+	if !asRestoreError(err, &restoreErr) {
+		t.Fatalf("err = %v", err)
+	}
+	starts := runner.callsOf("supervisorctl start")
+	if len(starts) != 1 {
+		t.Fatalf("the programs that may run start again, once: %v", starts)
+	}
+	started := strings.Join(starts[0].Cmd.Args, " ")
+	if !strings.Contains(started, "web-ui") {
+		t.Errorf("programs that do not sign start again: %s", started)
+	}
+	for _, p := range container.SigningPrograms {
+		if strings.Contains(started, p) {
+			t.Errorf("%s must stay stopped on a half-restored keys folder: %s", p, started)
+		}
+	}
+	for _, want := range []string{"account-processor", "erc20-sweep-approval-processor", "stopped", "supervisorctl start account-processor erc20-sweep-approval-processor", "--exclude=keys/signed-payouts.log", "--exclude=keys/signed-payouts.size"} {
+		if !strings.Contains(restoreErr.Reason, want) {
+			t.Errorf("reason misses %q: %s", want, restoreErr.Reason)
+		}
+	}
+	if strings.Contains(restoreErr.Reason, "before starting PayRam") {
+		t.Errorf("reason says nothing is running, but the other programs are: %s", restoreErr.Reason)
 	}
 }

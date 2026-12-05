@@ -840,8 +840,10 @@ func (m *Manager) RestoreBackup(ctx context.Context, backupPath string, opts Res
 	if err != nil {
 		return nil, err
 	}
+	// Programs that stay stopped when the keys could not be restored.
+	var keepStopped []string
 	defer func() {
-		startErr := startAgain()
+		_, startErr := startAgain(keepStopped)
 		if startErr == nil {
 			return
 		}
@@ -879,10 +881,21 @@ func (m *Manager) RestoreBackup(ctx context.Context, backupPath string, opts Res
 	keptLedger, err := m.restoreKeys(ctx, dbCtx, backupPath)
 	if err != nil {
 		// The database is replaced but its keys are not: the restore is
-		// neither done nor undone, and nothing may run on it as it is.
+		// neither done nor undone, and nothing may sign on it as it is. The
+		// signing programs stay stopped; the rest start again as always.
+		keepStopped = container.SigningPrograms
+		left, startErr := startAgain(keepStopped)
+		startAgain = func([]string) ([]string, error) { return nil, nil } // started, or reported, once
+		stopped := ""
+		if startErr != nil {
+			stopped = " Also: " + startErr.Error() + "."
+		}
+		if len(left) > 0 {
+			stopped += " The signing programs (" + strings.Join(left, ", ") + ") were left stopped: nothing may sign until the keys are back. Once they are, start them with `docker exec " + dbCtx.AppContainer + " supervisorctl start " + strings.Join(left, " ") + "`."
+		}
 		return result, &dbexec.RestoreError{Unchanged: false, Err: err,
 			Reason: "The database was restored, but the keys folder from the same backup could not be: " + err.Error() +
-				". The restored data cannot be opened without those keys. Restore them by hand from " + KeysArchivePath(backupPath) + " (tar -xpf into the container's data directory, with --exclude=keys/" + container.SignedPayoutsLogName + " if the container has that file: it is never rolled back) before starting PayRam."}
+				". The restored data cannot be opened without those keys. Restore them by hand from " + KeysArchivePath(backupPath) + " (tar -xpf into the container's data directory, with " + ledgerExcludes() + " if the container has those files: the payout ledger is never rolled back)." + stopped}
 	}
 	result.PayoutLedgerKept = keptLedger
 
@@ -900,6 +913,16 @@ func (m *Manager) RestoreBackup(ctx context.Context, backupPath string, opts Res
 	}
 
 	return result, nil
+}
+
+// ledgerExcludes is the tar options that leave the payout ledger (the log and
+// its length record, one unit) alone.
+func ledgerExcludes() string {
+	var options []string
+	for _, name := range container.PayoutLedgerFiles {
+		options = append(options, "--exclude="+container.KeysFolderName+"/"+name)
+	}
+	return strings.Join(options, " ")
 }
 
 // verifyKeysArchiveOf checks the keys archive that belongs to backupPath, if

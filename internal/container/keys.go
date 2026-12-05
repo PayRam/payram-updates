@@ -40,6 +40,10 @@ const (
 	// replay ledger: an older copy would let a payout be signed twice, so no
 	// restore ever overwrites it.
 	SignedPayoutsLogName = "signed-payouts.log"
+	// SignedPayoutsSizeName is core's record of the ledger's length, the floor
+	// that catches a truncated or swapped ledger. It belongs with the ledger:
+	// the two are never rolled back, or restored, apart.
+	SignedPayoutsSizeName = "signed-payouts.size"
 	// InstallKeyEnv is the variable that carried the install key up to v3.12.
 	InstallKeyEnv = "AES_KEY"
 
@@ -170,6 +174,10 @@ var SigningPrograms = []string{
 	"erc20-sweep-approval-processor",
 	"broadcast-scw-deposit-wallet-processor",
 }
+
+// PayoutLedgerFiles are the files of the replay ledger, one unit: the log and
+// its length record.
+var PayoutLedgerFiles = []string{SignedPayoutsLogName, SignedPayoutsSizeName}
 
 // SignedPayoutsLogPath is the replay ledger's file.
 func SignedPayoutsLogPath(env []string) string {
