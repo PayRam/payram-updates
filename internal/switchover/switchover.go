@@ -33,6 +33,7 @@ type Docker interface {
 	RunWithEnv(ctx context.Context, args []string, env []string) error
 	Start(ctx context.Context, name string) error
 	Stop(ctx context.Context, name string) error
+	Restart(ctx context.Context, name string) error
 	Remove(ctx context.Context, name string) error
 	Rename(ctx context.Context, from, to string) error
 	UpdateRestartPolicy(ctx context.Context, name, policy string) error
@@ -66,6 +67,9 @@ type Timing struct {
 	// MaxRestarts is how many times the container may restart while
 	// starting before it is judged broken.
 	MaxRestarts int
+	// ReadyTimeout is how long a container started only to run a command in
+	// it (StartForPrepare) gets for its database to accept connections.
+	ReadyTimeout time.Duration
 }
 
 // DefaultTiming is used for every zero field of Switch.Timing.
@@ -74,6 +78,7 @@ var DefaultTiming = Timing{
 	StableFor:     30 * time.Second,
 	PollInterval:  2 * time.Second,
 	MaxRestarts:   3,
+	ReadyTimeout:  3 * time.Minute,
 }
 
 // Programs runs PayRam's own programs (everything supervisord runs except
@@ -108,6 +113,10 @@ type Switch struct {
 	// by an older release (PrepareRollback). Nil: it cannot be run, and a
 	// rollback past v3.13 is refused.
 	Exec Executor
+
+	// prepared is set when `payram prepare-rollback` ran in the container
+	// that holds the name and may have changed it (see PrepareRollback).
+	prepared bool
 }
 
 // StepError is a failed switch step. Code is the step's failure code
@@ -147,6 +156,9 @@ func (w *Switch) timing() Timing {
 	}
 	if t.MaxRestarts <= 0 {
 		t.MaxRestarts = DefaultTiming.MaxRestarts
+	}
+	if t.ReadyTimeout <= 0 {
+		t.ReadyTimeout = DefaultTiming.ReadyTimeout
 	}
 	return t
 }
@@ -500,6 +512,14 @@ func (w *Switch) Restore(ctx context.Context, job *jobs.Job) error {
 		w.logf("Starting %s", name)
 		if err := w.Docker.Start(ctx, name); err != nil {
 			return fmt.Errorf("could not start %s: %w", name, err)
+		}
+		w.prepared = false
+	} else if w.prepared {
+		// prepare-rollback ran in this container and the older version did
+		// not end up running: it is on a state it cannot use until it starts
+		// again and applies its own settings.
+		if err := w.RestartPrepared(ctx, name); err != nil {
+			return err
 		}
 	} else if len(job.QuiescedPrograms) > 0 && w.Programs != nil {
 		w.logf("Starting PayRam's programs again: %s", strings.Join(job.QuiescedPrograms, ", "))

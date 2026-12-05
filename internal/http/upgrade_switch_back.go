@@ -90,16 +90,24 @@ func (s *Server) makeDatabaseFitForSwitchBack(ctx context.Context, sw *switchove
 // container before PayRam is switched back to a release older than v3.13.
 // Since v3.13 PayRam seals its secrets in a new format and the bundled
 // database wants a random password, neither of which the older release can
-// use; the command puts both back. It returns true when the switch back may
-// go ahead: nothing to prepare (the releases are on the same side of v3.13,
-// or the new version's container is not running, so it could not have
-// changed anything the older one reads), or the command succeeded. When it
-// refuses or fails, the older version is not started: the new version's
-// programs are started again, PayRam stays on the new version and the job
-// ends with ROLLBACK_PREPARE_REFUSED.
+// use; the command puts both back. v3.13's startup rewrites the database
+// login before any program starts, so a container that ran at all needs it,
+// stopped or not. It returns true when the switch back may go ahead:
+//   - nothing to prepare: the releases are on the same side of v3.13, the new
+//     container never started, or it is stopped over a database the backup
+//     was restored into (starting it would run its migrations over the
+//     restored data, and the restore brought back the older secrets);
+//   - the command succeeded (a stopped container that ran is started first,
+//     its database waited for and its programs stopped).
+//
+// When it cannot be prepared the older version is not started and the job
+// ends with ROLLBACK_PREPARE_REFUSED, saying whether the new version's
+// container may have been changed. A changed one is restarted: its startup
+// applies its own login and secrets again. An unchanged one keeps running.
 func (s *Server) prepareOlderVersion(ctx context.Context, sw *switchover.Switch, job *jobs.Job, causeCode, reason string) bool {
 	from, target := versionNames(job)
-	state, err := sw.Docker.State(ctx, job.ContainerName)
+	name := job.ContainerName
+	state, err := sw.Docker.State(ctx, name)
 	if err != nil || !state.Exists {
 		return true
 	}
@@ -108,18 +116,57 @@ func (s *Server) prepareOlderVersion(ctx context.Context, sw *switchover.Switch,
 	if !container.RollsBackPastKeysInFile(currentTag, olderTag) {
 		return true
 	}
-	if !state.Running {
-		s.jobStore.AppendLog(fmt.Sprintf("The new version's container is not running, so `payram prepare-rollback` cannot be run in it; switching back to %s without it", from))
+	if !state.HasStarted {
+		s.jobStore.AppendLog(fmt.Sprintf("The new version's container never started, so it changed nothing `payram prepare-rollback` would undo; switching back to %s without it", from))
 		return true
 	}
-	if err := sw.PrepareRollback(ctx, job.ContainerName); err != nil {
-		sw.LeaveFailedVersion(ctx, job, job.ContainerName)
-		s.finishFailed(job, jobs.FailureRollbackPrepareRefused, causeCode, fmt.Sprintf(
-			"The update to %s did not complete (%s), and PayRam could not be made ready to go back to %s: %v. %s cannot open the secrets or log in to the database the way the new version left them, so the updater did not switch back: PayRam was left on %s (container %s). Restoring the pre-update backup by hand is a last resort and can send a payout twice if one was sent since the backup was taken: do not do it before talking to PayRam support. The backup is kept at %s.",
-			target, reason, from, err, from, target, recovery.ShellQuote(job.ContainerName), backupPathOrUnknown(job.BackupPath)))
-		return false
+
+	startedHere := false
+	if !state.Running {
+		if job.DatabaseCheck == jobs.DatabaseCheckRestored {
+			s.jobStore.AppendLog(fmt.Sprintf("The new version's container is stopped and the backup was restored into the database, which holds the older format again; starting it would run its migrations over the restored data, so switching back to %s without `payram prepare-rollback`", from))
+			return true
+		}
+		s.jobStore.AppendLog("The new version's container is stopped but has run: starting it so `payram prepare-rollback` can run in it")
+		if err := sw.StartForPrepare(ctx, name); err != nil {
+			s.finishFailed(job, jobs.FailureRollbackPrepareRefused, causeCode, fmt.Sprintf(
+				"The update to %s did not complete (%s), and PayRam could not be made ready to go back to %s: the new version's container %s ran before it failed and is stopped now, and %v. It changed the database login and secrets when it started, which %s cannot use, so the updater did not switch back: PayRam was left on %s, stopped. To go back by hand: `docker start %s`, wait until it is up, run `docker exec %s /payram prepare-rollback` (it must print ok), then contact PayRam support to switch back. Restoring the pre-update backup is a last resort and can send a payout twice if one was sent since the backup was taken: do not do it before talking to PayRam support. The backup is kept at %s.",
+				target, reason, from, recovery.ShellQuote(name), err, from, target, recovery.ShellQuote(name), recovery.ShellQuote(name), backupPathOrUnknown(job.BackupPath)))
+			return false
+		}
+		startedHere = true
 	}
-	return true
+
+	prepErr := sw.PrepareRollback(ctx, name)
+	if prepErr == nil {
+		return true
+	}
+	var failure *switchover.PrepareRollbackError
+	changed := !errors.As(prepErr, &failure) || failure.Changed
+
+	var whereItIs string
+	switch {
+	case changed:
+		// It may be on a state its own version cannot use: restart it so its
+		// startup puts its login and secrets back.
+		if restartErr := sw.RestartPrepared(ctx, name); restartErr != nil {
+			whereItIs = fmt.Sprintf("The new version's container %s may have been partly changed by it and could not be restarted (%v): run `docker restart %s` so it applies its own settings again.", recovery.ShellQuote(name), restartErr, recovery.ShellQuote(name))
+		} else {
+			whereItIs = fmt.Sprintf("The new version's container %s may have been partly changed by it, so the updater restarted it to apply its own settings again.", recovery.ShellQuote(name))
+		}
+	case startedHere:
+		if err := sw.Docker.Stop(ctx, name); err != nil {
+			s.jobStore.AppendLog(fmt.Sprintf("Warning: %s could not be stopped again: %v", name, err))
+		}
+		whereItIs = fmt.Sprintf("Nothing was changed; the new version's container %s is stopped, as it was.", recovery.ShellQuote(name))
+	default:
+		sw.LeaveFailedVersion(ctx, job, name)
+		whereItIs = fmt.Sprintf("Nothing was changed and the new version's container %s keeps running.", recovery.ShellQuote(name))
+	}
+	s.finishFailed(job, jobs.FailureRollbackPrepareRefused, causeCode, fmt.Sprintf(
+		"The update to %s did not complete (%s), and PayRam could not be made ready to go back to %s: %v. %s cannot open the secrets or log in to the database the way the new version left them, so the updater did not switch back: PayRam was left on %s. %s Restoring the pre-update backup by hand is a last resort and can send a payout twice if one was sent since the backup was taken: do not do it before talking to PayRam support. The backup is kept at %s.",
+		target, reason, from, prepErr, from, target, whereItIs, backupPathOrUnknown(job.BackupPath)))
+	return false
 }
 
 // versionNames are the versions a job's messages name.

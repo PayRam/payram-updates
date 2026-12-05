@@ -150,10 +150,21 @@ func beginContainerRollback(ctx context.Context, cfg *config.Config, targetVersi
 	}
 	var prepErr *rollbackPrepareError
 	if errors.As(err, &prepErr) {
-		if revertErr := r.Revert(ctx); revertErr != nil {
+		// Revert puts the version that ran back: when the command may have
+		// changed its container, Switch.Restore restarts it, so its startup
+		// applies its own login and secrets again.
+		revertErr := r.Revert(ctx)
+		changed := prepErr.changed()
+		switch {
+		case revertErr != nil && changed:
+			return nil, fmt.Errorf("%s: %v. The container may have been partly changed and PayRam could not be put back to %s: %v. Run `docker restart %s`, and contact PayRam support if it does not come up", jobs.FailureRollbackPrepareRefused, prepErr.err, currentTag, revertErr, name)
+		case revertErr != nil:
 			return nil, fmt.Errorf("%s: %v, and PayRam could not be put back to %s: %v", jobs.FailureRollbackPrepareRefused, prepErr.err, currentTag, revertErr)
+		case changed:
+			return nil, fmt.Errorf("%s: PayRam could not be made ready to go back to %s: %v. Its container may have been partly changed, so it was restarted to apply its own settings again and keeps running %s. Restoring a database backup instead is a last resort and can make PayRam send a payout twice if one went out since that backup was taken: do not do it before talking to PayRam support", jobs.FailureRollbackPrepareRefused, tag, prepErr.err, currentTag)
+		default:
+			return nil, fmt.Errorf("%s: PayRam could not be made ready to go back to %s: %v. Nothing was changed and PayRam keeps running %s. Restoring a database backup instead is a last resort and can make PayRam send a payout twice if one went out since that backup was taken: do not do it before talking to PayRam support", jobs.FailureRollbackPrepareRefused, tag, prepErr.err, currentTag)
 		}
-		return nil, fmt.Errorf("%s: PayRam could not be made ready to go back to %s: %v. Nothing was changed and PayRam keeps running %s. Restoring a database backup instead is a last resort and can make PayRam send a payout twice if one went out since that backup was taken: do not do it before talking to PayRam support", jobs.FailureRollbackPrepareRefused, tag, prepErr.err, currentTag)
 	}
 	if err != nil {
 		if revertErr := r.Revert(ctx); revertErr != nil {
@@ -224,6 +235,13 @@ type rollbackPrepareError struct{ err error }
 
 func (e *rollbackPrepareError) Error() string { return e.err.Error() }
 func (e *rollbackPrepareError) Unwrap() error { return e.err }
+
+// changed says the command may have changed the container it ran in: always,
+// unless PayRam itself said it refused and changed nothing.
+func (e *rollbackPrepareError) changed() bool {
+	var failure *switchover.PrepareRollbackError
+	return !errors.As(e.err, &failure) || failure.Changed
+}
 
 // withInstallKey returns env with exactly one AES_KEY entry holding key.
 func withInstallKey(env []string, key string) []string {

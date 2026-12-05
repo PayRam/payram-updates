@@ -24,8 +24,11 @@ import (
 // switchover package's own fake lives in its internal tests, which another
 // package cannot import.)
 type switchDocker struct {
-	mu         sync.Mutex
-	containers map[string]*dockerContainer
+	mu          sync.Mutex
+	containers  map[string]*dockerContainer
+	calls       []string        // "start payram", "restart payram", ...
+	failStart   map[string]bool // containers whose start fails
+	failRestart bool            // every restart fails
 }
 
 type dockerContainer struct {
@@ -42,6 +45,25 @@ func (d *switchDocker) ConnectNetwork(context.Context, string, string) error { r
 func (d *switchDocker) Start(_ context.Context, name string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.calls = append(d.calls, "start "+name)
+	c, ok := d.containers[name]
+	if !ok {
+		return fmt.Errorf("No such container: %s", name)
+	}
+	if d.failStart[name] {
+		return errors.New("injected start failure")
+	}
+	c.status = "running"
+	return nil
+}
+
+func (d *switchDocker) Restart(_ context.Context, name string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.calls = append(d.calls, "restart "+name)
+	if d.failRestart {
+		return errors.New("injected restart failure")
+	}
 	c, ok := d.containers[name]
 	if !ok {
 		return fmt.Errorf("No such container: %s", name)
@@ -50,9 +72,21 @@ func (d *switchDocker) Start(_ context.Context, name string) error {
 	return nil
 }
 
+func (d *switchDocker) did(call string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, c := range d.calls {
+		if c == call {
+			return true
+		}
+	}
+	return false
+}
+
 func (d *switchDocker) Stop(_ context.Context, name string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.calls = append(d.calls, "stop "+name)
 	if c, ok := d.containers[name]; ok && c.status == "running" {
 		c.status = "exited"
 	}
@@ -118,6 +152,7 @@ func (switchPrograms) Stop(context.Context, string, []string) error  { return ni
 func (switchPrograms) Start(context.Context, string, []string) error { return nil }
 
 type switchBackDatabase struct {
+	external   bool // the database is not inside PayRam's container
 	mu         sync.Mutex
 	now        *jobs.DatabaseState
 	readErr    error
@@ -125,7 +160,9 @@ type switchBackDatabase struct {
 	restores   int
 }
 
-func (f *switchBackDatabase) IsBundled(context.Context, string) (bool, error) { return true, nil }
+func (f *switchBackDatabase) IsBundled(context.Context, string) (bool, error) {
+	return !f.external, nil
+}
 func (f *switchBackDatabase) ReadState(context.Context, string) (*jobs.DatabaseState, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

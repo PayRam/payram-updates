@@ -129,6 +129,21 @@ func (d *fakeDocker) Stop(_ context.Context, name string) error {
 	return nil
 }
 
+func (d *fakeDocker) Restart(_ context.Context, name string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.calls = append(d.calls, "restart "+name)
+	if err := d.failing("restart", name); err != nil {
+		return err
+	}
+	c, ok := d.containers[name]
+	if !ok {
+		return fmt.Errorf("No such container: %s", name)
+	}
+	c.running, c.status = true, "running"
+	return nil
+}
+
 func (d *fakeDocker) Remove(_ context.Context, name string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
