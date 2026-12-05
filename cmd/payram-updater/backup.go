@@ -530,6 +530,9 @@ func runBackupRestore(mgr *backup.Manager, cfg *config.Config) {
 	if safetyBackupPath != "" {
 		fmt.Fprintf(os.Stderr, "To undo this restore: payram-updater backup restore --file %s --mode db-only\n", safetyBackupPath)
 	}
+	if result.FingerprintsRebuild != "" {
+		fmt.Fprintf(os.Stderr, "\nNEXT STEP: %s\n", result.FingerprintsRebuild)
+	}
 	for _, warning := range result.Warnings {
 		fmt.Fprintf(os.Stderr, "WARNING: %s\n", warning)
 	}
@@ -547,6 +550,9 @@ func runBackupRestore(mgr *backup.Manager, cfg *config.Config) {
 	}
 	if len(result.Warnings) > 0 {
 		response["warnings"] = result.Warnings
+	}
+	if result.FingerprintsRebuild != "" {
+		response["fingerprintsRebuild"] = result.FingerprintsRebuild
 	}
 	jsonOut, _ := json.MarshalIndent(response, "", "  ")
 	fmt.Println(string(jsonOut))

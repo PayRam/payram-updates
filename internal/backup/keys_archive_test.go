@@ -551,3 +551,58 @@ func TestRestoreKeys_FailedKeysRestoreLeavesTheSigningProgramsStopped(t *testing
 		t.Errorf("reason says nothing is running, but the other programs are: %s", restoreErr.Reason)
 	}
 }
+
+// versionedDocker answers `docker inspect` of a container's image version
+// (label|image) and its environment, like Docker does.
+func versionedDocker(label, image string) *mockExecutor {
+	return &mockExecutor{executeFunc: func(_ context.Context, _ string, args []string, _ []string) ([]byte, error) {
+		for _, arg := range args {
+			if strings.Contains(arg, "image.version") {
+				return []byte(label + "|" + image + "\n"), nil
+			}
+		}
+		return []byte(`["POSTGRES_HOST=localhost","POSTGRES_PORT=5432","POSTGRES_DATABASE=testdb","POSTGRES_USERNAME=testuser","POSTGRES_PASSWORD=testpass"]`), nil
+	}}
+}
+
+// Core keeps a marker in the keys folder that the data restored from before
+// v3.13 was never cut over, so v3.13 refuses its retired-format secrets
+// until `payram fingerprints rebuild` has run as root in the container.
+func TestRestore_DumpFromBeforeV313IntoV313TellsToRebuildFingerprints(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		backupFile  string // the dump holds the version in "from"
+		label       string
+		image       string
+		wantCommand bool
+	}{
+		{"3.12 dump, running 3.13 by label", "payram-backup-20260101-100000-3.12.0-to-3.13.0.dump", "3.13.0", "payramapp/payram:latest", true},
+		{"3.12 dump, running 3.13 by tag", "payram-backup-20260101-100000-3.12.0-to-3.13.0.dump", "", "payramapp/payram:3.13.1", true},
+		{"3.13 dump, running 3.13", "payram-backup-20260101-100000-3.13.0-to-3.13.1.dump", "3.13.1", "payramapp/payram:3.13.1", false},
+		{"3.12 dump, running 3.12", "payram-backup-20260101-100000-3.11.0-to-3.12.0.dump", "3.12.0", "payramapp/payram:3.12.0", false},
+		{"running version cannot be told", "payram-backup-20260101-100000-3.12.0-to-3.13.0.dump", "", "payramapp/payram:develop", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr, _, backupPath := newRestoreManager(t, nil)
+			named := filepath.Join(filepath.Dir(backupPath), tc.backupFile)
+			if err := os.Rename(backupPath, named); err != nil {
+				t.Fatal(err)
+			}
+			mgr.Executor = versionedDocker(tc.label, tc.image)
+			result, err := mgr.RestoreBackup(context.Background(), named, RestoreOptions{Confirmed: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := result.FingerprintsRebuild != ""; got != tc.wantCommand {
+				t.Fatalf("FingerprintsRebuild = %q, want a command: %v", result.FingerprintsRebuild, tc.wantCommand)
+			}
+			if tc.wantCommand {
+				for _, want := range []string{"docker exec " + restoreContainer + " /payram fingerprints rebuild", "root"} {
+					if !strings.Contains(result.FingerprintsRebuild, want) {
+						t.Errorf("the note misses %q: %s", want, result.FingerprintsRebuild)
+					}
+				}
+			}
+		})
+	}
+}

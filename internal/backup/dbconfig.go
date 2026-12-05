@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/payram/payram-updater/internal/container"
 	"github.com/payram/payram-updater/internal/dockerexec"
 )
 
@@ -115,6 +116,26 @@ func (d *DockerInspector) ContainerRunning(ctx context.Context, container string
 		return false, fmt.Errorf("failed to inspect container: %w: %s", err, strings.TrimSpace(outputStr))
 	}
 	return strings.TrimSpace(string(output)) == "true", nil
+}
+
+// ReleaseVersion says which release a container runs, by the one rule (see
+// container.ReleaseVersion): its image's version label, then its image tag.
+// "" when neither reads as a release number or docker cannot be asked.
+func (d *DockerInspector) ReleaseVersion(ctx context.Context, name string) string {
+	output, err := d.Executor.Execute(ctx, d.DockerBin,
+		[]string{"inspect", "--format", `{{index .Config.Labels "` + container.VersionLabel + `"}}|{{.Config.Image}}`, name}, nil)
+	if err != nil {
+		return ""
+	}
+	label, image, ok := strings.Cut(strings.TrimSpace(string(output)), "|")
+	if !ok {
+		return ""
+	}
+	if label == "<no value>" {
+		label = ""
+	}
+	_, tag := container.SplitImage(image)
+	return container.ReleaseVersion(map[string]string{container.VersionLabel: label}, tag)
 }
 
 // GetContainerEnv extracts environment variables from a running container.
