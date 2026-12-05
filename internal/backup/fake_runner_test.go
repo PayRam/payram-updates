@@ -145,10 +145,17 @@ func stepOf(cmd dbexec.Command) string {
 		}
 		return "test keys folder"
 	case "supervisorctl":
-		for _, verb := range []string{"status", "stop", "start"} {
+		for _, verb := range []string{"status", "stop", "start", "restart"} {
 			if cmdHasArg(cmd, verb) {
 				return "supervisorctl " + verb
 			}
+		}
+	case "docker":
+		if cmdHasArg(cmd, "fingerprints") {
+			return "payram fingerprints rebuild"
+		}
+		if cmdHasArg(cmd, "restart") {
+			return "docker restart"
 		}
 	case "pg_restore":
 		if cmdHasArg(cmd, "--list") {

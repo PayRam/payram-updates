@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/payram/payram-updater/internal/backup"
 	"github.com/payram/payram-updater/internal/cli"
 	"github.com/payram/payram-updater/internal/container"
 	"github.com/payram/payram-updater/internal/dockerexec"
@@ -690,6 +691,56 @@ func (s *Server) HandleUpgradeAnswer() http.HandlerFunc {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		json.NewEncoder(w).Encode(map[string]bool{"accepted": true})
+	}
+}
+
+// HandleUpgradeFingerprintsRebuild runs `payram fingerprints rebuild` in the
+// PayRam container and restarts the signing programs (never the container),
+// for PayRam core to call after the owner confirmed with a fresh authenticator
+// code. It answers {ok, output, error}: output is core's own JSON line. It
+// refuses with 409 while an update, a rollback or a restore is running, and
+// holds the update slot meanwhile so none starts under it.
+func (s *Server) HandleUpgradeFingerprintsRebuild() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		// The rebuild and the programs' restart may outlast the server's
+		// usual time to answer.
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(10 * time.Minute))
+
+		writeAnswer := func(status int, answer backup.FingerprintsRebuildResult) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			json.NewEncoder(w).Encode(answer)
+		}
+		if err := s.claimUpgradeSlot(); err != nil {
+			writeAnswer(http.StatusConflict, backup.FingerprintsRebuildResult{Error: sentence(err.Error()) + "; try again when it finishes"})
+			return
+		}
+		defer s.releaseUpgradeSlot()
+		// A job still marked active on disk belongs to an updater that
+		// stopped; the startup repair finishes it.
+		if job, err := s.jobStore.LoadLatest(); err == nil && job != nil && job.IsActive() {
+			writeAnswer(http.StatusConflict, backup.FingerprintsRebuildResult{Error: fmt.Sprintf("Job %s is still %s; try again when it finishes", job.JobID, job.State)})
+			return
+		}
+
+		name, err := s.discoverContainerName(r.Context())
+		if err != nil {
+			writeAnswer(http.StatusInternalServerError, backup.FingerprintsRebuildResult{Error: fmt.Sprintf("could not find the PayRam container: %v", err)})
+			return
+		}
+		answer := s.backupManager.RebuildFingerprints(r.Context(), name)
+		switch {
+		case answer.OK:
+			writeAnswer(http.StatusOK, answer)
+		case answer.Error == backup.MessageRestoreLocked:
+			writeAnswer(http.StatusConflict, answer)
+		default:
+			writeAnswer(http.StatusInternalServerError, answer)
+		}
 	}
 }
 

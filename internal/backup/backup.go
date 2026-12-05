@@ -764,6 +764,10 @@ type RestoreResult struct {
 	// saved before v3.13 and the PayRam that runs is v3.13 or later: it
 	// names the command to run (see fingerprintsRebuildNote). "" otherwise.
 	FingerprintsRebuild string
+	// FingerprintsRebuilt is the rebuild the restore ran itself, in the
+	// container, for such data: ok, core's JSON line and any error. Nil when
+	// the data needed none. FingerprintsRebuild is set only when it did not work.
+	FingerprintsRebuilt *FingerprintsRebuildResult
 	// Warnings are problems that did not stop the restore.
 	Warnings []string
 }
@@ -932,7 +936,14 @@ func (m *Manager) RestoreBackup(ctx context.Context, backupPath string, opts Res
 	}
 	result.PayoutLedgerKept = keptLedger
 	if m.restoredDumpNeedsFingerprints(ctx, dbCtx.AppContainer, item.FromVersion) {
-		result.FingerprintsRebuild = fingerprintsRebuildNote(dbCtx.AppContainer)
+		// PayRam's programs are still stopped here and start again when the
+		// restore returns, so they come up on the rebuilt fingerprints.
+		rebuilt := m.execFingerprintsRebuild(ctx, dbCtx.AppContainer)
+		result.FingerprintsRebuilt = &rebuilt
+		if !rebuilt.OK {
+			m.Logger.Printf("Warning: %s", rebuilt.Error)
+			result.FingerprintsRebuild = fingerprintsRebuildNote(dbCtx.AppContainer)
+		}
 	}
 
 	summary, err := pgExec.DescribeDatabase(ctx, dbCtx)

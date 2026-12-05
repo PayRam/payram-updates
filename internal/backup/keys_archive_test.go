@@ -583,7 +583,9 @@ func TestRestore_DumpFromBeforeV313IntoV313TellsToRebuildFingerprints(t *testing
 		{"running version cannot be told", "payram-backup-20260101-100000-3.12.0-to-3.13.0.dump", "", "payramapp/payram:develop", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mgr, _, backupPath := newRestoreManager(t, nil)
+			// The restore runs the rebuild itself; the note to run it by hand
+			// is what is left when that fails.
+			mgr, runner, backupPath := newRestoreManager(t, rebuildTools(&mockError{msg: "exit status 1"}, nil))
 			named := filepath.Join(filepath.Dir(backupPath), tc.backupFile)
 			if err := os.Rename(backupPath, named); err != nil {
 				t.Fatal(err)
@@ -592,6 +594,9 @@ func TestRestore_DumpFromBeforeV313IntoV313TellsToRebuildFingerprints(t *testing
 			result, err := mgr.RestoreBackup(context.Background(), named, RestoreOptions{Confirmed: true})
 			if err != nil {
 				t.Fatal(err)
+			}
+			if got := len(runner.callsOf("payram fingerprints rebuild")) == 1; got != tc.wantCommand {
+				t.Fatalf("the rebuild ran = %v, want %v (steps %v)", got, tc.wantCommand, runner.steps())
 			}
 			if got := result.FingerprintsRebuild != ""; got != tc.wantCommand {
 				t.Fatalf("FingerprintsRebuild = %q, want a command: %v", result.FingerprintsRebuild, tc.wantCommand)
@@ -602,6 +607,60 @@ func TestRestore_DumpFromBeforeV313IntoV313TellsToRebuildFingerprints(t *testing
 						t.Errorf("the note misses %q: %s", want, result.FingerprintsRebuild)
 					}
 				}
+			}
+		})
+	}
+}
+
+// A restore of a dump from before v3.13 into v3.13 runs the rebuild itself,
+// in the container, while PayRam's programs are still stopped, and reports
+// core's JSON line. When the command fails the manual note stays.
+func TestRestore_DumpFromBeforeV313RunsTheFingerprintsRebuildItself(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		rebuildErr error
+		wantOK     bool
+	}{
+		{"the rebuild works", nil, true},
+		{"the rebuild fails", &mockError{msg: "exit status 1"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr, runner, backupPath := newRestoreManager(t, rebuildTools(tc.rebuildErr, map[string]string{"payram-core": "RUNNING"}))
+			named := filepath.Join(filepath.Dir(backupPath), "payram-backup-20260101-100000-3.12.0-to-3.13.0.dump")
+			if err := os.Rename(backupPath, named); err != nil {
+				t.Fatal(err)
+			}
+			mgr.Executor = versionedDocker("3.13.0", "payramapp/payram:3.13.0")
+
+			result, err := mgr.RestoreBackup(context.Background(), named, RestoreOptions{Confirmed: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.FingerprintsRebuilt == nil || result.FingerprintsRebuilt.OK != tc.wantOK {
+				t.Fatalf("FingerprintsRebuilt = %+v, want ok=%v", result.FingerprintsRebuilt, tc.wantOK)
+			}
+			if tc.wantOK {
+				if !strings.HasPrefix(result.FingerprintsRebuilt.Output, rebuildLine) {
+					t.Errorf("output = %q", result.FingerprintsRebuilt.Output)
+				}
+				if result.FingerprintsRebuild != "" {
+					t.Errorf("a rebuild that worked leaves no manual step: %s", result.FingerprintsRebuild)
+				}
+			} else {
+				if !strings.Contains(result.FingerprintsRebuild, "/payram fingerprints rebuild") || !strings.Contains(result.FingerprintsRebuild, "root") {
+					t.Errorf("a failed rebuild must leave the manual step: %q", result.FingerprintsRebuild)
+				}
+				if result.FingerprintsRebuilt.Error == "" {
+					t.Error("the failure says nothing")
+				}
+			}
+			steps := runner.steps()
+			rebuild, restore, start := indexOf(steps, "payram fingerprints rebuild"), indexOf(steps, "psql restore"), indexOf(steps, "supervisorctl start")
+			if rebuild < restore || (start >= 0 && rebuild > start) {
+				t.Errorf("the rebuild runs after the restore and before PayRam's programs start again: %v", steps)
+			}
+			if len(runner.callsOf("supervisorctl restart")) != 0 {
+				t.Error("the programs are started by the restore, not restarted by the rebuild")
 			}
 		})
 	}

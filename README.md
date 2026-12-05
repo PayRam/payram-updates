@@ -439,6 +439,14 @@ curl -X POST http://127.0.0.1:2567/upgrade/run \
 
 Executes the upgrade. Returns job ID for status tracking.
 
+**3. Rebuild the fingerprints (after a pre-3.13 restore or a manual database fix)**
+```bash
+curl -X POST http://127.0.0.1:2567/upgrade/fingerprints-rebuild
+# {"ok":true,"output":"{\"command\":\"fingerprints rebuild\",...}","error":""}
+```
+
+Runs `payram fingerprints rebuild` in the PayRam container, then restarts the signing programs with `supervisorctl` (the container is never restarted). It answers 409 while an update, a rollback or a restore is running. PayRam calls it only after the owner confirmed with a fresh authenticator code. `payram-updater backup restore` runs it by itself when the restored data is from before v3.13 and PayRam is v3.13 or later, and returns the result as `fingerprintsRebuilt`.
+
 **Note:** API endpoints always use `DASHBOARD` mode (strict policy enforcement). Use CLI for `MANUAL` mode upgrades.
 
 For complete API documentation, see [API.md](API.md).

@@ -168,6 +168,7 @@ func New(cfg *config.Config, jobStore *jobs.Store) *Server {
 	mux.HandleFunc("/upgrade/plan", s.HandleUpgradePlan())
 	mux.HandleFunc("/upgrade/run", s.HandleUpgradeRun())
 	mux.HandleFunc("/upgrade/answer", s.HandleUpgradeAnswer())
+	mux.HandleFunc("/upgrade/fingerprints-rebuild", s.HandleUpgradeFingerprintsRebuild())
 	mux.HandleFunc("/history", s.HandleHistory())
 	mux.HandleFunc("/upgrade/history", s.HandleHistory())
 
