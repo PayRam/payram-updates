@@ -75,7 +75,7 @@ const (
 	apiContainerPort = "8080"
 	// APIListenCarryNote is the line a job logs when the update carried the
 	// open API port over.
-	APIListenCarryNote = "Port 8080 stays open as before; close it by dropping the 8080 mapping and setting " + APIListenEnv + "=127.0.0.1"
+	APIListenCarryNote = "Port 8080 stays open as before; to close it, drop the 8080 mapping or set " + APIListenEnv + "=127.0.0.1"
 )
 
 // PublishesAPIPort reports whether a container publishes the API's own port
@@ -92,26 +92,27 @@ func PublishesAPIPort(state *RuntimeState) bool {
 	return false
 }
 
-// shouldCarryAPIListen decides whether an update must set PAYRAM_API_LISTEN=0.0.0.0
-// so a published API port keeps answering: the target is a known release of
-// v3.13 or later (which binds loopback unless told), the running container is
-// not one (a release before 3.13 binds everywhere, so its 8080 mapping works
-// today; on 3.13 or later a mapping with no setting is closed and stays so,
-// whether the container is updated or recreated), it publishes 8080, and its
-// environment does not already set PAYRAM_API_LISTEN. The running version is
-// the image label, else the tag; one that cannot be told counts as old.
+// shouldCarryAPIListen is the one rule for keeping a published API port open
+// across the move to v3.13 (the installer follows the same rule): carry
+// PAYRAM_API_LISTEN=0.0.0.0 if and only if the running container is a known
+// release below 3.13 (image label, else tag), the new image is a known release
+// of 3.13 or later (its tag: it is not pulled yet, so it has no label to
+// read), the running container publishes 8080, and PAYRAM_API_LISTEN is not set
+// to a non-empty value (an empty one counts as unset). A container already on
+// 3.13 or later is never changed: its owner may have closed the port. A
+// running version that cannot be told is not judged to be below 3.13.
 func shouldCarryAPIListen(state *RuntimeState, targetTag string) bool {
-	if below, known := BelowKeysInFileVersion(targetTag); !known || below {
+	if below, known := BelowKeysInFileVersion(ReleaseVersion(state.Labels, state.ImageTag)); !known || !below {
 		return false
 	}
-	if below, known := BelowKeysInFileVersion(ReleaseVersion(state.Labels, state.ImageTag)); known && !below {
+	if below, known := BelowKeysInFileVersion(targetTag); !known || below {
 		return false
 	}
 	if !PublishesAPIPort(state) {
 		return false
 	}
 	for _, pair := range state.Env {
-		if key, _, _ := strings.Cut(pair, "="); key == APIListenEnv {
+		if key, value, _ := strings.Cut(pair, "="); key == APIListenEnv && value != "" {
 			return false
 		}
 	}
@@ -288,6 +289,7 @@ func (b *DockerRunBuilder) BuildContainerSpec(
 	for _, env := range runtimeState.ImageEnv {
 		imageDefaults[env] = true
 	}
+	carriedAPIListen := shouldCarryAPIListen(runtimeState, newImageTag)
 	var env []string
 	for _, pair := range reconciled.Env {
 		if imageDefaults[pair] {
@@ -296,6 +298,9 @@ func (b *DockerRunBuilder) BuildContainerSpec(
 		key, _, hasValue := strings.Cut(pair, "=")
 		if !hasValue || key == "" {
 			continue
+		}
+		if carriedAPIListen && key == APIListenEnv {
+			continue // an empty value counts as unset: the carried one replaces it
 		}
 		if key == InstallKeyEnv && runtimeState.InstallKeyInFile {
 			// The running container keeps the key in a file on a mount the
@@ -313,7 +318,6 @@ func (b *DockerRunBuilder) BuildContainerSpec(
 		args = append(args, "-e", key)
 		env = append(env, pair)
 	}
-	carriedAPIListen := shouldCarryAPIListen(runtimeState, newImageTag)
 	if carriedAPIListen {
 		args = append(args, "-e", APIListenEnv)
 		env = append(env, APIListenEnv+"=0.0.0.0")
