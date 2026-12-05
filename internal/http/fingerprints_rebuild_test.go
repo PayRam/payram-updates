@@ -369,3 +369,33 @@ func TestHandleUpgradeFingerprintsRebuild_AWrongSignatureIsNotRememberedAsARepla
 		t.Fatalf("the real call after a forged one = %d %+v", code, answer)
 	}
 }
+
+// An install key that is empty, or cannot be read, must never be a key: a
+// caller who signs with the key derived from "" (anyone can) would otherwise
+// be accepted. Each case signs with the key the broken reader would give.
+func TestHandleUpgradeFingerprintsRebuild_AnEmptyOrUnreadableKeyIsNeverAKey(t *testing.T) {
+	body := []byte("{}")
+	tests := []struct {
+		name      string
+		installer func(context.Context) (string, error)
+		signedBy  string // the install key the caller signs with
+	}{
+		{"empty key, signed with the key derived from the empty key", func(context.Context) (string, error) { return "", nil }, ""},
+		{"read error with no key", func(context.Context) (string, error) { return "", errors.New("exec failed") }, ""},
+		{"read error with a key that would match", func(context.Context) (string, error) { return testInstallKey, errors.New("exec failed") }, testInstallKey},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tools := &fakeContainerTools{}
+			srv := newRebuildServer(t, tools)
+			srv.installKey = tc.installer
+			code, answer := callRebuild(t, srv, signedRequest(t, tc.signedBy, callTestTime, body, body))
+			if code != http.StatusUnauthorized || answer.OK || answer.Error != "The call was not accepted." {
+				t.Fatalf("answer = %d %+v, want the generic 401", code, answer)
+			}
+			if len(tools.commands) != 0 {
+				t.Errorf("the command must never run: %v", tools.commands)
+			}
+		})
+	}
+}

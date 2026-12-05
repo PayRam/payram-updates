@@ -94,14 +94,15 @@ func (m *Manager) execFingerprintsRebuild(ctx context.Context, containerName str
 	case run.ExitCode != 0:
 		return FingerprintsRebuildResult{Output: output, Error: fmt.Sprintf("payram fingerprints rebuild failed in %s (exit status %d): %s", containerName, run.ExitCode, dbexec.TruncateOutput([]byte(output)))}
 	}
-	// Core's one JSON line says ok. A line that says it did not work is a
-	// failure whatever the exit code was; a line without ok (an older core)
-	// leaves the exit code to decide.
+	// Core's last non-empty stdout line is its JSON answer, and says ok. A
+	// line that says it did not work is a failure whatever the exit code was;
+	// a last line without ok (an older core, or a log line) leaves the exit
+	// code to decide.
 	var line struct {
 		OK    *bool  `json:"ok"`
 		Error string `json:"error"`
 	}
-	if first, _, _ := strings.Cut(strings.TrimSpace(stdout.String()), "\n"); json.Unmarshal([]byte(first), &line) == nil && line.OK != nil && !*line.OK {
+	if last := lastNonEmptyLine(stdout.String()); json.Unmarshal([]byte(last), &line) == nil && line.OK != nil && !*line.OK {
 		return FingerprintsRebuildResult{Output: output, Error: fmt.Sprintf("payram fingerprints rebuild in %s said it did not work: %s", containerName, dbexec.TruncateOutput([]byte(output)))}
 	}
 	return FingerprintsRebuildResult{OK: true, Output: output}
@@ -134,4 +135,15 @@ func (m *Manager) restartSigningPrograms(ctx context.Context, containerName stri
 		return restart, err
 	}
 	return restart, nil
+}
+
+// lastNonEmptyLine is the last line of text that holds more than whitespace.
+func lastNonEmptyLine(text string) string {
+	lines := strings.Split(text, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if line := strings.TrimSpace(lines[i]); line != "" {
+			return line
+		}
+	}
+	return ""
 }

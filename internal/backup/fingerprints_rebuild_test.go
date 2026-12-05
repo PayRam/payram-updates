@@ -156,6 +156,12 @@ func TestRebuildFingerprints_TheLinesOkDecidesNotOnlyTheExitCode(t *testing.T) {
 		{"ok false", `{"ok":false,"command":"fingerprints rebuild","error":"spent ledger is shorter than recorded"}`, false},
 		{"a line without ok is no proof", `{"command":"fingerprints rebuild"}`, true}, // older core: the exit code decides
 		{"no line at all", "", true},
+		// Core's log lines may share stdout with the one JSON line: the last
+		// non-empty line is the answer.
+		{"a log line before ok true", "seal-secrets: nothing to seal\n" + rebuildLine, true},
+		{"a log line before ok false", "seal-secrets: sealed 2 secrets\n" + `{"ok":false,"error":"spent ledger is shorter than recorded"}`, false},
+		{"blank lines after the line", `{"ok":false,"error":"spent ledger is shorter than recorded"}` + "\n\n  \n", false},
+		{"a JSON log line before an ok false line", `{"command":"seal-secrets","sealed":2}` + "\n" + `{"ok":false,"error":"spent ledger is shorter than recorded"}`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mgr, _, _ := newRestoreManager(t, func(step string, cmd dbexec.Command, _ []byte, stdout io.Writer) (bool, []byte, error) {
