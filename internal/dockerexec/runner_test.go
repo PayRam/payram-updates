@@ -502,3 +502,44 @@ func TestExec_ReturnsExitCodeAndOutputWithoutTreatingNonZeroAsAnError(t *testing
 		t.Error("a docker that cannot be run is an error")
 	}
 }
+
+// ExecStream is Exec with data flowing: a stdin (docker needs -i for it) and
+// a stdout written as it comes, not held back. It is how the keys folder is
+// copied in and out of the container, so there is one way to run a command in
+// a container.
+func TestExecStream_PassesStdinAndStreamsStdout(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "docker")
+	script := "#!/bin/sh\necho \"$@\" > " + filepath.Join(dir, "args") + "\ncat\necho oops >&2\nexit 0\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r := &Runner{DockerBin: bin}
+	var out strings.Builder
+	result, err := r.ExecStream(context.Background(), "payram", strings.NewReader("tar-bytes"), &out, "tar", "-C", "/root/payram", "-xpf", "-")
+	if err != nil || result.ExitCode != 0 {
+		t.Fatalf("result %+v, err %v", result, err)
+	}
+	if out.String() != "tar-bytes" {
+		t.Errorf("stdout = %q", out.String())
+	}
+	if len(result.Stdout) != 0 {
+		t.Errorf("a streamed stdout is not also kept: %q", result.Stdout)
+	}
+	if strings.TrimSpace(string(result.Stderr)) != "oops" {
+		t.Errorf("stderr = %q", result.Stderr)
+	}
+	args, _ := os.ReadFile(filepath.Join(dir, "args"))
+	if strings.TrimSpace(string(args)) != "exec -i payram tar -C /root/payram -xpf -" {
+		t.Errorf("docker args = %q: -i comes with a stdin, before the container", args)
+	}
+
+	// No stdin: no -i, so docker never waits on a terminal.
+	if _, err := r.ExecStream(context.Background(), "payram", nil, &out, "tar", "-cf", "-"); err != nil {
+		t.Fatal(err)
+	}
+	args, _ = os.ReadFile(filepath.Join(dir, "args"))
+	if strings.TrimSpace(string(args)) != "exec payram tar -cf -" {
+		t.Errorf("docker args = %q", args)
+	}
+}

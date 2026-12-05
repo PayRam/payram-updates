@@ -14,6 +14,7 @@ import (
 
 	"github.com/payram/payram-updater/internal/container"
 	"github.com/payram/payram-updater/internal/dbexec"
+	"github.com/payram/payram-updater/internal/dockerexec"
 )
 
 // KeysArchiveSuffix ends the name of the keys archive that belongs to a
@@ -47,10 +48,36 @@ func KeysArchivePath(backupPath string) string {
 // a file on the host, with tar run inside the container (`docker exec`), so
 // no path of the host's mount, and no secret, is ever on a command line.
 type keysArchiver struct {
-	dockerBin string
-	runner    dbexec.Runner
+	exec      ContainerExecer
 	inspector *DockerInspector
 	logger    Logger
+}
+
+// ContainerExecer runs a program in a running container, with data flowing in
+// and out. dockerexec.Runner is the updater's one way to do it.
+type ContainerExecer interface {
+	ExecStream(ctx context.Context, container string, stdin io.Reader, stdout io.Writer, argv ...string) (dockerexec.ExecResult, error)
+}
+
+// defaultContainerExec is the updater's docker-exec runner.
+func defaultContainerExec(dockerBin string, logger Logger) ContainerExecer {
+	if dockerBin == "" {
+		dockerBin = "docker"
+	}
+	return &dockerexec.Runner{DockerBin: dockerBin, Logger: logger}
+}
+
+// run runs argv in the container. A program that exits non-zero is an error
+// (what it wrote to stderr is returned), as it is for every command here.
+func (a keysArchiver) run(ctx context.Context, containerName string, stdin io.Reader, stdout io.Writer, argv ...string) (stderr []byte, err error) {
+	result, err := a.exec.ExecStream(ctx, containerName, stdin, stdout, argv...)
+	if err != nil {
+		return result.Stderr, err
+	}
+	if result.ExitCode != 0 {
+		return result.Stderr, fmt.Errorf("exit status %d", result.ExitCode)
+	}
+	return result.Stderr, nil
 }
 
 // containerKeysDirs returns the data directory and keys folder of a container.
@@ -66,10 +93,6 @@ func (a keysArchiver) dirs(ctx context.Context, containerName string) (dataDir, 
 	return container.DataDir(list), container.KeysDir(list), nil
 }
 
-func (a keysArchiver) docker(args ...string) dbexec.Command {
-	return dbexec.Command{Name: a.dockerBin, Args: append([]string{"exec"}, args...), Env: dbexec.ClientEnv("", "")}
-}
-
 // backUp writes the keys folder of containerName to KeysArchivePath(backupPath):
 // mode 0600, written as .partial, read back with archive/tar and only then
 // renamed, like the dump. It returns ErrNoKeysFolder when the container has
@@ -79,7 +102,7 @@ func (a keysArchiver) backUp(ctx context.Context, containerName, backupPath stri
 	if err != nil {
 		return nil, err
 	}
-	if _, err := a.runner.Run(ctx, a.docker(containerName, "test", "-d", keysDir), nil, nil); err != nil {
+	if _, err := a.run(ctx, containerName, nil, nil, "test", "-d", keysDir); err != nil {
 		return nil, ErrNoKeysFolder
 	}
 
@@ -98,7 +121,7 @@ func (a keysArchiver) backUp(ctx context.Context, containerName, backupPath stri
 
 	a.logger.Printf("Archiving the keys folder %s of %s (kept apart from the database backup)", keysDir, containerName)
 	// -C <data dir> keys: the archive holds keys/..., whatever the data dir is.
-	stderr, runErr := a.runner.Run(ctx, a.docker(containerName, "tar", "-C", dataDir, "-cf", "-", container.KeysFolderName), nil, f)
+	stderr, runErr := a.run(ctx, containerName, nil, f, "tar", "-C", dataDir, "-cf", "-", container.KeysFolderName)
 	if runErr != nil {
 		return fail("tar of the keys folder failed in %s: %s", containerName, describeToolFailure(runErr, stderr))
 	}
@@ -177,7 +200,7 @@ func (a keysArchiver) restore(ctx context.Context, containerName, archivePath st
 	a.logger.Printf("Restoring the keys folder from %s into %s", archivePath, containerName)
 	// -p keeps the modes (the files are 0400/0440/0444 for different owners),
 	// and tar run as root in the container restores the owners too.
-	stderr, err := a.runner.Run(ctx, a.docker("-i", containerName, "tar", "-C", dataDir, "-xpf", "-"), stream, nil)
+	stderr, err := a.run(ctx, containerName, stream, nil, "tar", "-C", dataDir, "-xpf", "-")
 	if err != nil {
 		return false, fmt.Errorf("tar could not extract the keys into %s: %s", containerName, describeToolFailure(err, stderr))
 	}
@@ -189,7 +212,7 @@ func (a keysArchiver) restore(ctx context.Context, containerName, archivePath st
 // restored.
 func (a *keysArchiver) hasPayoutLedger(ctx context.Context, containerName, keysDir string) bool {
 	for _, name := range container.PayoutLedgerFiles {
-		if _, err := a.runner.Run(ctx, a.docker(containerName, "test", "-e", path.Join(keysDir, name)), nil, nil); err == nil {
+		if _, err := a.run(ctx, containerName, nil, nil, "test", "-e", path.Join(keysDir, name)); err == nil {
 			return true
 		}
 	}

@@ -43,6 +43,9 @@ func newTestContainerBackupExecutor(t *testing.T, docker *mockExecutor, runner d
 	e := NewContainerBackupExecutor("docker", "pg_dump", filepath.Join(t.TempDir(), "backups"), &mockLogger{})
 	e.DockerInspector = NewDockerInspector("docker", docker)
 	e.Runner = runner
+	if execer, ok := runner.(ContainerExecer); ok {
+		e.ContainerExec = execer
+	}
 	return e
 }
 

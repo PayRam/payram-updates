@@ -129,6 +129,9 @@ type Manager struct {
 	// Runner runs pg_dump, pg_restore, psql and supervisorctl; nil means
 	// dbexec.OSRunner.
 	Runner dbexec.Runner
+	// ContainerExec runs tar and test in the PayRam container for the keys
+	// folder; nil means the updater's docker-exec runner (dockerexec.Runner).
+	ContainerExec ContainerExecer
 }
 
 // NewManager creates a new backup manager.
@@ -345,7 +348,11 @@ func (m *Manager) CreateBackup(ctx context.Context, meta BackupMeta) (*BackupInf
 
 // keys copies PayRam's keys folder out of (and back into) a PayRam container.
 func (m *Manager) keys() keysArchiver {
-	return keysArchiver{dockerBin: m.Config.DockerBin, runner: m.runner(), inspector: NewDockerInspector(m.Config.DockerBin, m.Executor), logger: m.Logger}
+	exec := m.ContainerExec
+	if exec == nil {
+		exec = defaultContainerExec(m.Config.DockerBin, m.Logger)
+	}
+	return keysArchiver{exec: exec, inspector: NewDockerInspector(m.Config.DockerBin, m.Executor), logger: m.Logger}
 }
 
 // appContainer is the PayRam container whose keys folder belongs to dbCtx:

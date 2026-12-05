@@ -12,6 +12,7 @@ import (
 
 	"github.com/payram/payram-updater/internal/container"
 	"github.com/payram/payram-updater/internal/dbexec"
+	"github.com/payram/payram-updater/internal/dockerexec"
 )
 
 // fakeRunner is a dbexec.Runner that records every command and answers with
@@ -42,6 +43,24 @@ func (f *fakeRunner) Run(ctx context.Context, cmd dbexec.Command, stdin io.Reade
 		return nil, nil
 	}
 	return f.handle(cmd, in, stdout)
+}
+
+// ExecStream makes a fakeRunner the container exec of a manager under test:
+// the call is recorded as the `docker exec` command line it stands for, so
+// the same steps and handlers apply. A non-zero exit of the fake's handler
+// (an error) is exit status 1 with its stderr.
+func (f *fakeRunner) ExecStream(ctx context.Context, container string, stdin io.Reader, stdout io.Writer, argv ...string) (dockerexec.ExecResult, error) {
+	args := []string{"exec"}
+	if stdin != nil {
+		args = append(args, "-i")
+	}
+	args = append(args, container)
+	args = append(args, argv...)
+	stderr, err := f.Run(ctx, dbexec.Command{Name: "docker", Args: args}, stdin, stdout)
+	if err != nil {
+		return dockerexec.ExecResult{ExitCode: 1, Stderr: stderr}, nil
+	}
+	return dockerexec.ExecResult{Stderr: stderr}, nil
 }
 
 // steps lists the calls as short labels ("supervisorctl stop", "pg_dump",

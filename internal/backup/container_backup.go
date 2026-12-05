@@ -40,6 +40,9 @@ type ContainerBackupExecutor struct {
 	DockerInspector *DockerInspector
 	// Runner runs pg_dump, pg_restore and psql; nil means dbexec.OSRunner.
 	Runner dbexec.Runner
+	// ContainerExec runs tar and test in the PayRam container for the keys
+	// folder; nil means the updater's docker-exec runner (dockerexec.Runner).
+	ContainerExec ContainerExecer
 }
 
 // NewContainerBackupExecutor creates a new ContainerBackupExecutor.
@@ -243,7 +246,11 @@ func (e *ContainerBackupExecutor) ExecuteBackup(ctx context.Context, containerNa
 
 // keys copies PayRam's keys folder out of (and back into) the container.
 func (e *ContainerBackupExecutor) keys() keysArchiver {
-	return keysArchiver{dockerBin: e.DockerBin, runner: e.runner(), inspector: e.DockerInspector, logger: e.Logger}
+	exec := e.ContainerExec
+	if exec == nil {
+		exec = defaultContainerExec(e.DockerBin, e.Logger)
+	}
+	return keysArchiver{exec: exec, inspector: e.DockerInspector, logger: e.Logger}
 }
 
 // CheckBackupReady confirms, before anything is stopped, that a backup of

@@ -3,12 +3,13 @@ package container
 import (
 	"context"
 	"fmt"
-	"os/exec"
 	"path"
 	"strings"
 	"time"
 
 	goversion "github.com/hashicorp/go-version"
+
+	"github.com/payram/payram-updater/internal/dockerexec"
 )
 
 // From v3.13 PayRam keeps its install key (the AES key that seals hot-wallet
@@ -99,6 +100,20 @@ func KeysOnMount(state *RuntimeState, dir string) bool {
 	return false
 }
 
+// keysExecTimeout bounds each command run in the container to look at its keys.
+const keysExecTimeout = 15 * time.Second
+
+// execIn runs a command in the container with the updater's one docker-exec
+// runner (dockerexec.Runner). Its output may hold the install key: it is
+// returned to the caller and never logged (the command line is, and carries
+// only a path).
+func (i *Inspector) execIn(ctx context.Context, state *RuntimeState, argv ...string) (dockerexec.ExecResult, error) {
+	ctx, cancel := context.WithTimeout(ctx, keysExecTimeout)
+	defer cancel()
+	runner := &dockerexec.Runner{DockerBin: i.dockerBin, Logger: i.logger}
+	return runner.Exec(ctx, ContainerName(state.Name), argv...)
+}
+
 // InstallKeyFileHeld reports whether the running container holds its install
 // key in a file: its keys folder is on a persistent mount, the startup
 // script's marker exists in it (`docker exec <name> test -f <marker>`) and
@@ -117,10 +132,8 @@ func (i *Inspector) InstallKeyFileHeld(ctx context.Context, state *RuntimeState)
 		{"-f", InstallKeyMarkerPath(state.Env), "no marker file in the running container"},
 		{"-s", InstallKeyPath(state.Env), "the install key file is missing or empty"},
 	} {
-		cmdCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		err := exec.CommandContext(cmdCtx, i.dockerBin, "exec", ContainerName(state.Name), "test", check.flag, check.path).Run()
-		cancel()
-		if err != nil {
+		result, err := i.execIn(ctx, state, "test", check.flag, check.path)
+		if err != nil || result.ExitCode != 0 {
 			i.logger.Printf("Install key: %s; the key stays in the environment", check.missing)
 			return false
 		}
@@ -153,13 +166,11 @@ func (i *Inspector) CheckInstallKeyInFile(ctx context.Context, state *RuntimeSta
 // value goes straight into the caller's hands: it is never logged, and the
 // error never contains it.
 func (i *Inspector) ReadInstallKey(ctx context.Context, state *RuntimeState) (string, error) {
-	cmdCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(cmdCtx, i.dockerBin, "exec", ContainerName(state.Name), "cat", InstallKeyPath(state.Env)).Output()
-	if err != nil {
+	result, err := i.execIn(ctx, state, "cat", InstallKeyPath(state.Env))
+	if err != nil || result.ExitCode != 0 {
 		return "", fmt.Errorf("could not read the install key file %s in %s", InstallKeyPath(state.Env), ContainerName(state.Name))
 	}
-	key := strings.TrimSpace(string(out))
+	key := strings.TrimSpace(string(result.Stdout))
 	if key == "" {
 		return "", fmt.Errorf("the install key file %s in %s is empty", InstallKeyPath(state.Env), ContainerName(state.Name))
 	}
