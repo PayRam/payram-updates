@@ -10,10 +10,12 @@ import (
 	"github.com/payram/payram-updater/internal/jobs"
 )
 
-// v313Policy is the policy entry that keeps every updater that cannot take
-// PayRam through v3.13 safely from updating to it: an old updater reads it
-// as an ordinary stop point (it ignores the field it does not know), the
-// updater named in min_updater or later passes it.
+// v313Policy is a fixture for the min_updater mechanism: a stop point that an
+// old updater reads as an ordinary stop point (it ignores the field it does
+// not know) and the updater named in min_updater or later passes. It is NOT
+// the shipped v3.13 entry: the owner decided (2026-12-05) that old updaters go
+// straight through v3.13, so the shipped policy has no stop point for it
+// (v313ShippedPolicy, TestPlanUpgrade_TheShippedV313PolicyStopsNoUpdater).
 const v313Policy = `{
   "latest": "3.13.0",
   "releases": ["3.10.0", "3.11.2", "3.12.4", "3.13.0"],
@@ -75,5 +77,32 @@ func TestPlanUpgrade_StopPointWithoutAMinimumUpdaterStillBlocksEveryUpdater(t *t
 	plan := srv.PlanUpgrade(context.Background(), jobs.JobModeDashboard, "2.0.0", "1.9.9")
 	if plan.FailureCode != "MANUAL_UPGRADE_REQUIRED" {
 		t.Fatalf("a stop point with no min_updater is for everyone: %s %q", plan.State, plan.FailureCode)
+	}
+}
+
+// v313ShippedPolicy is the policy as shipped for v3.13: no stop point and no
+// breakpoint for it, so every updater, old or new, takes a merchant to it with
+// one dashboard click. min_updater is not used (an old updater cannot read it,
+// and it is only read when an update crosses a stop point).
+const v313ShippedPolicy = `{
+  "latest": "3.13.0",
+  "releases": ["3.10.0", "3.11.2", "3.12.4", "3.13.0"],
+  "breakpoints": [],
+  "stop_points": []
+}`
+
+func TestPlanUpgrade_TheShippedV313PolicyStopsNoUpdater(t *testing.T) {
+	policyPath := filepath.Join(t.TempDir(), "policy.json")
+	if err := os.WriteFile(policyPath, []byte(v313ShippedPolicy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, updater := range []string{"v0.2.3", "v0.3.0", "v0.3.1", "v0.4.0", "dev", "", "next"} {
+		t.Run("updater "+updater, func(t *testing.T) {
+			srv := &Server{config: &config.Config{PolicyURL: policyPath, RuntimeManifestURL: buildManifestFile(t), FetchTimeoutSeconds: 5, UpdaterVersion: updater}}
+			plan := srv.PlanUpgrade(context.Background(), jobs.JobModeDashboard, "3.13.0", "3.12.4")
+			if plan.State != jobs.JobStateReady || plan.ResolvedTarget != "3.13.0" || plan.SteppingStone != "" {
+				t.Fatalf("state %s code %q resolved %q stone %q (%s)", plan.State, plan.FailureCode, plan.ResolvedTarget, plan.SteppingStone, plan.Message)
+			}
+		})
 	}
 }

@@ -585,5 +585,5 @@ func isSuccessfulUpgradeJob(job *jobs.Job) bool {
 	if job == nil {
 		return false
 	}
-	return job.State == jobs.JobStateReady && strings.TrimSpace(job.Message) == "Upgrade completed successfully"
+	return job.State == jobs.JobStateReady && strings.HasPrefix(strings.TrimSpace(job.Message), jobs.UpgradeCompletedMessage)
 }

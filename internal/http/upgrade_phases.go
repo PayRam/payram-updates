@@ -89,6 +89,8 @@ func (s *Server) runUpgrade(ctx context.Context, job *jobs.Job, plan *UpgradePla
 	if !ok {
 		return
 	}
+	// The release this update started from (job.FromVersion moves with each hop).
+	startedFrom := container.ReleaseVersion(current.Labels, current.ImageTag, job.FromVersion)
 
 	if isDryRun {
 		s.executeDryRun(job, imageRepo, tag, containerName, spec)
@@ -121,7 +123,7 @@ func (s *Server) runUpgrade(ctx context.Context, job *jobs.Job, plan *UpgradePla
 		}
 	}
 
-	s.finalizeUpgrade(ctx, job, imageRepo, tag)
+	s.finalizeUpgrade(ctx, job, imageRepo, tag, startedFrom)
 }
 
 // prepareHop reads the running container and builds the next version's
@@ -967,13 +969,37 @@ func splitPortMapping(mapping string) (hostIP, hostPort, proto string) {
 	return hostIP, "", proto
 }
 
+// upgradeCompletedMessage is the message of a finished update: the fixed words,
+// then one line about the keys folder when it is true. v3.12 has no keys
+// folder, so the update that reaches v3.13 from it has no archive to name; its
+// later backups will. An update taken from v3.13 on names the archive it made.
+func upgradeCompletedMessage(startedFrom, target string, keysArchived bool) string {
+	switch {
+	case keysArchived:
+		return jobs.UpgradeCompletedMessage + ". The keys folder is in the backup."
+	case reachesKeysInFile(startedFrom, target):
+		return jobs.UpgradeCompletedMessage + ". From now on the backup includes the keys folder."
+	}
+	return jobs.UpgradeCompletedMessage
+}
+
+// reachesKeysInFile reports whether an update goes from a known release below
+// v3.13 to a known v3.13 or later (arm64 tags read as their release).
+func reachesKeysInFile(from, target string) bool {
+	fromBelow, fromKnown := container.BelowKeysInFileVersion(baseVersionTag(from))
+	targetBelow, targetKnown := container.BelowKeysInFileVersion(baseVersionTag(target))
+	return fromKnown && fromBelow && targetKnown && !targetBelow
+}
+
 // finalizeUpgrade marks the job complete and prunes old images, keeping the
 // one a manual rollback would need.
-func (s *Server) finalizeUpgrade(ctx context.Context, job *jobs.Job, imageRepo, imageTag string) {
+// startedFrom is the release the update began on ("" when it is not known, as
+// after the updater restarted mid-update).
+func (s *Server) finalizeUpgrade(ctx context.Context, job *jobs.Job, imageRepo, imageTag, startedFrom string) {
 	job.State = jobs.JobStateReady
 	job.FailureCode = ""
 	job.CauseCode = ""
-	job.Message = "Upgrade completed successfully"
+	job.Message = upgradeCompletedMessage(startedFrom, imageTag, job.BackupKeysPath != "")
 	job.UpdatedAt = time.Now().UTC()
 	if err := s.jobStore.Save(job); err != nil {
 		logger.Error("Server", "finalizeUpgrade", err)

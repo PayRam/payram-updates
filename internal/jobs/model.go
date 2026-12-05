@@ -12,6 +12,10 @@ const (
 	JobModeManual    JobMode = "MANUAL"
 )
 
+// UpgradeCompletedMessage opens the message of every update that finished. A
+// line may follow it (what the backup holds), so it is matched as a prefix.
+const UpgradeCompletedMessage = "Upgrade completed successfully"
+
 // JobState represents the current state of a job.
 type JobState string
 
