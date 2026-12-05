@@ -697,8 +697,9 @@ func (s *Server) HandleUpgradeAnswer() http.HandlerFunc {
 // HandleUpgradeFingerprintsRebuild runs `payram fingerprints rebuild` in the
 // PayRam container and restarts the signing programs (never the container),
 // for PayRam core to call after the owner confirmed with a fresh authenticator
-// code. It answers {ok, output, error}: output is core's own JSON line. It
-// refuses with 409 while an update, a rollback or a restore is running, and
+// code. The call must be signed with a key derived from the install key (see
+// verifySignedCall); anything else is refused with 401. It answers {ok,
+// output, error}: output is core's own JSON line. It refuses with 409 while an update, a rollback or a restore is running, and
 // holds the update slot meanwhile so none starts under it.
 func (s *Server) HandleUpgradeFingerprintsRebuild() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -706,15 +707,21 @@ func (s *Server) HandleUpgradeFingerprintsRebuild() http.HandlerFunc {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		// The rebuild and the programs' restart may outlast the server's
-		// usual time to answer.
-		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(10 * time.Minute))
-
 		writeAnswer := func(status int, answer backup.FingerprintsRebuildResult) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(status)
 			json.NewEncoder(w).Encode(answer)
 		}
+		// Only PayRam core, with the install key, may make this call.
+		if err := s.verifySignedCall(w, r); err != nil {
+			logger.Warnf("Server", "HandleUpgradeFingerprintsRebuild", "Refused a fingerprints rebuild call: %v", err)
+			writeAnswer(http.StatusUnauthorized, backup.FingerprintsRebuildResult{Error: callRefused})
+			return
+		}
+		// The rebuild and the programs' restart may outlast the server's
+		// usual time to answer.
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(10 * time.Minute))
+
 		if err := s.claimUpgradeSlot(); err != nil {
 			writeAnswer(http.StatusConflict, backup.FingerprintsRebuildResult{Error: sentence(err.Error()) + "; try again when it finishes"})
 			return

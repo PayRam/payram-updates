@@ -96,6 +96,13 @@ type Server struct {
 	// versionLabel reads a container's image version label (corecompat's
 	// reader unless a test replaces it).
 	versionLabel func(ctx context.Context, containerName string) (string, error)
+	// installKey reads the install key to verify signed calls with; nil
+	// reads it from the PayRam container.
+	installKey func(context.Context) (string, error)
+	// now is the clock for signed calls; nil is time.Now.
+	now func() time.Time
+	// callsSeen remembers the signed calls accepted inside their window.
+	callsSeen callReplayGuard
 }
 
 // New creates a new HTTP server instance. It does not look for PayRam yet:
