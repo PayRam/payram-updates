@@ -34,6 +34,22 @@ func fakeDockerExec(t *testing.T, testExit int, catOutput string) (bin, calls st
 
 func itoa(n int) string { return string(rune('0' + n)) }
 
+// fakeDockerFiles is like fakeDockerExec for `test -f` (the marker) and
+// `test -s` (the key file is not empty), each with its own answer.
+func fakeDockerFiles(t *testing.T, markerExit, keyExit int) (bin, calls string) {
+	t.Helper()
+	dir := t.TempDir()
+	calls = filepath.Join(dir, "calls")
+	bin = filepath.Join(dir, "docker")
+	script := "#!/bin/sh\necho \"$@\" >> " + calls + "\n" +
+		"if [ \"$3\" = test ] && [ \"$4\" = -f ]; then exit " + itoa(markerExit) + "; fi\n" +
+		"if [ \"$3\" = test ] && [ \"$4\" = -s ]; then exit " + itoa(keyExit) + "; fi\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return bin, calls
+}
+
 func TestKeysPaths_FollowPayramDataDir(t *testing.T) {
 	if got := KeysDir(nil); got != "/root/payram/keys" {
 		t.Errorf("default keys dir = %s", got)
@@ -51,23 +67,67 @@ func TestKeysPaths_FollowPayramDataDir(t *testing.T) {
 }
 
 func TestCheckInstallKeyInFile_MarkerPresentOnAMount(t *testing.T) {
-	bin, calls := fakeDockerExec(t, 0, "")
+	bin, calls := fakeDockerFiles(t, 0, 0)
 	state := keysState([]string{"AES_KEY=k"}, dataMount)
-	NewInspector(bin, &mockLogger{}).CheckInstallKeyInFile(context.Background(), state)
+	NewInspector(bin, &mockLogger{}).CheckInstallKeyInFile(context.Background(), state, "3.13.0")
 	if !state.InstallKeyInFile {
 		t.Fatal("a marker inside a mounted data directory means the key lives in a file")
 	}
 	got, _ := os.ReadFile(calls)
-	if strings.TrimSpace(string(got)) != "exec payram test -f /root/payram/keys/.install-key-in-file" {
-		t.Errorf("docker was called with %q", got)
+	want := "exec payram test -f /root/payram/keys/.install-key-in-file\nexec payram test -s /root/payram/keys/install.key"
+	if strings.TrimSpace(string(got)) != want {
+		t.Errorf("docker was called with %q, want %q", got, want)
+	}
+}
+
+func TestCheckInstallKeyInFile_OnlyForATargetKnownToReadTheFile(t *testing.T) {
+	for _, tc := range []struct{ target string }{{"3.12.0"}, {"3.12.1-arm64"}, {"3.8.1"}, {"develop"}, {"sha-abc123"}, {""}} {
+		t.Run(tc.target, func(t *testing.T) {
+			bin, calls := fakeDockerFiles(t, 0, 0)
+			state := keysState([]string{"AES_KEY=k"}, dataMount)
+			NewInspector(bin, &mockLogger{}).CheckInstallKeyInFile(context.Background(), state, tc.target)
+			if state.InstallKeyInFile {
+				t.Fatalf("target %q is not known to read its key from a file: AES_KEY must stay in the environment, a stale marker or not", tc.target)
+			}
+			if _, err := os.Stat(calls); err == nil {
+				t.Error("nothing needs asking the container when the target decides it")
+			}
+		})
+	}
+}
+
+func TestCheckInstallKeyInFile_EmptyOrMissingKeyFileKeepsTheKey(t *testing.T) {
+	// The marker is there but the key file is not (or is empty): a stale
+	// marker. Dropping AES_KEY now would start the new container with no key.
+	bin, _ := fakeDockerFiles(t, 0, 1)
+	state := keysState([]string{"AES_KEY=k"}, dataMount)
+	NewInspector(bin, &mockLogger{}).CheckInstallKeyInFile(context.Background(), state, "3.13.1")
+	if state.InstallKeyInFile {
+		t.Fatal("a marker without a non-empty install.key is stale; the key must stay in the environment")
+	}
+}
+
+func TestInstallKeyFileHeld_NeedsTheMarkerAndANonEmptyKey(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		markerExit, keyOK int
+		want              bool
+	}{{"both", 0, 0, true}, {"no marker", 1, 0, false}, {"empty key", 0, 1, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			bin, _ := fakeDockerFiles(t, tc.markerExit, tc.keyOK)
+			got := NewInspector(bin, &mockLogger{}).InstallKeyFileHeld(context.Background(), keysState(nil, dataMount))
+			if got != tc.want {
+				t.Errorf("got %v want %v", got, tc.want)
+			}
+		})
 	}
 }
 
 func TestCheckInstallKeyInFile_MarkerMissingKeepsTheKeyInTheEnvironment(t *testing.T) {
-	bin, _ := fakeDockerExec(t, 1, "")
+	bin, _ := fakeDockerFiles(t, 1, 0)
 	state := keysState([]string{"AES_KEY=k"}, dataMount)
 	state.InstallKeyInFile = true // a stale answer must be cleared
-	NewInspector(bin, &mockLogger{}).CheckInstallKeyInFile(context.Background(), state)
+	NewInspector(bin, &mockLogger{}).CheckInstallKeyInFile(context.Background(), state, "3.13.0")
 	if state.InstallKeyInFile {
 		t.Fatal("no marker (a v3.12 container): the key must keep travelling in the environment")
 	}
@@ -76,9 +136,9 @@ func TestCheckInstallKeyInFile_MarkerMissingKeepsTheKeyInTheEnvironment(t *testi
 func TestCheckInstallKeyInFile_KeysFolderOutsideEveryMountIsNotTrusted(t *testing.T) {
 	// A key file in the container's own writable layer is lost with the old
 	// container. The marker is there, but the update must not rely on it.
-	bin, calls := fakeDockerExec(t, 0, "")
+	bin, calls := fakeDockerFiles(t, 0, 0)
 	state := keysState([]string{"AES_KEY=k"}, Mount{Type: "volume", Source: "pg", Destination: "/var/lib/payram"})
-	NewInspector(bin, &mockLogger{}).CheckInstallKeyInFile(context.Background(), state)
+	NewInspector(bin, &mockLogger{}).CheckInstallKeyInFile(context.Background(), state, "3.13.0")
 	if state.InstallKeyInFile {
 		t.Fatal("keys that are not on a mount would be lost; the key must stay in the environment")
 	}
@@ -89,7 +149,7 @@ func TestCheckInstallKeyInFile_KeysFolderOutsideEveryMountIsNotTrusted(t *testin
 
 func TestCheckInstallKeyInFile_DockerFailureIsNotAYes(t *testing.T) {
 	state := keysState(nil, dataMount)
-	NewInspector(filepath.Join(t.TempDir(), "no-such-docker"), &mockLogger{}).CheckInstallKeyInFile(context.Background(), state)
+	NewInspector(filepath.Join(t.TempDir(), "no-such-docker"), &mockLogger{}).CheckInstallKeyInFile(context.Background(), state, "3.13.0")
 	if state.InstallKeyInFile {
 		t.Fatal("when the marker cannot be checked the key stays in the environment")
 	}

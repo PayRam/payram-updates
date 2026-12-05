@@ -90,24 +90,49 @@ func KeysOnMount(state *RuntimeState, dir string) bool {
 	return false
 }
 
-// CheckInstallKeyInFile sets state.InstallKeyInFile: true only when the
-// container is running, its keys folder is on a persistent mount and the
-// startup script's marker file exists inside it (`docker exec <name> test -f
-// <marker>`, so the answer comes from the running container itself, never
-// from its version). Any doubt (not running, no marker, docker failing)
-// leaves it false, which keeps the key in the environment, the behaviour of
-// every release before v3.13: an update from v3.12 must still start.
-func (i *Inspector) CheckInstallKeyInFile(ctx context.Context, state *RuntimeState) {
-	state.InstallKeyInFile = false
+// InstallKeyFileHeld reports whether the running container holds its install
+// key in a file: its keys folder is on a persistent mount, the startup
+// script's marker exists in it (`docker exec <name> test -f <marker>`) and
+// install.key is not empty (`test -s`). The answer comes from the running
+// container itself, never from its version. Any doubt (not running, no
+// marker, an empty or missing key file, docker failing) is false. The key
+// file is part of the proof because a marker can outlive its key (the
+// container was rolled back, its keys folder cleaned): dropping AES_KEY on a
+// stale marker would start the next container with no key at all.
+func (i *Inspector) InstallKeyFileHeld(ctx context.Context, state *RuntimeState) bool {
 	if !KeysOnMount(state, KeysDir(state.Env)) {
 		i.logger.Printf("Install key: the keys folder %s is not on a mount of %s; the key stays in the environment", KeysDir(state.Env), ContainerName(state.Name))
+		return false
+	}
+	for _, check := range []struct{ flag, path, missing string }{
+		{"-f", InstallKeyMarkerPath(state.Env), "no marker file in the running container"},
+		{"-s", InstallKeyPath(state.Env), "the install key file is missing or empty"},
+	} {
+		cmdCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		err := exec.CommandContext(cmdCtx, i.dockerBin, "exec", ContainerName(state.Name), "test", check.flag, check.path).Run()
+		cancel()
+		if err != nil {
+			i.logger.Printf("Install key: %s; the key stays in the environment", check.missing)
+			return false
+		}
+	}
+	return true
+}
+
+// CheckInstallKeyInFile sets state.InstallKeyInFile for a container about to
+// be replaced by one running targetTag: true only when the target is known
+// to be v3.13 or later (the first release that reads the key from the file)
+// and InstallKeyFileHeld says the key is in the file. A target that is no
+// release number (develop, sha-abc123) or is older keeps the key in the
+// environment, as every release before v3.13 needs: an update from v3.12
+// must still start, and so must a rollback.
+func (i *Inspector) CheckInstallKeyInFile(ctx context.Context, state *RuntimeState, targetTag string) {
+	state.InstallKeyInFile = false
+	if below, known := BelowKeysInFileVersion(targetTag); !known || below {
+		i.logger.Printf("Install key: %q is not known to read its key from a file; the key stays in the environment", targetTag)
 		return
 	}
-	cmdCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	err := exec.CommandContext(cmdCtx, i.dockerBin, "exec", ContainerName(state.Name), "test", "-f", InstallKeyMarkerPath(state.Env)).Run()
-	if err != nil {
-		i.logger.Printf("Install key: no marker file in the running container; the key stays in the environment")
+	if !i.InstallKeyFileHeld(ctx, state) {
 		return
 	}
 	state.InstallKeyInFile = true

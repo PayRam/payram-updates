@@ -76,20 +76,22 @@ func beginContainerRollback(ctx context.Context, cfg *config.Config, targetVersi
 		tag += "-arm64"
 	}
 
-	// A container that keeps its install key in a file is replaced by one
-	// without the key in its environment, unless the target is a release that
-	// only reads it from the environment: then the key is read from the file
-	// and handed over, so the older version starts with the key it sealed with.
-	inspector.CheckInstallKeyInFile(ctx, runtimeState)
-	if below, known := container.BelowKeysInFileVersion(tag); known && below && runtimeState.InstallKeyInFile {
+	// Going back past v3.13 from a container that keeps its install key in a
+	// file: the older release only reads the key from the environment, so it
+	// is read from the file and handed over, and the older version starts
+	// with the key it sealed with. A container already below v3.13 may carry
+	// a marker left from an earlier run; it is not trusted, its environment
+	// is what it is. Any other target keeps the key out of the environment
+	// only when it is known to read the file.
+	prepareFirst := container.RollsBackPastKeysInFile(currentTag, tag)
+	if prepareFirst && inspector.InstallKeyFileHeld(ctx, runtimeState) {
 		key, err := inspector.ReadInstallKey(ctx, runtimeState)
 		if err != nil {
 			return nil, fmt.Errorf("nothing was changed: %w", err)
 		}
 		runtimeState.Env = withInstallKey(runtimeState.Env, key)
-		runtimeState.InstallKeyInFile = false
 	}
-	prepareFirst := container.RollsBackPastKeysInFile(currentTag, tag)
+	inspector.CheckInstallKeyInFile(ctx, runtimeState, tag)
 
 	runner := &dockerexec.Runner{DockerBin: cfg.DockerBin, Logger: log.Default(), StopTimeoutSeconds: 60}
 	image := fmt.Sprintf("%s:%s", repo, tag)

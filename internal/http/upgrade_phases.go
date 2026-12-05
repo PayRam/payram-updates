@@ -145,15 +145,16 @@ func (s *Server) prepareHop(ctx context.Context, job *jobs.Job, containerName st
 	s.jobStore.AppendLog(fmt.Sprintf("Runtime state extracted: %d ports, %d mounts, %d env vars",
 		len(runtimeState.Ports), len(runtimeState.Mounts), len(runtimeState.Env)))
 
+	tag := s.applyArchSuffix(job, runtimeState.ImageTag, baseVersionTag(baseTag), archSupport)
+
 	// A running container that keeps its install key in a file does not get
-	// the key in the new container's environment; one that does not (v3.12
-	// and older) keeps today's behaviour so the update still starts.
-	inspector.CheckInstallKeyInFile(ctx, runtimeState)
+	// the key in the new container's environment, provided the target is a
+	// release that reads it from there; one that does not (v3.12 and older,
+	// or a target older than v3.13) keeps today's behaviour so it still starts.
+	inspector.CheckInstallKeyInFile(ctx, runtimeState, tag)
 	if runtimeState.InstallKeyInFile {
 		s.jobStore.AppendLog("The install key stays in PayRam's keys folder; it is not copied into the new container's environment")
 	}
-
-	tag := s.applyArchSuffix(job, runtimeState.ImageTag, baseVersionTag(baseTag), archSupport)
 
 	builder := container.NewDockerRunBuilder(logger.StdLogger())
 	spec, err := builder.BuildContainerSpec(runtimeState, manifestData, tag)
