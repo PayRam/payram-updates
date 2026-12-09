@@ -249,7 +249,7 @@ func keysTar(t *testing.T) []byte {
 	return buf.Bytes()
 }
 
-// withKeysFolder makes the container of a fake runner a v3.13 one: it has a
+// withKeysFolder makes the container of a fake runner a v3.14 one: it has a
 // keys folder, which tar writes out and reads back. extracted receives what a
 // restore sent to tar.
 func withKeysFolder(t *testing.T, inner func(dbexec.Command, []byte, io.Writer) ([]byte, error), extracted *[]byte) func(dbexec.Command, []byte, io.Writer) ([]byte, error) {

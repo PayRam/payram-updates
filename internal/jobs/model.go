@@ -71,7 +71,7 @@ const (
 	// too. PayRam may be down; a person has to look.
 	FailureRollbackFailed = "ROLLBACK_FAILED"
 	// FailureRollbackPrepareRefused: the switch back to an older version than
-	// v3.13 needs `payram prepare-rollback` (secrets in the older format, the
+	// v3.14 needs `payram prepare-rollback` (secrets in the older format, the
 	// database login the older version expects) and it was refused or could
 	// not be run. The older version was not started. What became of the new
 	// version's container is in the job's message: unchanged (running, or

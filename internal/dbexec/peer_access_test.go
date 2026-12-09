@@ -11,7 +11,7 @@ import (
 
 // autoDB is the database as the backup flow finds it: bundled, access not
 // yet decided, the password read from the container's settings (v3.12) or
-// empty (v3.13, where the password lives in a file only the application reads).
+// empty (v3.14, where the password lives in a file only the application reads).
 func autoDB(password string) DBContext {
 	db := containerDB()
 	db.Access = AccessAuto
@@ -52,7 +52,7 @@ func TestPeerDump_RunsAsPostgresOverTheSocketWithNoPassword(t *testing.T) {
 		return nil, nil
 	}}
 
-	// The container no longer carries a password (v3.13): there is none to pass.
+	// The container no longer carries a password (v3.14): there is none to pass.
 	if err := NewDockerPGExecutor(runner, &mockLogger{}).Dump(context.Background(), autoDB(""), out, "dump"); err != nil {
 		t.Fatalf("Dump: %v", err)
 	}

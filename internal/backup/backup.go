@@ -761,7 +761,7 @@ type RestoreResult struct {
 	// payout log was left as it is (see PayoutLedgerNote).
 	PayoutLedgerKept bool
 	// FingerprintsRebuild is the note to show when the restored data was
-	// saved before v3.13 and the PayRam that runs is v3.13 or later: it
+	// saved before v3.14 and the PayRam that runs is v3.14 or later: it
 	// names the command to run (see fingerprintsRebuildNote). "" otherwise.
 	FingerprintsRebuild string
 	// FingerprintsRebuilt is the rebuild the restore ran itself, in the
@@ -773,15 +773,15 @@ type RestoreResult struct {
 }
 
 // fingerprintsRebuildNote is what the restore says when data from before
-// v3.13 now sits under a PayRam of v3.13 or later. v3.13 keeps a marker in the
+// v3.14 now sits under a PayRam of v3.14 or later. v3.14 keeps a marker in the
 // keys folder that this data was never cut over; until the fingerprints are
 // rebuilt it refuses secrets saved in the retired format.
 func fingerprintsRebuildNote(containerName string) string {
-	return "The restored data was saved before v3.13, and the PayRam that runs is v3.13 or later: it refuses secrets saved in the old format until their fingerprints are rebuilt. Run this once, as root on this server (it prints one JSON line; check that it says \"ok\":true): `docker exec " + containerName + " /payram fingerprints rebuild`. The restore removed everything PayRam recorded after the backup, so check payouts before sending any again."
+	return "The restored data was saved before v3.14, and the PayRam that runs is v3.14 or later: it refuses secrets saved in the old format until their fingerprints are rebuilt. Run this once, as root on this server (it prints one JSON line; check that it says \"ok\":true): `docker exec " + containerName + " /payram fingerprints rebuild`. The restore removed everything PayRam recorded after the backup, so check payouts before sending any again."
 }
 
 // restoredDumpNeedsFingerprints says the data just restored is from before
-// v3.13 and the container that runs is v3.13 or later.
+// v3.14 and the container that runs is v3.14 or later.
 func (m *Manager) restoredDumpNeedsFingerprints(ctx context.Context, containerName, dumpVersion string) bool {
 	if containerName == "" {
 		return false

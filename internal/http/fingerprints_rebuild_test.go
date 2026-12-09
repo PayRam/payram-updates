@@ -198,7 +198,7 @@ func TestHandleUpgradeFingerprintsRebuild_RefusesWhileAJobRuns(t *testing.T) {
 	t.Run("a job is still active on disk", func(t *testing.T) {
 		tools := &fakeContainerTools{}
 		srv := newRebuildServer(t, tools)
-		job := jobs.NewJob("job-active", jobs.JobModeDashboard, "3.13.0")
+		job := jobs.NewJob("job-active", jobs.JobModeDashboard, "3.14.0")
 		job.State = jobs.JobStateExecuting
 		if err := srv.jobStore.Save(job); err != nil {
 			t.Fatal(err)

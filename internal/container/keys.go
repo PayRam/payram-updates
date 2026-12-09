@@ -12,7 +12,7 @@ import (
 	"github.com/payram/payram-updater/internal/dockerexec"
 )
 
-// From v3.13 PayRam keeps its install key (the AES key that seals hot-wallet
+// From v3.14 PayRam keeps its install key (the AES key that seals hot-wallet
 // keys and API keys) in a file in a keys folder under its data directory,
 // not in the container's environment, where `docker inspect` and every
 // process would show it. The updater has to know this in three places: it
@@ -48,8 +48,12 @@ const (
 	// InstallKeyEnv is the variable that carried the install key up to v3.12.
 	InstallKeyEnv = "AES_KEY"
 
-	// KeysInFileVersion is the first version that keeps its keys in files.
-	KeysInFileVersion = "3.13.0"
+	// KeysInFileVersion is the first version that keeps its keys in files: the
+	// security release. 3.13.x is the Smart Bridge hotfix, released from 3.12;
+	// it has none of it (the install key stays in AES_KEY, the database login
+	// is the old one, there is no prepare-rollback), so it is below this line.
+	// This is the one place the number is written.
+	KeysInFileVersion = "3.14.0"
 )
 
 // EnvValue returns the value of key in a KEY=VALUE list, or "".
@@ -143,10 +147,10 @@ func (i *Inspector) InstallKeyFileHeld(ctx context.Context, state *RuntimeState)
 
 // CheckInstallKeyInFile sets state.InstallKeyInFile for a container about to
 // be replaced by one running targetTag: true only when the target is known
-// to be v3.13 or later (the first release that reads the key from the file)
+// to be v3.14 or later (the first release that reads the key from the file)
 // and InstallKeyFileHeld says the key is in the file. A target that is no
 // release number (develop, sha-abc123) or is older keeps the key in the
-// environment, as every release before v3.13 needs: an update from v3.12
+// environment, as every release before v3.14 needs: an update from v3.12
 // must still start, and so must a rollback.
 func (i *Inspector) CheckInstallKeyInFile(ctx context.Context, state *RuntimeState, targetTag string) {
 	state.InstallKeyInFile = false
@@ -199,9 +203,9 @@ func SignedPayoutsLogPath(env []string) string {
 const VersionLabel = "org.opencontainers.image.version"
 
 // ParseRelease reads a release number: three numeric parts, an optional leading
-// v, and any pre-release or architecture suffix ignored (3.13.0-rc1 and
-// 3.12.0-arm64 read as 3.13.0 and 3.12.0). It is false for anything else
-// (latest, develop, sha-abc123, a date, 3.13).
+// v, and any pre-release or architecture suffix ignored (3.14.0-rc1 and
+// 3.12.0-arm64 read as 3.14.0 and 3.12.0). It is false for anything else
+// (latest, develop, sha-abc123, a date, 3.14).
 func ParseRelease(version string) (*goversion.Version, bool) {
 	core := strings.TrimPrefix(strings.TrimSpace(version), "v")
 	if i := strings.IndexAny(core, "-+"); i >= 0 {

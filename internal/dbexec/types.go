@@ -86,7 +86,7 @@ const (
 	// AccessPeer runs the tool as the container's postgres operating-system
 	// user and connects over the local socket: PostgreSQL trusts the OS user
 	// (peer authentication), so no password is read, sent or stored. From
-	// v3.13 the database password is random and lives in a file only the
+	// v3.14 the database password is random and lives in a file only the
 	// application can read; this is the one login that needs none.
 	AccessPeer DBAccess = "peer"
 )

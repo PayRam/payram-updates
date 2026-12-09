@@ -76,10 +76,10 @@ func beginContainerRollback(ctx context.Context, cfg *config.Config, targetVersi
 		tag += "-arm64"
 	}
 
-	// Going back past v3.13 from a container that keeps its install key in a
+	// Going back past v3.14 from a container that keeps its install key in a
 	// file: the older release only reads the key from the environment, so it
 	// is read from the file and handed over, and the older version starts
-	// with the key it sealed with. A container already below v3.13 may carry
+	// with the key it sealed with. A container already below v3.14 may carry
 	// a marker left from an earlier run; it is not trusted, its environment
 	// is what it is. Any other target keeps the key out of the environment
 	// only when it is known to read the file.

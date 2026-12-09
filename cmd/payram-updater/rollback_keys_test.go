@@ -31,7 +31,7 @@ func TestWithInstallKey_ReplacesAnyOldValueExactlyOnce(t *testing.T) {
 func TestRollbackToV312_KeyTravelsInTheEnvironmentNeverInArguments(t *testing.T) {
 	state := &container.RuntimeState{
 		Name:             "/payram",
-		Image:            "payramapp/payram:3.13.0",
+		Image:            "payramapp/payram:3.14.0",
 		Env:              withInstallKey([]string{"CUSTOM=1"}, "key-from-the-file"),
 		InstallKeyInFile: false, // the rollback path clears it for an older target
 	}

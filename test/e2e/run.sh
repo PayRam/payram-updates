@@ -15,7 +15,7 @@
 # Usage: test/e2e/run.sh [scenario ...]   (default: all, in order)
 #   E2E_WORK_DIR   working directory (default: $TMPDIR/payram-updater-e2e)
 #   E2E_OLD/E2E_NEW  released versions to test (default 3.8.1 / 3.10.0)
-#   E2E_KEYS_VERSION  a release that keeps its keys in files (v3.13 or later);
+#   E2E_KEYS_VERSION  a release that keeps its keys in files (v3.14 or later);
 #                     the keys_in_file scenario is skipped without it
 #   E2E_KEYS_NEXT     optional: a later such release for the update step
 set -uo pipefail
@@ -130,7 +130,7 @@ fresh_payram() {
 }
 
 # sql runs a statement as the postgres OS user over the local socket (how
-# v3.13 is reached: it has no password to give); a release that does not
+# v3.14 is reached: it has no password to give); a release that does not
 # accept that login is reached with the password, as before.
 sql() {
   local out
@@ -488,7 +488,7 @@ check_no_secrets_on_command_lines() {
   log "=== no secrets on docker command lines ==="
   local calls; calls=$(wc -l < "$E2E_ARGV_LOG" | tr -d ' ')
   local secrets=(-e "$AES" -e payram123)
-  # The install key a v3.13 container generated and keeps in its file.
+  # The install key a v3.14 container generated and keeps in its file.
   [ -s "$E/install-key.seen" ] && secrets+=(-e "$(cat "$E/install-key.seen")")
   if grep -q "${secrets[@]}" "$E2E_ARGV_LOG"; then
     fail "a secret reached a docker command line: $(grep "${secrets[@]}" "$E2E_ARGV_LOG" | head -2 | cut -c1-200)"
@@ -543,13 +543,13 @@ scenario_full_recovery() {
   expect_container $NAME-previous no
 }
 
-# A release that keeps its keys in files (v3.13 and later). Needs
+# A release that keeps its keys in files (v3.14 and later). Needs
 # E2E_KEYS_VERSION. A backup is two files, the keys one next to the dump and
 # mode 600; restoring puts both back; an update to E2E_KEYS_NEXT starts a
-# container that has no AES_KEY in its environment; going back below v3.13
+# container that has no AES_KEY in its environment; going back below v3.14
 # first asks the running container to prepare (prepare-rollback).
 scenario_keys_in_file() {
-  [ -n "$KEYS_VERSION" ] || { log "skipped: set E2E_KEYS_VERSION to a v3.13+ release"; return; }
+  [ -n "$KEYS_VERSION" ] || { log "skipped: set E2E_KEYS_VERSION to a v3.14+ release"; return; }
   ensure_keys_images
   fresh_payram ${KEYS_VERSION}${ARCH} || return
   local keys=/root/payram/keys

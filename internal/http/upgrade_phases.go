@@ -152,7 +152,7 @@ func (s *Server) prepareHop(ctx context.Context, job *jobs.Job, containerName st
 	// A running container that keeps its install key in a file does not get
 	// the key in the new container's environment, provided the target is a
 	// release that reads it from there; one that does not (v3.12 and older,
-	// or a target older than v3.13) keeps today's behaviour so it still starts.
+	// or a target older than v3.14) keeps today's behaviour so it still starts.
 	inspector.CheckInstallKeyInFile(ctx, runtimeState, tag)
 	if runtimeState.InstallKeyInFile {
 		s.jobStore.AppendLog("The install key stays in PayRam's keys folder; it is not copied into the new container's environment")
@@ -971,8 +971,8 @@ func splitPortMapping(mapping string) (hostIP, hostPort, proto string) {
 
 // upgradeCompletedMessage is the message of a finished update: the fixed words,
 // then one line about the keys folder when it is true. v3.12 has no keys
-// folder, so the update that reaches v3.13 from it has no archive to name; its
-// later backups will. An update taken from v3.13 on names the archive it made.
+// folder, so the update that reaches v3.14 from it has no archive to name; its
+// later backups will. An update taken from v3.14 on names the archive it made.
 func upgradeCompletedMessage(startedFrom, target string, keysArchived bool) string {
 	switch {
 	case keysArchived:
@@ -984,7 +984,7 @@ func upgradeCompletedMessage(startedFrom, target string, keysArchived bool) stri
 }
 
 // reachesKeysInFile reports whether an update goes from a known release below
-// v3.13 to a known v3.13 or later (arm64 tags read as their release).
+// v3.14 to a known v3.14 or later (arm64 tags read as their release).
 func reachesKeysInFile(from, target string) bool {
 	fromBelow, fromKnown := container.BelowKeysInFileVersion(baseVersionTag(from))
 	targetBelow, targetKnown := container.BelowKeysInFileVersion(baseVersionTag(target))

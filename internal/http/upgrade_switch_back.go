@@ -88,13 +88,13 @@ func (s *Server) makeDatabaseFitForSwitchBack(ctx context.Context, sw *switchove
 }
 
 // prepareOlderVersion runs `payram prepare-rollback` in the new version's
-// container before PayRam is switched back to a release older than v3.13.
-// Since v3.13 PayRam seals its secrets in a new format and the bundled
+// container before PayRam is switched back to a release older than v3.14.
+// Since v3.14 PayRam seals its secrets in a new format and the bundled
 // database wants a random password, neither of which the older release can
-// use; the command puts both back. v3.13's startup rewrites the database
+// use; the command puts both back. v3.14's startup rewrites the database
 // login before any program starts, so a container that ran at all needs it,
 // stopped or not. It returns true when the switch back may go ahead:
-//   - nothing to prepare: the releases are on the same side of v3.13, the new
+//   - nothing to prepare: the releases are on the same side of v3.14, the new
 //     container never started, or it is stopped over a database the backup
 //     was restored into (starting it would run its migrations over the
 //     restored data, and the restore brought back the older secrets);

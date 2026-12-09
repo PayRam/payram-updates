@@ -73,7 +73,7 @@ func TestExecuteBackup_BundledDBWritesCompressedVerifiedPrivateDump(t *testing.T
 		t.Errorf("expected docker exec pg_dump -Fc, got %s %v", dump.Name, dump.Args)
 	}
 	// The bundled database is reached as the container's postgres user over
-	// its local socket: no password is passed at all (v3.13 has none to pass).
+	// its local socket: no password is passed at all (v3.14 has none to pass).
 	if !cmdHasArg(dump, "-u") || !cmdHasArg(dump, "postgres") || cmdHasArg(dump, "PGPASSWORD") || cmdHasEnv(dump, "PGPASSWORD=s3cret-pw") {
 		t.Errorf("a bundled dump must run as the postgres user without a password: %v", dump.Args)
 	}
@@ -84,7 +84,7 @@ func TestExecuteBackup_BundledDBWritesCompressedVerifiedPrivateDump(t *testing.T
 }
 
 // A container whose PostgreSQL refuses the postgres OS user on the local
-// socket is still backed up the way every release before v3.13 was.
+// socket is still backed up the way every release before v3.14 was.
 func TestExecuteBackup_BundledDBFallsBackToThePasswordLogin(t *testing.T) {
 	runner := &fakeRunner{handle: postgresTools(func(step string, cmd dbexec.Command, stdin []byte, stdout io.Writer) (bool, []byte, error) {
 		if cmdHasArg(cmd, "-u") {
@@ -94,7 +94,7 @@ func TestExecuteBackup_BundledDBFallsBackToThePasswordLogin(t *testing.T) {
 	})}
 	e := newTestContainerBackupExecutor(t, dockerAnswers("localhost", true, true), runner)
 
-	result := e.ExecuteBackup(context.Background(), "payram", BackupMeta{FromVersion: "3.12.0", TargetVersion: "3.13.0"})
+	result := e.ExecuteBackup(context.Background(), "payram", BackupMeta{FromVersion: "3.12.0", TargetVersion: "3.14.0"})
 	if !result.Success {
 		t.Fatalf("backup failed: %s %s", result.FailureCode, result.ErrorMessage)
 	}

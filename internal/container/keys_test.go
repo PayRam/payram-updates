@@ -11,7 +11,7 @@ import (
 )
 
 func keysState(env []string, mounts ...Mount) *RuntimeState {
-	return &RuntimeState{Name: "/payram", Image: "payramapp/payram:3.13.0", Env: env, Mounts: mounts}
+	return &RuntimeState{Name: "/payram", Image: "payramapp/payram:3.14.0", Env: env, Mounts: mounts}
 }
 
 var dataMount = Mount{Type: "bind", Source: "/home/me/.payraminfo", Destination: "/root/payram", RW: true}
@@ -69,7 +69,7 @@ func TestKeysPaths_FollowPayramDataDir(t *testing.T) {
 func TestCheckInstallKeyInFile_MarkerPresentOnAMount(t *testing.T) {
 	bin, calls := fakeDockerFiles(t, 0, 0)
 	state := keysState([]string{"AES_KEY=k"}, dataMount)
-	NewInspector(bin, &mockLogger{}).CheckInstallKeyInFile(context.Background(), state, "3.13.0")
+	NewInspector(bin, &mockLogger{}).CheckInstallKeyInFile(context.Background(), state, "3.14.0")
 	if !state.InstallKeyInFile {
 		t.Fatal("a marker inside a mounted data directory means the key lives in a file")
 	}
@@ -81,7 +81,9 @@ func TestCheckInstallKeyInFile_MarkerPresentOnAMount(t *testing.T) {
 }
 
 func TestCheckInstallKeyInFile_OnlyForATargetKnownToReadTheFile(t *testing.T) {
-	for _, tc := range []struct{ target string }{{"3.12.0"}, {"3.12.1-arm64"}, {"3.8.1"}, {"develop"}, {"sha-abc123"}, {""}} {
+	// 3.13.x is the Smart Bridge hotfix: it reads AES_KEY from the environment,
+	// so a 3.13.0 target must be handed the key.
+	for _, tc := range []struct{ target string }{{"3.12.0"}, {"3.12.1-arm64"}, {"3.13.0"}, {"3.13.0-arm64"}, {"v3.13.4"}, {"3.8.1"}, {"develop"}, {"sha-abc123"}, {""}} {
 		t.Run(tc.target, func(t *testing.T) {
 			bin, calls := fakeDockerFiles(t, 0, 0)
 			state := keysState([]string{"AES_KEY=k"}, dataMount)
@@ -101,7 +103,7 @@ func TestCheckInstallKeyInFile_EmptyOrMissingKeyFileKeepsTheKey(t *testing.T) {
 	// marker. Dropping AES_KEY now would start the new container with no key.
 	bin, _ := fakeDockerFiles(t, 0, 1)
 	state := keysState([]string{"AES_KEY=k"}, dataMount)
-	NewInspector(bin, &mockLogger{}).CheckInstallKeyInFile(context.Background(), state, "3.13.1")
+	NewInspector(bin, &mockLogger{}).CheckInstallKeyInFile(context.Background(), state, "3.14.1")
 	if state.InstallKeyInFile {
 		t.Fatal("a marker without a non-empty install.key is stale; the key must stay in the environment")
 	}
@@ -127,7 +129,7 @@ func TestCheckInstallKeyInFile_MarkerMissingKeepsTheKeyInTheEnvironment(t *testi
 	bin, _ := fakeDockerFiles(t, 1, 0)
 	state := keysState([]string{"AES_KEY=k"}, dataMount)
 	state.InstallKeyInFile = true // a stale answer must be cleared
-	NewInspector(bin, &mockLogger{}).CheckInstallKeyInFile(context.Background(), state, "3.13.0")
+	NewInspector(bin, &mockLogger{}).CheckInstallKeyInFile(context.Background(), state, "3.14.0")
 	if state.InstallKeyInFile {
 		t.Fatal("no marker (a v3.12 container): the key must keep travelling in the environment")
 	}
@@ -138,7 +140,7 @@ func TestCheckInstallKeyInFile_KeysFolderOutsideEveryMountIsNotTrusted(t *testin
 	// container. The marker is there, but the update must not rely on it.
 	bin, calls := fakeDockerFiles(t, 0, 0)
 	state := keysState([]string{"AES_KEY=k"}, Mount{Type: "volume", Source: "pg", Destination: "/var/lib/payram"})
-	NewInspector(bin, &mockLogger{}).CheckInstallKeyInFile(context.Background(), state, "3.13.0")
+	NewInspector(bin, &mockLogger{}).CheckInstallKeyInFile(context.Background(), state, "3.14.0")
 	if state.InstallKeyInFile {
 		t.Fatal("keys that are not on a mount would be lost; the key must stay in the environment")
 	}
@@ -149,7 +151,7 @@ func TestCheckInstallKeyInFile_KeysFolderOutsideEveryMountIsNotTrusted(t *testin
 
 func TestCheckInstallKeyInFile_DockerFailureIsNotAYes(t *testing.T) {
 	state := keysState(nil, dataMount)
-	NewInspector(filepath.Join(t.TempDir(), "no-such-docker"), &mockLogger{}).CheckInstallKeyInFile(context.Background(), state, "3.13.0")
+	NewInspector(filepath.Join(t.TempDir(), "no-such-docker"), &mockLogger{}).CheckInstallKeyInFile(context.Background(), state, "3.14.0")
 	if state.InstallKeyInFile {
 		t.Fatal("when the marker cannot be checked the key stays in the environment")
 	}
@@ -199,7 +201,7 @@ func TestBuildContainerSpec_InstallKeyInFileIsNotPassedAsAnEnvironmentVariable(t
 	for _, inFile := range []bool{false, true} {
 		state := keysState([]string{"AES_KEY=secret-aes", "POSTGRES_HOST=db.example.com", "POSTGRES_PASSWORD=ext-pw", "CUSTOM=1"}, dataMount)
 		state.InstallKeyInFile = inFile
-		spec, err := NewDockerRunBuilder(&mockLogger{}).BuildContainerSpec(state, m, "3.13.1")
+		spec, err := NewDockerRunBuilder(&mockLogger{}).BuildContainerSpec(state, m, "3.14.1")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -245,12 +247,18 @@ func TestBelowKeysInFileVersion(t *testing.T) {
 	}{
 		{"3.12.0", true, true},
 		{"3.12.9-arm64", true, true},
+		// 3.13.x is the Smart Bridge hotfix, released from 3.12: it has none of
+		// the security release (no key file, old database login, no
+		// prepare-rollback), so every 3.13.x is below the line.
+		{"3.13.0", true, true},
+		{"3.13.0-arm64", true, true},
+		{"v3.13.9", true, true},
 		{"v3.12.0", true, true},
 		{"2.0.0", true, true},
-		{"3.13.0", false, true},
-		{"3.13.0-rc1", false, true},
-		{"3.13.2-arm64", false, true},
 		{"3.14.0", false, true},
+		{"3.14.0-rc1", false, true},
+		{"3.14.2-arm64", false, true},
+		{"3.15.0", false, true},
 		{"4.0.0", false, true},
 		{"develop", false, false},
 		{"sha-abc123", false, false},
@@ -258,7 +266,7 @@ func TestBelowKeysInFileVersion(t *testing.T) {
 		{"latest-arm64", false, false},
 		{"", false, false},
 		{"20261105", false, false}, // a date is no release number
-		{"3.13", false, false},     // a release number has three parts
+		{"3.14", false, false},     // a release number has three parts
 	}
 	for _, tc := range cases {
 		below, known := BelowKeysInFileVersion(tc.tag)
@@ -273,13 +281,16 @@ func TestRollsBackPastKeysInFile(t *testing.T) {
 		current, target string
 		want            bool
 	}{
-		{"3.13.0", "3.12.0", true},
-		{"3.14.1-arm64", "3.12.4-arm64", true},
-		{"3.13.0", "3.13.1", false},
+		{"3.14.0", "3.12.0", true},
+		{"3.14.0", "3.13.0", true}, // the hotfix has none of the security release
+		{"3.15.1-arm64", "3.12.4-arm64", true},
+		{"3.13.0", "3.12.4", false}, // the hotfix has nothing to undo
+		{"3.12.4", "3.13.0", false},
+		{"3.14.0", "3.14.1", false},
 		{"3.12.0", "3.11.0", false}, // never had keys in files: nothing to undo
-		{"3.12.0", "3.13.0", false}, // a forward update
+		{"3.12.0", "3.14.0", false}, // a forward update
 		{"develop", "3.12.0", false},
-		{"3.13.0", "develop", false},
+		{"3.14.0", "develop", false},
 	}
 	for _, tc := range cases {
 		if got := RollsBackPastKeysInFile(tc.current, tc.target); got != tc.want {
@@ -300,13 +311,13 @@ func TestReleaseVersion(t *testing.T) {
 		want      string
 	}{
 		{"label beats tag", label("3.12.4"), "latest", nil, "3.12.4"},
-		{"label beats a different numeric tag", label("3.13.0"), "3.12.0", nil, "3.13.0"},
+		{"label beats a different numeric tag", label("3.14.0"), "3.12.0", nil, "3.14.0"},
 		{"no label: the tag", nil, "3.12.4-arm64", nil, "3.12.4-arm64"},
 		{"label that is no release: the tag", label("develop-abc"), "3.12.4", nil, "3.12.4"},
 		{"latest tag, no label: what the job recorded", nil, "latest", []string{"3.12.4"}, "3.12.4"},
 		{"latest-arm64 and an empty label", label(""), "latest-arm64", []string{"junk", "3.12.4"}, "3.12.4"},
 		{"nothing reads as a release", nil, "latest", []string{"develop"}, ""},
-		{"v prefix", label("v3.13.1"), "latest", nil, "v3.13.1"},
+		{"v prefix", label("v3.14.1"), "latest", nil, "v3.14.1"},
 	}
 	for _, tc := range cases {
 		if got := ReleaseVersion(tc.labels, tc.tag, tc.fallbacks...); got != tc.want {
@@ -315,8 +326,8 @@ func TestReleaseVersion(t *testing.T) {
 	}
 }
 
-// The prepare-rollback decision: a rollback from a known v3.13 or later to
-// anything not known to be v3.13 or later. An older version that cannot be
+// The prepare-rollback decision: a rollback from a known v3.14 or later to
+// anything not known to be v3.14 or later. An older version that cannot be
 // told is treated as old, like the installer does, so a "latest" image never
 // skips the command.
 func TestMustPrepareRollback(t *testing.T) {
@@ -324,11 +335,15 @@ func TestMustPrepareRollback(t *testing.T) {
 		current, older string
 		want           bool
 	}{
-		{"3.13.0", "3.12.4", true},
-		{"3.13.0", "", true}, // unknown older = old
+		{"3.14.0", "3.12.4", true},
+		{"3.14.0", "3.13.0", true},  // 3.14 to the hotfix prepares in the 3.14 container first
+		{"3.13.0", "3.12.4", false}, // the hotfix has no prepare-rollback: an unknown command answers exit 0
+		{"3.13.2", "3.12.0", false},
+		{"3.13.0", "", false},
 		{"3.14.0", "", true}, // unknown older = old
-		{"3.13.0", "3.13.0", false},
-		{"3.13.0", "3.14.0", false},
+		{"3.15.0", "", true}, // unknown older = old
+		{"3.14.0", "3.14.0", false},
+		{"3.14.0", "3.15.0", false},
 		{"3.12.0", "3.11.0", false}, // never had keys in files
 		{"", "3.12.0", false},       // the running one cannot be told: not judged
 		{"", "", false},

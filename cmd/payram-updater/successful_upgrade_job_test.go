@@ -19,7 +19,7 @@ func TestIsSuccessfulUpgradeJob_ToleratesTheLinesAfterTheFixedWords(t *testing.T
 		{"Upgrade completed successfully. The keys folder is in the backup.", jobs.JobStateReady, true},
 		{"Upgrade completed successfully. From now on the backup includes the keys folder.", jobs.JobStateReady, true},
 		{"Upgrade completed successfully", jobs.JobStateFailed, false},
-		{"The update to 3.13.0 did not complete", jobs.JobStateReady, false},
+		{"The update to 3.14.0 did not complete", jobs.JobStateReady, false},
 	}
 	for _, tc := range cases {
 		if got := isSuccessfulUpgradeJob(&jobs.Job{State: tc.state, Message: tc.message}); got != tc.want {

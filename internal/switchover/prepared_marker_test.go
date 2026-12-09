@@ -18,7 +18,7 @@ import (
 // that refuses to start while the marker exists.
 
 const (
-	keysImage  = "payramapp/payram:3.13.0"
+	keysImage  = "payramapp/payram:3.14.0"
 	olderImage = "payramapp/payram:3.12.4"
 )
 
@@ -75,7 +75,7 @@ type markerWorld struct {
 	specAsked []string
 }
 
-// newMarkerWorld has a v3.13 container named payram that is about to be
+// newMarkerWorld has a v3.14 container named payram that is about to be
 // prepared for a rollback to v3.12.
 func newMarkerWorld(t *testing.T) *markerWorld {
 	t.Helper()
@@ -89,17 +89,17 @@ func newMarkerWorld(t *testing.T) *markerWorld {
 		return &container.ContainerSpec{Options: []string{"-p", "443:443/tcp", keysImage}, RestartPolicy: "unless-stopped", Image: keysImage, ExtraNetworks: []string{"monitoring"}}, nil
 	}
 	world.job = newJob()
-	world.job.RequestedTarget, world.job.ResolvedTarget, world.job.FromVersion = "3.12.4", "3.12.4", "3.13.0"
+	world.job.RequestedTarget, world.job.ResolvedTarget, world.job.FromVersion = "3.12.4", "3.12.4", "3.14.0"
 	return world
 }
 
-func (m *markerWorld) assertV313Runs(t *testing.T) {
+func (m *markerWorld) assertV314Runs(t *testing.T) {
 	t.Helper()
 	m.d.mu.Lock()
 	defer m.d.mu.Unlock()
 	c, ok := m.d.containers["payram"]
 	if !ok || c.image != keysImage || !c.running || c.locked {
-		t.Fatalf("payram must run v3.13, unlocked: %s (locked=%v)", m.d.describe(), ok && c.locked)
+		t.Fatalf("payram must run v3.14, unlocked: %s (locked=%v)", m.d.describe(), ok && c.locked)
 	}
 	if c.restart != "unless-stopped" {
 		t.Errorf("restart policy = %s, want unless-stopped", c.restart)
@@ -144,7 +144,7 @@ func TestUndoPrepare_RunningContainerIsUnlockedThenRestarted(t *testing.T) {
 			if res.Outcome != PreparedRestarted {
 				t.Fatalf("outcome = %s (%s)", res.Outcome, res.Message)
 			}
-			m.assertV313Runs(t)
+			m.assertV314Runs(t)
 			if m.exec.cancelCalls() != 1 {
 				t.Errorf("cancel-rollback ran %d times: %v", m.exec.cancelCalls(), m.exec.calls)
 			}
@@ -183,7 +183,7 @@ func TestUndoPrepare_WhenTheMarkerCannotBeRemovedTheContainerIsRecreated(t *test
 	if res.Outcome != PreparedRecreated {
 		t.Fatalf("outcome = %s (%s)", res.Outcome, res.Message)
 	}
-	m.assertV313Runs(t)
+	m.assertV314Runs(t)
 	if aside := m.d.containers["payram-prepared"]; aside == nil || aside.running || !aside.locked {
 		t.Fatalf("the locked container is kept aside, stopped: %s", m.d.describe())
 	}
@@ -235,15 +235,15 @@ func TestRestore_PreparedContainerKeptAsideIsRecreatedNotStarted(t *testing.T) {
 	if err := m.w.Restore(ctx, m.job); err != nil {
 		t.Fatalf("Restore: %v", err)
 	}
-	m.assertV313Runs(t)
+	m.assertV314Runs(t)
 	if m.startedLocked() {
 		t.Errorf("a locked container was started: %v", m.d.calls)
 	}
 	if !contains(m.d.calls, "create payram") {
-		t.Errorf("v3.13 is recreated: %v", m.d.calls)
+		t.Errorf("v3.14 is recreated: %v", m.d.calls)
 	}
 	if m.d.containers["payram-failed"] == nil || m.d.containers["payram-prepared"] == nil {
-		t.Errorf("the failed older version and the locked v3.13 are both kept: %s", m.d.describe())
+		t.Errorf("the failed older version and the locked v3.14 are both kept: %s", m.d.describe())
 	}
 	if _, ok := m.d.containers["payram-previous"]; ok {
 		t.Errorf("payram-previous is gone: %s", m.d.describe())
@@ -251,7 +251,7 @@ func TestRestore_PreparedContainerKeptAsideIsRecreatedNotStarted(t *testing.T) {
 }
 
 // The same path, found again by an updater that restarted: it knows nothing
-// of the prepare, only that the switch was below v3.13 from a v3.13 container.
+// of the prepare, only that the switch was below v3.14 from a v3.14 container.
 func TestRestore_PreparedContainerIsRecognisedFromTheJobAlone(t *testing.T) {
 	m := newMarkerWorld(t)
 	ctx := context.Background()
@@ -266,7 +266,7 @@ func TestRestore_PreparedContainerIsRecognisedFromTheJobAlone(t *testing.T) {
 	if err := repaired.Restore(ctx, m.job); err != nil {
 		t.Fatalf("Restore: %v", err)
 	}
-	m.assertV313Runs(t)
+	m.assertV314Runs(t)
 	if m.startedLocked() {
 		t.Errorf("a locked container was started: %v", m.d.calls)
 	}
@@ -282,7 +282,7 @@ func TestRestore_PreparedRunningContainerIsUnlockedThenRestarted(t *testing.T) {
 	if err := m.w.Restore(ctx, m.job); err != nil {
 		t.Fatalf("Restore: %v", err)
 	}
-	m.assertV313Runs(t)
+	m.assertV314Runs(t)
 	if m.exec.cancelCalls() != 1 {
 		t.Errorf("cancel-rollback ran %d times", m.exec.cancelCalls())
 	}
@@ -299,7 +299,7 @@ func TestRestore_UnchangedContainerIsLeftAlone(t *testing.T) {
 	if err := m.w.Restore(ctx, m.job); err != nil {
 		t.Fatalf("Restore: %v", err)
 	}
-	m.assertV313Runs(t)
+	m.assertV314Runs(t)
 	if m.exec.cancelCalls() != 0 || contains(m.d.calls, "restart payram") {
 		t.Errorf("nothing was prepared, so nothing is undone: %v", m.d.calls)
 	}

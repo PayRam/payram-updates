@@ -72,12 +72,12 @@ func (e *DockerPGExecutor) toolCommand(db DBContext, tool string, withStdin bool
 // withAccess settles how the tools log in to the bundled database, once per
 // operation, and returns db with Access set. A caller that set Access keeps
 // it. Otherwise the peer login is tried first (SELECT 1 as the postgres OS
-// user over the local socket): it works on v3.13 and later, where the
+// user over the local socket): it works on v3.14 and later, where the
 // database password is random and kept in a file, and on every earlier
 // container whose PostgreSQL accepts local connections from its own OS user
 // (trust or peer). Only when it does not work (no postgres user, no local
 // socket) does the configured password login stay in use, so a container
-// from before v3.13 is still backed up the way it always was.
+// from before v3.14 is still backed up the way it always was.
 //
 // The answer is not remembered between operations: a container name can be
 // recreated with another version while the updater runs.

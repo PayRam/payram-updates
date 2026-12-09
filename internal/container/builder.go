@@ -68,7 +68,7 @@ func PublishesDatabasePort(state *RuntimeState) bool {
 
 const (
 	// APIListenEnv is the setting that says which address PayRam's API binds
-	// to inside the container: v3.13 and later default to loopback, releases
+	// to inside the container: v3.14 and later default to loopback, releases
 	// before bind every interface.
 	APIListenEnv = "PAYRAM_API_LISTEN"
 	// apiContainerPort is the API's own port inside the container.
@@ -93,14 +93,14 @@ func PublishesAPIPort(state *RuntimeState) bool {
 }
 
 // shouldCarryAPIListen is the one rule for keeping a published API port open
-// across the move to v3.13 (the installer follows the same rule): carry
+// across the move to v3.14 (the installer follows the same rule): carry
 // PAYRAM_API_LISTEN=0.0.0.0 if and only if the running container is a known
-// release below 3.13 (image label, else tag), the new image is a known release
-// of 3.13 or later (its tag: it is not pulled yet, so it has no label to
+// release below 3.14 (image label, else tag), the new image is a known release
+// of 3.14 or later (its tag: it is not pulled yet, so it has no label to
 // read), the running container publishes 8080, and PAYRAM_API_LISTEN is not set
 // to a non-empty value (an empty one counts as unset). A container already on
-// 3.13 or later is never changed: its owner may have closed the port. A
-// running version that cannot be told is not judged to be below 3.13.
+// 3.14 or later is never changed: its owner may have closed the port. A
+// running version that cannot be told is not judged to be below 3.14.
 func shouldCarryAPIListen(state *RuntimeState, targetTag string) bool {
 	if below, known := BelowKeysInFileVersion(ReleaseVersion(state.Labels, state.ImageTag)); !known || !below {
 		return false
@@ -149,7 +149,7 @@ type ContainerSpec struct {
 	ExtraNetworks []string
 	Image         string
 	// CarriedAPIListen says the build added PAYRAM_API_LISTEN=0.0.0.0 so the
-	// published API port keeps working on v3.13 or later (see APIListenCarryNote).
+	// published API port keeps working on v3.14 or later (see APIListenCarryNote).
 	CarriedAPIListen bool
 }
 

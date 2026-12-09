@@ -39,7 +39,7 @@ func TestExecuteBackup_KeysFolderIsASeparatePrivateArchiveNextToTheDump(t *testi
 	runner := &fakeRunner{handle: withKeysFolder(t, postgresTools(nil), nil)}
 	e := newTestContainerBackupExecutor(t, dockerAnswers("localhost", true, true), runner)
 
-	result := e.ExecuteBackup(context.Background(), "payram", BackupMeta{FromVersion: "3.12.0", TargetVersion: "3.13.0"})
+	result := e.ExecuteBackup(context.Background(), "payram", BackupMeta{FromVersion: "3.12.0", TargetVersion: "3.14.0"})
 	if !result.Success {
 		t.Fatalf("backup failed: %s %s", result.FailureCode, result.ErrorMessage)
 	}
@@ -130,7 +130,7 @@ func TestExecuteBackup_FailedKeysArchiveFailsTheBackupAndLeavesNothing(t *testin
 		return base(cmd, stdin, stdout)
 	}
 	e := newTestContainerBackupExecutor(t, dockerAnswers("localhost", true, true), runner)
-	result := e.ExecuteBackup(context.Background(), "payram", BackupMeta{FromVersion: "3.13.0", TargetVersion: "3.13.1"})
+	result := e.ExecuteBackup(context.Background(), "payram", BackupMeta{FromVersion: "3.14.0", TargetVersion: "3.14.1"})
 	if result.Success || !strings.Contains(result.ErrorMessage, "keys folder could not be backed up") || !strings.Contains(result.ErrorMessage, "Permission denied") {
 		t.Fatalf("got %+v", result)
 	}
@@ -265,7 +265,7 @@ func TestPruneBackups_RemovesTheKeysArchiveWithItsBackup(t *testing.T) {
 	dir := filepath.Join(tmpDir, "backups")
 	var dumps []string
 	for _, ts := range []string{"20260101-100000", "20260102-100000", "20260103-100000"} {
-		dump := filepath.Join(dir, "payram-backup-"+ts+"-3.12.0-to-3.13.0.dump")
+		dump := filepath.Join(dir, "payram-backup-"+ts+"-3.12.0-to-3.14.0.dump")
 		os.WriteFile(dump, []byte("PGDMP"), 0o600)
 		os.WriteFile(KeysArchivePath(dump), keysTar(t), 0o600)
 		dumps = append(dumps, dump)
@@ -566,9 +566,9 @@ func versionedDocker(label, image string) *mockExecutor {
 }
 
 // Core keeps a marker in the keys folder that the data restored from before
-// v3.13 was never cut over, so v3.13 refuses its retired-format secrets
+// v3.14 was never cut over, so v3.14 refuses its retired-format secrets
 // until `payram fingerprints rebuild` has run as root in the container.
-func TestRestore_DumpFromBeforeV313IntoV313TellsToRebuildFingerprints(t *testing.T) {
+func TestRestore_DumpFromBeforeV314IntoV314TellsToRebuildFingerprints(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		backupFile  string // the dump holds the version in "from"
@@ -576,11 +576,11 @@ func TestRestore_DumpFromBeforeV313IntoV313TellsToRebuildFingerprints(t *testing
 		image       string
 		wantCommand bool
 	}{
-		{"3.12 dump, running 3.13 by label", "payram-backup-20260101-100000-3.12.0-to-3.13.0.dump", "3.13.0", "payramapp/payram:latest", true},
-		{"3.12 dump, running 3.13 by tag", "payram-backup-20260101-100000-3.12.0-to-3.13.0.dump", "", "payramapp/payram:3.13.1", true},
-		{"3.13 dump, running 3.13", "payram-backup-20260101-100000-3.13.0-to-3.13.1.dump", "3.13.1", "payramapp/payram:3.13.1", false},
+		{"3.12 dump, running 3.14 by label", "payram-backup-20260101-100000-3.12.0-to-3.14.0.dump", "3.14.0", "payramapp/payram:latest", true},
+		{"3.12 dump, running 3.14 by tag", "payram-backup-20260101-100000-3.12.0-to-3.14.0.dump", "", "payramapp/payram:3.14.1", true},
+		{"3.14 dump, running 3.14", "payram-backup-20260101-100000-3.14.0-to-3.14.1.dump", "3.14.1", "payramapp/payram:3.14.1", false},
 		{"3.12 dump, running 3.12", "payram-backup-20260101-100000-3.11.0-to-3.12.0.dump", "3.12.0", "payramapp/payram:3.12.0", false},
-		{"running version cannot be told", "payram-backup-20260101-100000-3.12.0-to-3.13.0.dump", "", "payramapp/payram:develop", false},
+		{"running version cannot be told", "payram-backup-20260101-100000-3.12.0-to-3.14.0.dump", "", "payramapp/payram:develop", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// The restore runs the rebuild itself; the note to run it by hand
@@ -612,10 +612,10 @@ func TestRestore_DumpFromBeforeV313IntoV313TellsToRebuildFingerprints(t *testing
 	}
 }
 
-// A restore of a dump from before v3.13 into v3.13 runs the rebuild itself,
+// A restore of a dump from before v3.14 into v3.14 runs the rebuild itself,
 // in the container, while PayRam's programs are still stopped, and reports
 // core's JSON line. When the command fails the manual note stays.
-func TestRestore_DumpFromBeforeV313RunsTheFingerprintsRebuildItself(t *testing.T) {
+func TestRestore_DumpFromBeforeV314RunsTheFingerprintsRebuildItself(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		rebuildErr error
@@ -626,11 +626,11 @@ func TestRestore_DumpFromBeforeV313RunsTheFingerprintsRebuildItself(t *testing.T
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mgr, runner, backupPath := newRestoreManager(t, rebuildTools(tc.rebuildErr, map[string]string{"payram-core": "RUNNING"}))
-			named := filepath.Join(filepath.Dir(backupPath), "payram-backup-20260101-100000-3.12.0-to-3.13.0.dump")
+			named := filepath.Join(filepath.Dir(backupPath), "payram-backup-20260101-100000-3.12.0-to-3.14.0.dump")
 			if err := os.Rename(backupPath, named); err != nil {
 				t.Fatal(err)
 			}
-			mgr.Executor = versionedDocker("3.13.0", "payramapp/payram:3.13.0")
+			mgr.Executor = versionedDocker("3.14.0", "payramapp/payram:3.14.0")
 
 			result, err := mgr.RestoreBackup(context.Background(), named, RestoreOptions{Confirmed: true})
 			if err != nil {

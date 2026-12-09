@@ -61,7 +61,7 @@ func (e *PrepareRollbackError) Error() string {
 }
 
 // PrepareRollback runs `/payram prepare-rollback` in the running container
-// that is about to be replaced by an older release. From v3.13 PayRam seals
+// that is about to be replaced by an older release. From v3.14 PayRam seals
 // its secrets in a new format and the bundled database wants a random
 // password; the command (idempotent, one JSON line) re-seals every value in
 // the legacy format and restores the database login the older version
@@ -120,7 +120,7 @@ func (w *Switch) PrepareRollback(ctx context.Context, container string) error {
 }
 
 // StartForPrepare starts a stopped container that has run before, so that
-// `payram prepare-rollback` can run in it. v3.13's startup rewrites the
+// `payram prepare-rollback` can run in it. v3.14's startup rewrites the
 // database login before any program starts, so a version that ran even once
 // must be prepared, and a stopped container cannot run the command. It waits
 // for the database to accept connections (pg_isready; a container without

@@ -111,7 +111,7 @@ type Switch struct {
 	Database Database
 	// Exec runs `payram prepare-rollback` in the container that is replaced
 	// by an older release (PrepareRollback). Nil: it cannot be run, and a
-	// rollback past v3.13 is refused.
+	// rollback past v3.14 is refused.
 	Exec Executor
 
 	// RecreateSpec reads the settings of a container (its image, ports,
@@ -493,8 +493,8 @@ func (w *Switch) Restore(ctx context.Context, job *jobs.Job) error {
 	// in: it is locked, exits at once when started, and is put back to work
 	// by UndoPrepare instead of being started. It is known from this switch
 	// (preparedName) or, for an updater that restarted and knows nothing of
-	// it, from the job: a switch below v3.13 from a container that ran
-	// v3.13 or later is only ever made after a successful prepare.
+	// it, from the job: a switch below v3.14 from a container that ran
+	// v3.14 or later is only ever made after a successful prepare.
 	startedFresh := false
 	recreated := false
 	if prevState.Exists {
@@ -580,7 +580,7 @@ func (w *Switch) Restore(ctx context.Context, job *jobs.Job) error {
 	return nil
 }
 
-// switchedBelowKeysInFile says the container a switch goes back to ran v3.13
+// switchedBelowKeysInFile says the container a switch goes back to ran v3.14
 // or later and the switch was to an older release: such a switch is only made
 // after `payram prepare-rollback` ran in that container, so it is locked.
 func (w *Switch) switchedBelowKeysInFile(job *jobs.Job) bool {

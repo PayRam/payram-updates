@@ -1008,12 +1008,12 @@ func TestPublishesDatabasePort(t *testing.T) {
 	}
 }
 
-// TestBuildContainerSpec_CarriesTheOpenAPIPortToV313 is the one table for the
+// TestBuildContainerSpec_CarriesTheOpenAPIPortToV314 is the one table for the
 // carry rule the installer follows too: PAYRAM_API_LISTEN=0.0.0.0 if and only
-// if the running container is a known release below 3.13, the target is a known
-// release of 3.13 or later, 8080 is published, and the variable is not set to
-// a non-empty value. A container already on 3.13 is never opened.
-func TestBuildContainerSpec_CarriesTheOpenAPIPortToV313(t *testing.T) {
+// if the running container is a known release below 3.14, the target is a known
+// release of 3.14 or later, 8080 is published, and the variable is not set to
+// a non-empty value. A container already on 3.14 is never opened.
+func TestBuildContainerSpec_CarriesTheOpenAPIPortToV314(t *testing.T) {
 	published := PortMapping{HostIP: "10.0.0.5", HostPort: "18080", ContainerPort: "8080", Protocol: "tcp"}
 	web := PortMapping{HostPort: "443", ContainerPort: "443", Protocol: "tcp"}
 	tests := []struct {
@@ -1023,23 +1023,29 @@ func TestBuildContainerSpec_CarriesTheOpenAPIPortToV313(t *testing.T) {
 		wantListen  string // "" means PAYRAM_API_LISTEN must not be set
 		wantCarried bool
 	}{
-		{"8080 published, 3.12 to 3.13", RuntimeState{Image: "payramapp/payram:3.12.0", Ports: []PortMapping{web, published}}, "3.13.0", "PAYRAM_API_LISTEN=0.0.0.0", true},
-		{"8080 published on the default address", RuntimeState{Image: "payramapp/payram:3.12.0", Ports: []PortMapping{{HostPort: "8080", ContainerPort: "8080"}}}, "v3.14.1-arm64", "PAYRAM_API_LISTEN=0.0.0.0", true},
-		{"old version from the image label under a branch tag", RuntimeState{Image: "payramapp/payram:latest", Labels: map[string]string{VersionLabel: "3.12.0"}, Ports: []PortMapping{published}}, "3.13.0", "PAYRAM_API_LISTEN=0.0.0.0", true},
-		{"an empty value counts as unset and is replaced", RuntimeState{Image: "payramapp/payram:3.12.0", Env: []string{"PAYRAM_API_LISTEN=", "OTHER=1"}, Ports: []PortMapping{published}}, "3.13.0", "PAYRAM_API_LISTEN=0.0.0.0", true},
-		{"8080 not published", RuntimeState{Image: "payramapp/payram:3.12.0", Ports: []PortMapping{web}}, "3.13.0", "", false},
-		{"8080 published for another container port", RuntimeState{Image: "payramapp/payram:3.12.0", Ports: []PortMapping{{HostPort: "8080", ContainerPort: "9090", Protocol: "tcp"}}}, "3.13.0", "", false},
-		{"a non-empty value is kept", RuntimeState{Image: "payramapp/payram:3.12.0", Env: []string{"PAYRAM_API_LISTEN=127.0.0.1"}, Ports: []PortMapping{published}}, "3.13.0", "PAYRAM_API_LISTEN=127.0.0.1", false},
-		{"target below 3.13", RuntimeState{Image: "payramapp/payram:3.11.0", Ports: []PortMapping{published}}, "3.12.0", "", false},
+		{"8080 published, 3.12 to 3.14", RuntimeState{Image: "payramapp/payram:3.12.0", Ports: []PortMapping{web, published}}, "3.14.0", "PAYRAM_API_LISTEN=0.0.0.0", true},
+		{"8080 published on the default address", RuntimeState{Image: "payramapp/payram:3.12.0", Ports: []PortMapping{{HostPort: "8080", ContainerPort: "8080"}}}, "v3.15.1-arm64", "PAYRAM_API_LISTEN=0.0.0.0", true},
+		{"old version from the image label under a branch tag", RuntimeState{Image: "payramapp/payram:latest", Labels: map[string]string{VersionLabel: "3.12.0"}, Ports: []PortMapping{published}}, "3.14.0", "PAYRAM_API_LISTEN=0.0.0.0", true},
+		{"an empty value counts as unset and is replaced", RuntimeState{Image: "payramapp/payram:3.12.0", Env: []string{"PAYRAM_API_LISTEN=", "OTHER=1"}, Ports: []PortMapping{published}}, "3.14.0", "PAYRAM_API_LISTEN=0.0.0.0", true},
+		// 3.13.x is the Smart Bridge hotfix: its API already binds every
+		// interface, so a move to it opens nothing, and a move from it to the
+		// security release is a move across the line.
+		{"3.12 to the 3.13.0 hotfix: nothing to carry", RuntimeState{Image: "payramapp/payram:3.12.0", Ports: []PortMapping{published}}, "3.13.0", "", false},
+		{"the 3.13.0 hotfix to 3.14.0 carries", RuntimeState{Image: "payramapp/payram:3.13.0", Ports: []PortMapping{published}}, "3.14.0", "PAYRAM_API_LISTEN=0.0.0.0", true},
+		{"the hotfix known by its label under a branch tag carries", RuntimeState{Image: "payramapp/payram:latest", Labels: map[string]string{VersionLabel: "3.13.0"}, Ports: []PortMapping{published}}, "3.14.0", "PAYRAM_API_LISTEN=0.0.0.0", true},
+		{"8080 not published", RuntimeState{Image: "payramapp/payram:3.12.0", Ports: []PortMapping{web}}, "3.14.0", "", false},
+		{"8080 published for another container port", RuntimeState{Image: "payramapp/payram:3.12.0", Ports: []PortMapping{{HostPort: "8080", ContainerPort: "9090", Protocol: "tcp"}}}, "3.14.0", "", false},
+		{"a non-empty value is kept", RuntimeState{Image: "payramapp/payram:3.12.0", Env: []string{"PAYRAM_API_LISTEN=127.0.0.1"}, Ports: []PortMapping{published}}, "3.14.0", "PAYRAM_API_LISTEN=127.0.0.1", false},
+		{"target below 3.14", RuntimeState{Image: "payramapp/payram:3.11.0", Ports: []PortMapping{published}}, "3.12.0", "", false},
 		{"target that is no release number", RuntimeState{Image: "payramapp/payram:3.12.0", Ports: []PortMapping{published}}, "develop", "", false},
-		{"running version cannot be told", RuntimeState{Image: "payramapp/payram:latest", Ports: []PortMapping{published}}, "3.13.0", "", false},
-		{"host network publishes nothing", RuntimeState{Image: "payramapp/payram:3.12.0", NetworkMode: "host", Ports: []PortMapping{published}}, "3.13.0", "", false},
-		// A container already on 3.13 that publishes 8080 has a closed port
+		{"running version cannot be told", RuntimeState{Image: "payramapp/payram:latest", Ports: []PortMapping{published}}, "3.14.0", "", false},
+		{"host network publishes nothing", RuntimeState{Image: "payramapp/payram:3.12.0", NetworkMode: "host", Ports: []PortMapping{published}}, "3.14.0", "", false},
+		// A container already on 3.14 that publishes 8080 has a closed port
 		// (loopback default): updating or recreating it must not open it.
-		{"already on 3.13, same settings", RuntimeState{Image: "payramapp/payram:3.13.0", Ports: []PortMapping{published}}, "3.13.0", "", false},
-		{"already on 3.13, update to 3.14", RuntimeState{Image: "payramapp/payram:3.13.0", Ports: []PortMapping{published}}, "3.14.0", "", false},
-		{"already on 3.13, an empty value stays as it is", RuntimeState{Image: "payramapp/payram:3.13.0", Env: []string{"PAYRAM_API_LISTEN="}, Ports: []PortMapping{published}}, "3.14.0", "PAYRAM_API_LISTEN=", false},
-		{"image label says 3.13 under a branch tag", RuntimeState{Image: "payramapp/payram:latest", Labels: map[string]string{VersionLabel: "3.13.0"}, Ports: []PortMapping{published}}, "3.14.0", "", false},
+		{"already on 3.14, same settings", RuntimeState{Image: "payramapp/payram:3.14.0", Ports: []PortMapping{published}}, "3.14.0", "", false},
+		{"already on 3.14, update to 3.15", RuntimeState{Image: "payramapp/payram:3.14.0", Ports: []PortMapping{published}}, "3.15.0", "", false},
+		{"already on 3.14, an empty value stays as it is", RuntimeState{Image: "payramapp/payram:3.14.0", Env: []string{"PAYRAM_API_LISTEN="}, Ports: []PortMapping{published}}, "3.15.0", "PAYRAM_API_LISTEN=", false},
+		{"image label says 3.14 under a branch tag", RuntimeState{Image: "payramapp/payram:latest", Labels: map[string]string{VersionLabel: "3.14.0"}, Ports: []PortMapping{published}}, "3.15.0", "", false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
