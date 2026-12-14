@@ -15,6 +15,9 @@
 # Usage: test/e2e/run.sh [scenario ...]   (default: all, in order)
 #   E2E_WORK_DIR   working directory (default: $TMPDIR/payram-updater-e2e)
 #   E2E_OLD/E2E_NEW  released versions to test (default 3.8.1 / 3.10.0)
+#   E2E_KEYS_VERSION  a release that keeps its keys in files (v3.14 or later);
+#                     the keys_in_file scenario is skipped without it
+#   E2E_KEYS_NEXT     optional: a later such release for the update step
 set -uo pipefail
 
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -32,6 +35,8 @@ REAL_DOCKER="${REAL_DOCKER:-$(command -v docker)}"
 export REAL_DOCKER
 OLD="${E2E_OLD:-3.8.1}"
 NEW="${E2E_NEW:-3.10.0}"
+KEYS_VERSION="${E2E_KEYS_VERSION:-}"
+KEYS_NEXT="${E2E_KEYS_NEXT:-}"
 case "$(uname -m)" in arm64|aarch64) ARCH="-arm64" ;; *) ARCH="" ;; esac
 export E2E_FAIL_DIR="$E/fail"
 export E2E_ARGV_LOG="$E/docker-argv.log"
@@ -124,7 +129,14 @@ fresh_payram() {
   sql "create table if not exists e2e_marker(id int); insert into e2e_marker values (42);" >/dev/null
 }
 
-sql() { $REAL_DOCKER exec -e PGPASSWORD=payram123 $NAME psql -h 127.0.0.1 -U payram -d payram -Atc "$1" 2>&1; }
+# sql runs a statement as the postgres OS user over the local socket (how
+# v3.14 is reached: it has no password to give); a release that does not
+# accept that login is reached with the password, as before.
+sql() {
+  local out
+  if out=$($REAL_DOCKER exec -u postgres $NAME psql -d payram -Atc "$1" 2>&1); then printf '%s\n' "$out"; return 0; fi
+  $REAL_DOCKER exec -e PGPASSWORD=payram123 $NAME psql -h 127.0.0.1 -U payram -d payram -Atc "$1" 2>&1
+}
 
 updater_env() {
   exec env -i PATH="$PATH" HOME="$HOME" \
@@ -475,10 +487,20 @@ scenario_money_moved_not_restored() {
 check_no_secrets_on_command_lines() {
   log "=== no secrets on docker command lines ==="
   local calls; calls=$(wc -l < "$E2E_ARGV_LOG" | tr -d ' ')
-  if grep -q -e "$AES" -e payram123 "$E2E_ARGV_LOG"; then
-    fail "a secret reached a docker command line: $(grep -e "$AES" -e payram123 "$E2E_ARGV_LOG" | head -2 | cut -c1-200)"
+  local secrets=(-e "$AES" -e payram123)
+  # The install key a v3.14 container generated and keeps in its file.
+  [ -s "$E/install-key.seen" ] && secrets+=(-e "$(cat "$E/install-key.seen")")
+  if grep -q "${secrets[@]}" "$E2E_ARGV_LOG"; then
+    fail "a secret reached a docker command line: $(grep "${secrets[@]}" "$E2E_ARGV_LOG" | head -2 | cut -c1-200)"
   else
-    pass "none of the updater's $calls docker commands carried the AES key or the database password"
+    pass "none of the updater's $calls docker commands carried the AES key, the install key or the database password"
+  fi
+  # Every dump the updater took ran as the postgres user (none, when no
+  # scenario took one, is not a failure).
+  if grep -q 'pg_dump' "$E2E_ARGV_LOG" && grep 'pg_dump' "$E2E_ARGV_LOG" | grep -v -e '-u postgres' | grep -q .; then
+    fail "a pg_dump ran with a password login: $(grep 'pg_dump' "$E2E_ARGV_LOG" | grep -v -e '-u postgres' | head -1 | cut -c1-200)"
+  else
+    pass "every database dump ran as the postgres user over the local socket"
   fi
 }
 
@@ -521,12 +543,67 @@ scenario_full_recovery() {
   expect_container $NAME-previous no
 }
 
+# A release that keeps its keys in files (v3.14 and later). Needs
+# E2E_KEYS_VERSION. A backup is two files, the keys one next to the dump and
+# mode 600; restoring puts both back; an update to E2E_KEYS_NEXT starts a
+# container that has no AES_KEY in its environment; going back below v3.14
+# first asks the running container to prepare (prepare-rollback).
+scenario_keys_in_file() {
+  [ -n "$KEYS_VERSION" ] || { log "skipped: set E2E_KEYS_VERSION to a v3.14+ release"; return; }
+  ensure_keys_images
+  fresh_payram ${KEYS_VERSION}${ARCH} || return
+  local keys=/root/payram/keys
+  $REAL_DOCKER exec $NAME test -f $keys/.install-key-in-file && pass "the install key is in a file (marker present)" || { fail "no $keys/.install-key-in-file marker"; return; }
+  $REAL_DOCKER exec $NAME cat $keys/install.key > "$E/install-key.seen" 2>/dev/null
+  $REAL_DOCKER inspect -f '{{range .Config.Env}}{{println .}}{{end}}' $NAME | grep -q '^AES_KEY=' \
+    && fail "the container still has AES_KEY in its environment" || pass "no AES_KEY in the container's environment"
+
+  rm -f "$E"/backups/*
+  cli backup create > "$E/backup-create.log" 2>&1 && pass "backup create succeeded" || { fail "backup create failed: $(tail -5 "$E/backup-create.log")"; return; }
+  local dump keysfile
+  dump=$(ls -t "$E"/backups/*.dump 2>/dev/null | head -1)
+  keysfile="${dump%.dump}.keys.tar"
+  [ -f "$keysfile" ] && pass "the keys are backed up as their own file next to the dump" || { fail "no keys archive next to $dump"; return; }
+  [ "$(python3 -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])' "$keysfile")" = 600 ] \
+    && pass "keys archive mode 600" || fail "keys archive mode"
+  grep -q -F -f "$E/install-key.seen" "$dump" && fail "the install key is inside the database dump" || pass "the dump does not hold the install key"
+  tar -tf "$keysfile" | grep -q 'install.key' && pass "keys archive holds install.key" || fail "install.key missing from the archive"
+  grep -qi 'keys archive\|keys' "$E/backup-create.log" && pass "backup create names the keys archive and warns about it" || fail "no keys archive line in the output"
+
+  sql "create table if not exists e2e_marker(id int); insert into e2e_marker values (31);" >/dev/null
+  $REAL_DOCKER exec $NAME rm -f $keys/install.key
+  cli backup restore --file "$dump" --mode db-only --yes > "$E/restore.log" 2>&1 && pass "restore succeeded" || { fail "restore failed: $(tail -5 "$E/restore.log")"; return; }
+  $REAL_DOCKER exec $NAME cat $keys/install.key 2>/dev/null | cmp -s - "$E/install-key.seen" \
+    && pass "restore put the keys back" || fail "keys not restored"
+  wait_payram_healthy 600 && pass "PayRam healthy after the restore" || fail "PayRam not healthy after restore"
+
+  [ -n "$KEYS_NEXT" ] || return
+  sed -i.bak "s#\"latest\":\"[^\"]*\"#\"latest\":\"$KEYS_NEXT\"#; s#\"releases\":\[#\"releases\":[\"$KEYS_NEXT\",\"$KEYS_VERSION\",#" "$E/policy.json"
+  HC=600 start_updater
+  run_update "$KEYS_NEXT"
+  wait_job_done 1500
+  expect_job READY
+  expect_payram ${KEYS_NEXT}${ARCH}
+  $REAL_DOCKER inspect -f '{{range .Config.Env}}{{println .}}{{end}}' $NAME | grep -q '^AES_KEY=' \
+    && fail "the new container got AES_KEY in its environment" || pass "the new container starts without AES_KEY in its environment"
+  $REAL_DOCKER exec $NAME cat $keys/install.key 2>/dev/null | cmp -s - "$E/install-key.seen" \
+    && pass "the install key is unchanged" || fail "the install key changed"
+}
+
+ensure_keys_images() {
+  for v in "$KEYS_VERSION" "$KEYS_NEXT"; do
+    [ -n "$v" ] || continue
+    $REAL_DOCKER image inspect "payramapp/payram:${v}${ARCH}" >/dev/null 2>&1 || $REAL_DOCKER pull -q "payramapp/payram:${v}${ARCH}" >/dev/null
+    $REAL_DOCKER image inspect payram-e2e/payram:${v}${ARCH} >/dev/null 2>&1 || $REAL_DOCKER tag payramapp/payram:${v}${ARCH} payram-e2e/payram:${v}${ARCH}
+  done
+}
+
 write_config
 ensure_test_images
 [ $# -eq 0 ] && set -- rollback_after_migrations container_exits pull_fails concurrent_click manual_mode_token backup_fails \
   happy_upgrade db_only_restore killed_mid_update sigterm_mid_update start_fails full_recovery \
   interrupted_old_updater_job setup_script_install https_only_install auto_remove_refused \
-  money_moved_not_restored
+  money_moved_not_restored keys_in_file
 for s in "$@"; do
   ensure_test_images
   log "=== $s ==="

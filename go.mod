@@ -1,13 +1,13 @@
 module github.com/payram/payram-updater
 
-go 1.24.0
+go 1.26.0
 
-toolchain go1.27.3
+toolchain go1.27.4
 
 require (
 	github.com/hashicorp/go-version v1.9.0
 	github.com/sirupsen/logrus v1.10.2
-	golang.org/x/term v0.40.0
+	golang.org/x/term v0.48.0
 )
 
-require golang.org/x/sys v0.41.0 // indirect
+require golang.org/x/sys v0.50.0 // indirect

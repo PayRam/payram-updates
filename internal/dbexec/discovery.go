@@ -42,7 +42,7 @@ func DiscoverDBContext(ctx context.Context, executor CommandExecutor, opts Disco
 
 	// STEP 1: Check for remote database via environment variables
 	envHost := os.Getenv("POSTGRES_HOST")
-	if envHost != "" && !isLocalDB(envHost) {
+	if !container.BundledDatabase(envHost) {
 		opts.Logger.Printf("Remote database detected via environment: %s", envHost)
 		dbCtx := DBContext{
 			Mode:       DBModeExternal,
@@ -106,7 +106,7 @@ func DiscoverDBContext(ctx context.Context, executor CommandExecutor, opts Disco
 		// Determine if DB is in-container or external
 		mode := DBModeExternal
 		containerName := ""
-		if isLocalDB(dbConfig.Host) {
+		if container.BundledDatabase(dbConfig.Host) {
 			mode = DBModeInContainer
 			containerName = discoveredName
 			opts.Logger.Printf("Database is running inside container: %s", containerName)
@@ -142,13 +142,9 @@ func DiscoverDBContext(ctx context.Context, executor CommandExecutor, opts Disco
 	dbConfig, err := loadPersistedCredentials(opts.BackupDir)
 	if err != nil {
 		return DBContext{}, &DBError{
-			Code: "INVALID_DB_CONFIG",
-			Message: fmt.Sprintf("no running container and no persisted credentials found.\n\n"+
-				"Recovery options:\n"+
-				"1. Start the Payram container and retry\n"+
-				"2. Ensure %s/../state/db.env exists with valid credentials\n"+
-				"3. For remote databases, set POSTGRES_* environment variables", opts.BackupDir),
-			Err: err,
+			Code:    "INVALID_DB_CONFIG",
+			Message: "no running container and no persisted credentials found.\n\n" + NoCredentialsRecovery(opts.BackupDir+"/../state/db.env"),
+			Err:     err,
 		}
 	}
 
@@ -156,7 +152,7 @@ func DiscoverDBContext(ctx context.Context, executor CommandExecutor, opts Disco
 
 	// Determine if DB is in-container or external
 	mode := DBModeExternal
-	if isLocalDB(dbConfig.Host) {
+	if container.BundledDatabase(dbConfig.Host) {
 		mode = DBModeInContainer
 		// Note: ContainerName is empty here - caller must provide it if they want to use docker exec
 	}
@@ -175,9 +171,16 @@ func DiscoverDBContext(ctx context.Context, executor CommandExecutor, opts Disco
 	}, nil
 }
 
-// isLocalDB returns true if the host indicates a local database.
-func isLocalDB(host string) bool {
-	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+// NoCredentialsRecovery lists what to do when the database cannot be found:
+// no running PayRam container and no persisted credentials in stateFile. The
+// bundled database is reached through the container, and on v3.14 and later
+// PayRam sets its login itself, so POSTGRES_* advice is for external
+// databases only.
+func NoCredentialsRecovery(stateFile string) string {
+	return "Recovery options:\n" +
+		"1. Start the PayRam container and retry. Its bundled database is reached through it, and on v3.14 and later PayRam sets that login itself, so no password is needed\n" +
+		"2. Ensure " + stateFile + " exists with valid credentials\n" +
+		"3. For an external database, set POSTGRES_* environment variables"
 }
 
 // getEnvOrDefault returns the value of an environment variable or a default value.
@@ -191,11 +194,6 @@ func getEnvOrDefault(key, defaultValue string) string {
 type noopLogger struct{}
 
 func (l *noopLogger) Printf(format string, v ...interface{}) {}
-
-// IsLocalDB is a public helper that checks if a host is local.
-func IsLocalDB(host string) bool {
-	return isLocalDB(host)
-}
 
 // inferContainerNameForRestore attempts to get a container name for restore operations
 // when we have persisted credentials indicating in-container DB but no running container.

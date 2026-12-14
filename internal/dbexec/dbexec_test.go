@@ -126,9 +126,13 @@ func hasEnv(cmd Command, kv string) bool {
 	return false
 }
 
+// containerDB is a bundled database reached with the configured password (the
+// way containers up to v3.12 are); peerDB is the same database over the
+// postgres user's local socket.
 func containerDB() DBContext {
 	return DBContext{
 		Mode:          DBModeInContainer,
+		Access:        AccessPassword,
 		ContainerName: "payram",
 		Creds: DBCreds{
 			Host: "localhost", Port: "5432", Database: "payramdb", Username: "payram", Password: "s3cret-pw",
@@ -206,27 +210,6 @@ func TestDiscoverDBContext_RunningContainerNamesAppContainer(t *testing.T) {
 	}
 	if dbCtx.Mode != DBModeExternal || dbCtx.ContainerName != "" || dbCtx.AppContainer != "payram-core" {
 		t.Fatalf("got mode=%s container=%q app=%q", dbCtx.Mode, dbCtx.ContainerName, dbCtx.AppContainer)
-	}
-}
-
-// TestIsLocalDB tests the IsLocalDB helper.
-func TestIsLocalDB(t *testing.T) {
-	tests := []struct {
-		host     string
-		expected bool
-	}{
-		{"localhost", true},
-		{"127.0.0.1", true},
-		{"::1", true},
-		{"db.example.com", false},
-		{"192.168.1.1", false},
-		{"", false},
-	}
-
-	for _, tt := range tests {
-		if result := IsLocalDB(tt.host); result != tt.expected {
-			t.Errorf("IsLocalDB(%q) = %v, expected %v", tt.host, result, tt.expected)
-		}
 	}
 }
 
@@ -743,5 +726,15 @@ func TestQuery_RefusesAnAnswerThatWasCutShort(t *testing.T) {
 func TestQuery_RefusesTheWrongDatabaseKind(t *testing.T) {
 	if _, err := NewDockerPGExecutor(nil, nil).Query(context.Background(), externalDB(), "SELECT 1"); err == nil {
 		t.Fatal("docker executor must refuse an external database")
+	}
+}
+
+// The one recovery text never tells a bundled-database user to set POSTGRES_*.
+func TestNoCredentialsRecovery_KeepsPOSTGRESForExternalDatabases(t *testing.T) {
+	text := NoCredentialsRecovery("/var/lib/payram/state/db.env")
+	for _, want := range []string{"Start the PayRam container", "no password is needed", "/var/lib/payram/state/db.env", "For an external database, set POSTGRES_*"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("missing %q in:\n%s", want, text)
+		}
 	}
 }

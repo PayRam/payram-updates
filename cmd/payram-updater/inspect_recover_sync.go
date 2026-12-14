@@ -141,7 +141,7 @@ func runInspect() {
 		cfg.PolicyURL,
 		cfg.RuntimeManifestURL,
 		cfg.DebugVersionMode,
-	)
+	).WithUpdaterVersion(cfg.UpdaterVersion)
 
 	result := inspector.Run(ctx)
 

@@ -5,19 +5,22 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"strings"
 	"time"
+
+	goversion "github.com/hashicorp/go-version"
+
+	"github.com/payram/payram-updater/internal/fetch"
 )
 
 const maxResponseSize = 1 * 1024 * 1024 // 1MB
 
 var (
-	ErrNon200Status   = errors.New("non-200 HTTP status")
-	ErrResponseTooBig = errors.New("response exceeds 1MB limit")
+	ErrNon200Status   = fetch.ErrNon200Status
+	ErrResponseTooBig = fetch.ErrTooBig
 	ErrInvalidJSON    = errors.New("invalid JSON response")
 )
 
@@ -34,10 +37,41 @@ type Breakpoint struct {
 // The dashboard will stop at the highest release below this version and
 // return MANUAL_UPGRADE_REQUIRED — the operator must SSH and upgrade
 // through this version before the dashboard can continue.
+//
+// MinUpdater names the first payram-updater release that knows how to take
+// PayRam through this version. An updater at or above it passes the stop
+// point as if it were not there; every older updater, which does not know
+// the field, stops at it as it always did. That is how a release that needs
+// a newer updater is kept from the ones that cannot handle it: a top-level
+// "minimum updater" field would simply be ignored by them.
 type StopPoint struct {
-	Version string `json:"version"`
-	Reason  string `json:"reason"`
-	Docs    string `json:"docs"`
+	Version    string `json:"version"`
+	Reason     string `json:"reason"`
+	Docs       string `json:"docs"`
+	MinUpdater string `json:"min_updater,omitempty"`
+}
+
+// PassedBy reports whether an updater at updaterVersion passes this stop
+// point: it names a minimum updater, and this one is at or above it. "dev"
+// (a local build) passes; a version that is empty or cannot be read does not.
+func (sp StopPoint) PassedBy(updaterVersion string) bool {
+	minimum := strings.TrimPrefix(strings.TrimSpace(sp.MinUpdater), "v")
+	if minimum == "" {
+		return false
+	}
+	have := strings.TrimPrefix(strings.TrimSpace(updaterVersion), "v")
+	if have == "dev" {
+		return true
+	}
+	haveVer, err := goversion.NewVersion(have)
+	if err != nil {
+		return false
+	}
+	minVer, err := goversion.NewVersion(minimum)
+	if err != nil {
+		return false
+	}
+	return haveVer.GreaterThanOrEqual(minVer)
 }
 
 // Policy represents the update policy fetched from GitHub.
@@ -48,6 +82,10 @@ type Policy struct {
 	Breakpoints           []Breakpoint      `json:"breakpoints"`
 	StopPoints            []StopPoint       `json:"stop_points"`
 	ArchSupport           map[string]string `json:"arch_support,omitempty"` // e.g. {"arm64": "1.9.1"}
+	// UpdaterLatest is the newest payram-updater release (a tag, "v0.4.0"):
+	// what GET /updater/status calls latest and a self-update installs.
+	// Updaters before it ignore the field.
+	UpdaterLatest string `json:"updater_latest,omitempty"`
 }
 
 // Client is an HTTP client for fetching policy data.
@@ -128,27 +166,10 @@ func (c *Client) fetchHTTP(ctx context.Context, url string) ([]byte, error) {
 		return nil, err
 	}
 
-	resp, err := c.httpClient.Do(req)
+	body, err := fetch.Get(c.httpClient, req, maxResponseSize)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch policy: %w", err)
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%w: got %d", ErrNon200Status, resp.StatusCode)
-	}
-
-	// Limit response size to 1MB
-	limitedReader := io.LimitReader(resp.Body, maxResponseSize+1)
-	body, err := io.ReadAll(limitedReader)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read response: %w", err)
-	}
-
-	if len(body) > maxResponseSize {
-		return nil, ErrResponseTooBig
-	}
-
 	return body, nil
 }
 

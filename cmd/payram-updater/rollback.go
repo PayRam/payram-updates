@@ -62,7 +62,8 @@ func beginContainerRollback(ctx context.Context, cfg *config.Config, targetVersi
 	}
 	name = container.ContainerName(name)
 
-	runtimeState, err := container.NewInspector(cfg.DockerBin, log.Default()).ExtractRuntimeState(ctx, name)
+	inspector := container.NewInspector(cfg.DockerBin, log.Default())
+	runtimeState, err := inspector.ExtractRuntimeState(ctx, name)
 	if err != nil {
 		return nil, fmt.Errorf("could not read PayRam's container, so nothing was changed: %w", err)
 	}
@@ -75,6 +76,24 @@ func beginContainerRollback(ctx context.Context, cfg *config.Config, targetVersi
 		tag += "-arm64"
 	}
 
+	// Going back past v3.14 from a container that keeps its install key in a
+	// file: the older release only reads the key from the environment, so it
+	// is read from the file and handed over, and the older version starts
+	// with the key it sealed with. A container already below v3.14 may carry
+	// a marker left from an earlier run; it is not trusted, its environment
+	// is what it is. Any other target keeps the key out of the environment
+	// only when it is known to read the file.
+	// The version the running container is: its image label, else its tag.
+	prepareFirst := container.MustPrepareRollback(container.ReleaseVersion(runtimeState.Labels, currentTag), tag)
+	if prepareFirst && inspector.InstallKeyFileHeld(ctx, runtimeState) {
+		key, err := inspector.ReadInstallKey(ctx, runtimeState)
+		if err != nil {
+			return nil, fmt.Errorf("nothing was changed: %w", err)
+		}
+		runtimeState.Env = withInstallKey(runtimeState.Env, key)
+	}
+	inspector.CheckInstallKeyInFile(ctx, runtimeState, tag)
+
 	runner := &dockerexec.Runner{DockerBin: cfg.DockerBin, Logger: log.Default(), StopTimeoutSeconds: 60}
 	image := fmt.Sprintf("%s:%s", repo, tag)
 	log.Printf("Downloading %s (PayRam keeps running meanwhile)", image)
@@ -86,6 +105,10 @@ func beginContainerRollback(ctx context.Context, cfg *config.Config, targetVersi
 	spec, err := builder.BuildContainerSpec(runtimeState, &manifest.Manifest{Image: manifest.Image{Repo: repo}}, tag)
 	if err != nil {
 		return nil, fmt.Errorf("could not build the container settings for %s, so nothing was changed: %w", tag, err)
+	}
+
+	if spec.CarriedAPIListen {
+		log.Print(container.APIListenCarryNote)
 	}
 
 	store := jobs.NewStore(cfg.StateDir)
@@ -102,6 +125,7 @@ func beginContainerRollback(ctx context.Context, cfg *config.Config, targetVersi
 	r := &containerRollback{
 		sw: &switchover.Switch{
 			Docker: runner,
+			Exec:   runner,
 			Record: cliRecorder{store: store},
 			// The older version gets as long as an update does to start.
 			Timing: switchover.Timing{HealthTimeout: time.Duration(cfg.HealthCheckTimeoutSeconds) * time.Second},
@@ -115,11 +139,44 @@ func beginContainerRollback(ctx context.Context, cfg *config.Config, targetVersi
 	if err == nil {
 		err = r.sw.CreateNext(ctx, job, spec)
 	}
+	if err == nil && prepareFirst {
+		// Last step before PayRam is stopped: it puts the secrets back in the
+		// older format and the database login the older version expects. A
+		// refusal leaves the newer version running as it is.
+		if prepErr := r.sw.PrepareRollback(ctx, name); prepErr != nil {
+			err = &rollbackPrepareError{err: prepErr}
+		}
+	}
 	if err == nil {
 		err = r.sw.Cutover(ctx, job, runtimeState.Image, container.FormatRestartPolicy(runtimeState.RestartPolicy))
 	}
 	if err == nil {
 		_, err = r.sw.WaitHealthy(ctx, name, alwaysUp{}, "")
+	}
+	var prepErr *rollbackPrepareError
+	if errors.As(err, &prepErr) {
+		// Revert puts the version that ran back. When the command may have
+		// changed its container, that container is locked (it exits at once
+		// on every start until `payram cancel-rollback`): Switch.Restore
+		// unlocks and restarts it, or replaces it with a new one made from
+		// its own settings, and says which.
+		revertErr := r.Revert(ctx)
+		changed := prepErr.changed()
+		const lastResort = "Restoring a database backup instead is a last resort and can make PayRam send a payout twice if one went out since that backup was taken: do not do it before talking to PayRam support"
+		switch {
+		case revertErr != nil && changed:
+			return nil, fmt.Errorf("%s: PayRam could not be made ready to go back to %s: %v. Its container may have been changed, and PayRam could not be put back to %s: %v. %s", jobs.FailureRollbackPrepareRefused, tag, prepErr.err, currentTag, revertErr, lastResort)
+		case revertErr != nil:
+			return nil, fmt.Errorf("%s: PayRam could not be made ready to go back to %s: %v, and PayRam could not be put back to %s: %v. %s", jobs.FailureRollbackPrepareRefused, tag, prepErr.err, currentTag, revertErr, lastResort)
+		case changed:
+			what := "Its container may have been changed; it keeps running " + currentTag + "."
+			if undone := r.sw.Undone(); undone != nil {
+				what = undone.Message + " It keeps running " + currentTag + "."
+			}
+			return nil, fmt.Errorf("%s: PayRam could not be made ready to go back to %s: %v. %s %s", jobs.FailureRollbackPrepareRefused, tag, prepErr.err, what, lastResort)
+		default:
+			return nil, fmt.Errorf("%s: PayRam could not be made ready to go back to %s: %v. Nothing was changed and PayRam keeps running %s. %s", jobs.FailureRollbackPrepareRefused, tag, prepErr.err, currentTag, lastResort)
+		}
 	}
 	if err != nil {
 		if revertErr := r.Revert(ctx); revertErr != nil {
@@ -161,8 +218,11 @@ func (r *containerRollback) Revert(ctx context.Context) error {
 			fmt.Sprintf("PayRam was switched back to %s, but its container does not stay up: %v. Check `docker logs %s`.", r.job.FromVersion, err, r.job.ContainerName))
 		return errors.New("the switched-back container does not stay up")
 	}
-	r.finish(jobs.JobStateFailed, jobs.FailureUpgradeRolledBack, "",
-		fmt.Sprintf("The rollback to %s was not completed, so PayRam was switched back to %s and is running.", r.job.ResolvedTarget, r.job.FromVersion))
+	message := fmt.Sprintf("The rollback to %s was not completed, so PayRam was switched back to %s and is running.", r.job.ResolvedTarget, r.job.FromVersion)
+	if undone := r.sw.Undone(); undone != nil {
+		message += " " + undone.Message
+	}
+	r.finish(jobs.JobStateFailed, jobs.FailureUpgradeRolledBack, "", message)
 	return nil
 }
 
@@ -182,4 +242,30 @@ func (r *containerRollback) finish(state jobs.JobState, code, cause, message str
 // daemon and the installer see an update in progress, not a dead one.
 func heartbeat(store *jobs.Store) func() {
 	return store.StartHeartbeat(20*time.Second, nil)
+}
+
+// rollbackPrepareError marks a failure of `payram prepare-rollback`, which
+// leaves PayRam on the newer version it ran (nothing was switched).
+type rollbackPrepareError struct{ err error }
+
+func (e *rollbackPrepareError) Error() string { return e.err.Error() }
+func (e *rollbackPrepareError) Unwrap() error { return e.err }
+
+// changed says the command may have changed the container it ran in: always,
+// unless PayRam itself said it refused and changed nothing.
+func (e *rollbackPrepareError) changed() bool {
+	var failure *switchover.PrepareRollbackError
+	return !errors.As(e.err, &failure) || failure.Changed
+}
+
+// withInstallKey returns env with exactly one AES_KEY entry holding key.
+func withInstallKey(env []string, key string) []string {
+	out := make([]string, 0, len(env)+1)
+	for _, pair := range env {
+		if name, _, ok := strings.Cut(pair, "="); ok && name == container.InstallKeyEnv {
+			continue
+		}
+		out = append(out, pair)
+	}
+	return append(out, container.InstallKeyEnv+"="+key)
 }

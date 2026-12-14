@@ -43,6 +43,9 @@ func newTestContainerBackupExecutor(t *testing.T, docker *mockExecutor, runner d
 	e := NewContainerBackupExecutor("docker", "pg_dump", filepath.Join(t.TempDir(), "backups"), &mockLogger{})
 	e.DockerInspector = NewDockerInspector("docker", docker)
 	e.Runner = runner
+	if execer, ok := runner.(ContainerExecer); ok {
+		e.ContainerExec = execer
+	}
 	return e
 }
 
@@ -69,11 +72,35 @@ func TestExecuteBackup_BundledDBWritesCompressedVerifiedPrivateDump(t *testing.T
 	if dump.Name != "docker" || !cmdHasArg(dump, "-Fc") || !cmdHasArg(dump, "payram") {
 		t.Errorf("expected docker exec pg_dump -Fc, got %s %v", dump.Name, dump.Args)
 	}
-	if !cmdHasArg(dump, "PGPASSWORD") || !cmdHasEnv(dump, "PGPASSWORD=s3cret-pw") {
-		t.Errorf("PGPASSWORD must be passed by name with the value in the environment: %v", dump.Args)
+	// The bundled database is reached as the container's postgres user over
+	// its local socket: no password is passed at all (v3.14 has none to pass).
+	if !cmdHasArg(dump, "-u") || !cmdHasArg(dump, "postgres") || cmdHasArg(dump, "PGPASSWORD") || cmdHasEnv(dump, "PGPASSWORD=s3cret-pw") {
+		t.Errorf("a bundled dump must run as the postgres user without a password: %v", dump.Args)
 	}
 	if len(runner.callsOf("pg_restore --list")) != 1 {
 		t.Errorf("the backup must be verified with pg_restore --list: %v", runner.steps())
+	}
+	runner.assertNoSecretInArgs(t, "s3cret-pw")
+}
+
+// A container whose PostgreSQL refuses the postgres OS user on the local
+// socket is still backed up the way every release before v3.14 was.
+func TestExecuteBackup_BundledDBFallsBackToThePasswordLogin(t *testing.T) {
+	runner := &fakeRunner{handle: postgresTools(func(step string, cmd dbexec.Command, stdin []byte, stdout io.Writer) (bool, []byte, error) {
+		if cmdHasArg(cmd, "-u") {
+			return true, []byte(`psql: error: FATAL:  Peer authentication failed for user "postgres"`), &mockError{msg: "exit status 2"}
+		}
+		return false, nil, nil
+	})}
+	e := newTestContainerBackupExecutor(t, dockerAnswers("localhost", true, true), runner)
+
+	result := e.ExecuteBackup(context.Background(), "payram", BackupMeta{FromVersion: "3.12.0", TargetVersion: "3.14.0"})
+	if !result.Success {
+		t.Fatalf("backup failed: %s %s", result.FailureCode, result.ErrorMessage)
+	}
+	dump := runner.callsOf("pg_dump")[0].Cmd
+	if cmdHasArg(dump, "-u") || !cmdHasArg(dump, "PGPASSWORD") || !cmdHasEnv(dump, "PGPASSWORD=s3cret-pw") {
+		t.Errorf("expected the old password login: %v", dump.Args)
 	}
 	runner.assertNoSecretInArgs(t, "s3cret-pw")
 }
@@ -174,8 +201,8 @@ func TestCheckBackupReady_HealthySetupChangesNothing(t *testing.T) {
 			t.Errorf("readiness may only ask for versions and SELECT 1, ran %q", step)
 		}
 	}
-	if len(runner.callsOf("psql ping")) != 1 {
-		t.Errorf("expected one SELECT 1, got %v", runner.steps())
+	if len(runner.callsOf("psql ping")) < 1 {
+		t.Errorf("expected a SELECT 1, got %v", runner.steps())
 	}
 	if _, err := os.Stat(e.BackupDir); !os.IsNotExist(err) {
 		t.Error("the readiness check must not create the backup directory")
@@ -206,6 +233,9 @@ func TestCheckBackupReady_ExplainsWhatToFix(t *testing.T) {
 		{"container stopped", dockerAnswers("localhost", false, true), nil, "is not running"},
 		{"pg_dump missing", dockerAnswers("localhost", true, true), missingDump, "pg_dump is not installed inside container payram"},
 		{"bad password", dockerAnswers("localhost", true, true), badPassword, "did not answer SELECT 1 as user payram"},
+		{"bundled login fails", dockerAnswers("localhost", true, true), badPassword, "PayRam sets its login itself (keys/db.password)"},
+		{"bundled login fails, host in capitals", dockerAnswers("LocalHost", true, true), badPassword, "docker logs payram"},
+		{"external login fails", dockerAnswers("db.example.com", true, true), badPassword, "the container's POSTGRES_* settings are right"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -213,6 +243,69 @@ func TestCheckBackupReady_ExplainsWhatToFix(t *testing.T) {
 			err := e.CheckBackupReady(context.Background(), "payram")
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("expected %q, got %v", tc.want, err)
+			}
+		})
+	}
+}
+
+// A bundled database is never sent to check POSTGRES_PASSWORD: since v3.14
+// PayRam sets that login itself. (In QA on 2026-12-11, before core 3.14.0
+// shipped its pg_client_login wrapper, a released updater sent the user to
+// POSTGRES_* and stopped with BACKUP_FAILED; with the wrapper, released
+// updaters back up 3.14.0.) An external database still is.
+func TestCheckBackupReady_BundledDatabaseIsNotSentToPOSTGRES(t *testing.T) {
+	badLogin := func(step string, cmd dbexec.Command, stdin []byte, stdout io.Writer) (bool, []byte, error) {
+		if step == "psql ping" {
+			return true, []byte(`psql: error: FATAL:  password authentication failed for user "payram"`), &mockError{msg: "exit status 2"}
+		}
+		return false, nil, nil
+	}
+	e := newTestContainerBackupExecutor(t, dockerAnswers("127.0.0.1", true, true), &fakeRunner{handle: postgresTools(badLogin)})
+	err := e.CheckBackupReady(context.Background(), "payram")
+	if err == nil {
+		t.Fatal("expected a failure")
+	}
+	if strings.Contains(err.Error(), "POSTGRES_* settings are right") {
+		t.Errorf("a bundled database must not be sent to POSTGRES_*: %v", err)
+	}
+}
+
+// When the container's database settings are incomplete, the advice depends
+// on where the database is: the bundled one needs the installer's settings
+// back (and no password), an external one needs its POSTGRES_* fixed.
+func TestExecuteBackup_IncompleteSettingsAdviceFollowsTheDatabase(t *testing.T) {
+	withEnv := func(env string) *mockExecutor {
+		return &mockExecutor{executeFunc: func(ctx context.Context, name string, args []string, _ []string) ([]byte, error) {
+			joined := strings.Join(args, " ")
+			switch {
+			case args[0] == "info":
+				return []byte("ok"), nil
+			case strings.Contains(joined, "{{json .Config.Env}}"):
+				return []byte(env), nil
+			case strings.Contains(joined, "{{.State.Running}}"):
+				return []byte("true\n"), nil
+			case args[0] == "inspect":
+				return []byte("[{}]"), nil
+			}
+			return nil, nil
+		}}
+	}
+	cases := []struct {
+		name, env, want, notWant string
+	}{
+		{"bundled, no database name", `["POSTGRES_HOST=localhost","POSTGRES_USERNAME=payram"]`, "re-run it with --update", "Check its POSTGRES_*"},
+		{"bundled, no host at all", `["POSTGRES_DATABASE=payram","POSTGRES_USERNAME=payram"]`, "no password is needed", "Check its POSTGRES_*"},
+		{"external, no database name", `["POSTGRES_HOST=db.example.com","POSTGRES_USERNAME=payram"]`, "Check its POSTGRES_* environment variables", "bundled"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newTestContainerBackupExecutor(t, withEnv(tc.env), &fakeRunner{handle: postgresTools(nil)})
+			result := e.ExecuteBackup(context.Background(), "payram", BackupMeta{FromVersion: "3.14.0", TargetVersion: "3.14.1"})
+			if result.Success || result.FailureCode != FailureInvalidDBConfig {
+				t.Fatalf("expected %s, got success=%v %s", FailureInvalidDBConfig, result.Success, result.FailureCode)
+			}
+			if !strings.Contains(result.ErrorMessage, tc.want) || strings.Contains(result.ErrorMessage, tc.notWant) {
+				t.Errorf("want %q and not %q, got %s", tc.want, tc.notWant, result.ErrorMessage)
 			}
 		})
 	}

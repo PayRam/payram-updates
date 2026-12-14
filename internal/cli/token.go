@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/payram/payram-updater/internal/atomicfile"
 )
 
 // TokenHeader carries the CLI token on requests to the daemon.
@@ -40,23 +42,7 @@ func EnsureToken(stateDir string) (string, error) {
 	}
 	token := hex.EncodeToString(raw)
 	path := tokenPath(stateDir)
-	tmp, err := os.CreateTemp(stateDir, ".cli-token-*")
-	if err != nil {
-		return "", fmt.Errorf("could not write the CLI token: %w", err)
-	}
-	defer os.Remove(tmp.Name())
-	if err := tmp.Chmod(0600); err != nil {
-		tmp.Close()
-		return "", fmt.Errorf("could not restrict the CLI token: %w", err)
-	}
-	if _, err := tmp.WriteString(token + "\n"); err != nil {
-		tmp.Close()
-		return "", fmt.Errorf("could not write the CLI token: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return "", fmt.Errorf("could not write the CLI token: %w", err)
-	}
-	if err := os.Rename(tmp.Name(), path); err != nil {
+	if err := atomicfile.Write(path, []byte(token+"\n"), 0o600); err != nil {
 		return "", fmt.Errorf("could not write the CLI token: %w", err)
 	}
 	return token, nil

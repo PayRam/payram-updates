@@ -566,6 +566,7 @@ func TestCreateBackup_ExternalDBWritesVerifiedPrivateDump(t *testing.T) {
 	mgr, _ := newTestManager(t, &mockExecutor{})
 	runner := &fakeRunner{handle: postgresTools(nil)}
 	mgr.Runner = runner
+	mgr.ContainerExec = runner
 
 	info, err := mgr.CreateBackup(context.Background(), BackupMeta{FromVersion: "1.7.8", TargetVersion: "1.7.9", JobID: "job-123"})
 	if err != nil {
@@ -796,6 +797,7 @@ func newRestoreManager(t *testing.T, override func(step string, cmd dbexec.Comma
 	mgr.Config.TargetContainerName = restoreContainer
 	runner := &fakeRunner{handle: postgresTools(override)}
 	mgr.Runner = runner
+	mgr.ContainerExec = runner
 	backupPath := filepath.Join(tmpDir, "backups", "payram-backup-20260101-100000-1.7.0-to-1.8.0.dump")
 	if err := os.WriteFile(backupPath, []byte("PGDMP-backup"), 0600); err != nil {
 		t.Fatal(err)
@@ -842,8 +844,16 @@ func TestRestoreBackup_StopsWritersTakesSafetyBackupRestoresAndStartsWriters(t *
 	if stop < 0 || dump < 0 || restore < 0 || start < 0 || !(stop < dump && dump < restore && restore < start) {
 		t.Fatalf("expected stop < safety dump < restore < start, got %v", steps)
 	}
-	if steps[len(steps)-1] != "supervisorctl start" {
-		t.Errorf("programs must be started again last, got %v", steps)
+	// Programs are started again last; only the check that they run follows.
+	lastStart := len(steps) - 1
+	for lastStart >= 0 && steps[lastStart] != "supervisorctl start" {
+		lastStart--
+	}
+	for _, step := range steps[lastStart+1:] {
+		if step != "supervisorctl status" {
+			t.Errorf("programs must be started again last, got %v", steps)
+			break
+		}
 	}
 
 	stopped := runner.callsOf("supervisorctl stop")[0].Cmd.Args

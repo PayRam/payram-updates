@@ -39,6 +39,14 @@ jobs:
       - name: Check release binaries
         run: make check-release VERSION="$RELEASE_TAG"
 
+      # An updater installs a release of itself only when SHA256SUMS carries
+      # this signature from the key built into it (internal/selfupdate). The
+      # step fails when the secret is missing or does not match that key.
+      - name: Sign SHA256SUMS
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.UPDATER_RELEASE_SIGNING_KEY }}
+        run: make sign-release VERSION="$RELEASE_TAG"
+
       - name: Upload release assets
         uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
         with:
@@ -53,6 +61,8 @@ jobs:
             bin/release/payram-updater-darwin-amd64.sha256
             bin/release/payram-updater-darwin-arm64.sha256
             bin/release/SHA256SUMS
+            bin/release/SHA256SUMS.sig
+            bin/release/setup_payram_updater.sh
 
   # The installer installs whatever GitHub calls the latest release. If the
   # checks or the build fail, that release has no binaries and every new

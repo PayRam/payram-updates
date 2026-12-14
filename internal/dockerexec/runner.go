@@ -2,7 +2,9 @@ package dockerexec
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"regexp"
@@ -166,6 +168,79 @@ func (r *Runner) RunWithEnv(ctx context.Context, args []string, env []string) er
 
 	r.logf("Successfully executed docker command")
 	return nil
+}
+
+// ExecResult is what a program run inside a container answered.
+type ExecResult struct {
+	// ExitCode is the program's exit code (0 when it succeeded).
+	ExitCode int
+	Stdout   []byte
+	Stderr   []byte
+}
+
+// maxExecOutput caps what Exec keeps of each stream.
+const maxExecOutput = 64 * 1024
+
+// Exec runs argv inside a running container (`docker exec <container> argv...`)
+// and returns its exit code and output. A program that exits non-zero is not
+// an error: the caller decides what the code means. The error is for a
+// docker that could not be run at all. Nothing is passed in the environment
+// and the command line is logged as it is (argv must carry no secret).
+func (r *Runner) Exec(ctx context.Context, container string, argv ...string) (ExecResult, error) {
+	return r.ExecStream(ctx, container, nil, nil, argv...)
+}
+
+// ExecStream is Exec with data flowing: stdin (when not nil; docker is given
+// -i) is passed to the program and stdout (when not nil) is written as the
+// program produces it, so a tar archive of any size goes through without being
+// held in memory. A streamed stdout is not also kept in the result.
+func (r *Runner) ExecStream(ctx context.Context, container string, stdin io.Reader, stdout io.Writer, argv ...string) (ExecResult, error) {
+	args := []string{"exec"}
+	if stdin != nil {
+		args = append(args, "-i")
+	}
+	args = append(args, container)
+	args = append(args, argv...)
+	r.logCommand(args)
+
+	cmd := exec.CommandContext(ctx, r.DockerBin, args...)
+	var kept, stderr limitedBuffer
+	kept.limit, stderr.limit = maxExecOutput, maxExecOutput
+	cmd.Stdin = stdin
+	if stdout != nil {
+		cmd.Stdout = stdout
+	} else {
+		cmd.Stdout = &kept
+	}
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	result := ExecResult{Stdout: kept.buf, Stderr: stderr.buf}
+	if err == nil {
+		return result, nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		result.ExitCode = exitErr.ExitCode()
+		return result, nil
+	}
+	return result, fmt.Errorf("docker exec failed: %w", err)
+}
+
+// limitedBuffer keeps the first limit bytes written to it.
+type limitedBuffer struct {
+	buf   []byte
+	limit int
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if room := b.limit - len(b.buf); room > 0 {
+		if len(p) > room {
+			b.buf = append(b.buf, p[:room]...)
+		} else {
+			b.buf = append(b.buf, p...)
+		}
+	}
+	return len(p), nil
 }
 
 // Rename renames a container.

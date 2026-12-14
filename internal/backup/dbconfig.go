@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/payram/payram-updater/internal/container"
 	"github.com/payram/payram-updater/internal/dockerexec"
 )
 
@@ -19,12 +20,6 @@ const (
 	DBEnvFilePerms = 0600
 )
 
-// IsLocalDB returns true if the database host is localhost or 127.0.0.1.
-// Local databases run inside the container and should have credentials persisted.
-func IsLocalDB(host string) bool {
-	return host == "localhost" || host == "127.0.0.1" || host == ""
-}
-
 // ContainerDBConfig holds database configuration extracted from a running container.
 type ContainerDBConfig struct {
 	Host     string
@@ -33,12 +28,6 @@ type ContainerDBConfig struct {
 	Username string
 	Password string
 	SSLMode  string
-}
-
-// IsLocalDB returns true if the database is running locally (inside the container).
-func (c *ContainerDBConfig) IsLocalDB() bool {
-	host := strings.ToLower(c.Host)
-	return host == "localhost" || host == "127.0.0.1" || host == "::1"
 }
 
 // Validate checks that all required fields are present.
@@ -117,6 +106,26 @@ func (d *DockerInspector) ContainerRunning(ctx context.Context, container string
 	return strings.TrimSpace(string(output)) == "true", nil
 }
 
+// ReleaseVersion says which release a container runs, by the one rule (see
+// container.ReleaseVersion): its image's version label, then its image tag.
+// "" when neither reads as a release number or docker cannot be asked.
+func (d *DockerInspector) ReleaseVersion(ctx context.Context, name string) string {
+	output, err := d.Executor.Execute(ctx, d.DockerBin,
+		[]string{"inspect", "--format", `{{index .Config.Labels "` + container.VersionLabel + `"}}|{{.Config.Image}}`, name}, nil)
+	if err != nil {
+		return ""
+	}
+	label, image, ok := strings.Cut(strings.TrimSpace(string(output)), "|")
+	if !ok {
+		return ""
+	}
+	if label == "<no value>" {
+		label = ""
+	}
+	_, tag := container.SplitImage(image)
+	return container.ReleaseVersion(map[string]string{container.VersionLabel: label}, tag)
+}
+
 // GetContainerEnv extracts environment variables from a running container.
 func (d *DockerInspector) GetContainerEnv(ctx context.Context, container string) (map[string]string, error) {
 	// Use docker inspect to get container config
@@ -185,9 +194,11 @@ func (d *DockerInspector) GetDBConfig(ctx context.Context, container string) (*C
 		SSLMode:  env["POSTGRES_SSLMODE"],
 	}
 
-	// Validate required fields
+	// Validate required fields. The settings read so far come back with the
+	// error, so the caller can tell a bundled database from an external one
+	// when it explains what to fix.
 	if err := config.Validate(); err != nil {
-		return nil, err
+		return config, err
 	}
 
 	return config, nil
@@ -218,7 +229,7 @@ func (d *DockerInspector) DiscoverPayramContainer(ctx context.Context) (string, 
 // File is created with 0600 permissions (owner read/write only).
 func PersistDBCredentials(backupDir string, config *ContainerDBConfig) error {
 	// Only persist for local databases
-	if !IsLocalDB(config.Host) {
+	if !container.BundledDatabase(config.Host) {
 		return fmt.Errorf("refusing to persist credentials for non-local database: %s", config.Host)
 	}
 

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/payram/payram-updater/internal/container"
 	"github.com/payram/payram-updater/internal/dbexec"
 )
 
@@ -18,12 +19,6 @@ type DBConfig struct {
 	Database string
 	Username string
 	Password string
-}
-
-// IsLocalDB returns true if the database is running locally (inside the container).
-func (c *DBConfig) IsLocalDB() bool {
-	host := strings.ToLower(c.Host)
-	return host == "localhost" || host == "127.0.0.1" || host == "::1"
 }
 
 // DBSizeChecker provides methods to query database size.
@@ -54,7 +49,7 @@ func (c *DBSizeChecker) GetDatabaseSize(ctx context.Context, containerName strin
 	var output []byte
 	var err error
 
-	if dbConfig.IsLocalDB() {
+	if container.BundledDatabase(dbConfig.Host) {
 		// Execute psql inside the container
 		output, err = c.executeQueryInContainer(ctx, containerName, dbConfig, sqlQuery)
 	} else {

@@ -12,6 +12,10 @@ const (
 	JobModeManual    JobMode = "MANUAL"
 )
 
+// UpgradeCompletedMessage opens the message of every update that finished. A
+// line may follow it (what the backup holds), so it is matched as a prefix.
+const UpgradeCompletedMessage = "Upgrade completed successfully"
+
 // JobState represents the current state of a job.
 type JobState string
 
@@ -66,6 +70,14 @@ const (
 	// FailureRollbackFailed: the new version failed and switching back failed
 	// too. PayRam may be down; a person has to look.
 	FailureRollbackFailed = "ROLLBACK_FAILED"
+	// FailureRollbackPrepareRefused: the switch back to an older version than
+	// v3.14 needs `payram prepare-rollback` (secrets in the older format, the
+	// database login the older version expects) and it was refused or could
+	// not be run. The older version was not started. What became of the new
+	// version's container is in the job's message: unchanged (running, or
+	// stopped as it was), unlocked and restarted, recreated from its own
+	// settings, or stopped.
+	FailureRollbackPrepareRefused = "ROLLBACK_PREPARE_REFUSED"
 	// FailureUpgradeInterrupted: the updater stopped in the middle of an
 	// update (restart, crash, reboot) and put PayRam back when it came up.
 	FailureUpgradeInterrupted = "UPGRADE_INTERRUPTED"
@@ -149,16 +161,22 @@ type Question struct {
 
 // Job represents an update job with its current state.
 type Job struct {
-	JobID           string    `json:"jobId"`
-	Mode            JobMode   `json:"mode"`
-	RequestedTarget string    `json:"requestedTarget"`
-	ResolvedTarget  string    `json:"resolvedTarget"`
-	State           JobState  `json:"state"`
-	FailureCode     string    `json:"failureCode"`
-	Message         string    `json:"message"`
-	BackupPath      string    `json:"backupPath,omitempty"`
-	CreatedAt       time.Time `json:"createdAt"`
-	UpdatedAt       time.Time `json:"updatedAt"`
+	JobID           string   `json:"jobId"`
+	Mode            JobMode  `json:"mode"`
+	RequestedTarget string   `json:"requestedTarget"`
+	ResolvedTarget  string   `json:"resolvedTarget"`
+	State           JobState `json:"state"`
+	FailureCode     string   `json:"failureCode"`
+	Message         string   `json:"message"`
+	BackupPath      string   `json:"backupPath,omitempty"`
+	// BackupKeysPath is the archive of PayRam's keys folder taken with the
+	// pre-update backup, a separate file next to it ("" when the container
+	// had no keys folder). BackupKeysWarning is the dashboard backup card's
+	// text for it.
+	BackupKeysPath    string    `json:"backupKeysPath,omitempty"`
+	BackupKeysWarning string    `json:"backupKeysWarning,omitempty"`
+	CreatedAt         time.Time `json:"createdAt"`
+	UpdatedAt         time.Time `json:"updatedAt"`
 
 	// CauseCode is the failing step's code when FailureCode only says where
 	// PayRam ended up (UPGRADE_ROLLED_BACK, ROLLBACK_FAILED).

@@ -278,6 +278,26 @@ var playbooks = map[string]Playbook{
 		PayRamState: PayRamUncertain,
 	},
 
+	jobs.FailureRollbackPrepareRefused: {
+		Code:        jobs.FailureRollbackPrepareRefused,
+		Severity:    SeverityManual,
+		Title:       "Going Back Needs Preparation That Failed",
+		UserMessage: "PayRam stayed on the new version, which failed its checks, and the older version was not started. Your payments have not been deleted. Since v3.14 PayRam keeps its secrets in a newer format and gives its database a random password. Before the older version can run, PayRam has to put both back (payram prepare-rollback). That step was refused, failed or could not run, so the older version, which could not open its secrets or reach its database, was left alone. The update's message says which of four things happened to the new version's container: (1) nothing was changed and it keeps running; (2) nothing was changed and it is stopped, as it was; (3) the step had changed it, which locks the container until the lock is removed (payram cancel-rollback), so the updater removed the lock and restarted it, or created a new container from the same image and settings (the locked one is kept, stopped, as <container_name>-prepared), and it runs again; (4) PayRam is stopped, because neither worked: the locked container exits at once if it is started, and the message gives the commands to recreate it. Do not restore the pre-update backup by hand: PayRam forgets what it did since, and a payout can be sent twice.",
+		SSHSteps: numbered(
+			stepCheckHealth,
+			stepListContainers+". <container_name> is the new version; <previous_container> is the version that ran before, stopped.",
+			stepReadReason,
+			"See why the new version failed (read-only): docker logs --tail 300 <container_name>",
+			"If the update's message says <container_name> runs, leave it running. If it says PayRam is stopped, follow the commands in that message: `docker start` does not work on a container that was prepared for the older version, it exits at once, so it has to be recreated from the same image (the message gives the commands; PayRam's installer does it on the same data folder).",
+			stepContactSupport,
+			"Do not start <previous_container> and do not restore a backup unless PayRam support asks you to: either could leave PayRam unable to open its secrets, or send a payout twice.",
+			stepKeepData,
+		),
+		DocsURL:     "https://docs.payram.com/recovery",
+		DataRisk:    DataRiskPossible,
+		PayRamState: PayRamUncertain,
+	},
+
 	jobs.FailureUpgradeDatabaseUnchecked: {
 		Code:        jobs.FailureUpgradeDatabaseUnchecked,
 		Severity:    SeverityManual,

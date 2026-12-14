@@ -27,6 +27,11 @@ type fakeContainer struct {
 	status   string
 	restart  string
 	restarts int
+	// locked models core's rollback marker (/run/payram-rollback-prepared)
+	// in the container's own filesystem: written by `payram prepare-rollback`,
+	// it makes the container exit at once on every start and restart until
+	// `payram cancel-rollback` removes it. A new container has none.
+	locked bool
 }
 
 // fakeDocker keeps containers in a map and applies the same rules Docker
@@ -110,7 +115,7 @@ func (d *fakeDocker) Start(_ context.Context, name string) error {
 		}
 	}
 	c.running, c.status = true, "running"
-	if d.exitOnStart != "" && c.image == d.exitOnStart {
+	if (d.exitOnStart != "" && c.image == d.exitOnStart) || c.locked {
 		c.running, c.status = false, "exited"
 	}
 	return nil
@@ -124,6 +129,24 @@ func (d *fakeDocker) Stop(_ context.Context, name string) error {
 		return err
 	}
 	if c, ok := d.containers[name]; ok {
+		c.running, c.status = false, "exited"
+	}
+	return nil
+}
+
+func (d *fakeDocker) Restart(_ context.Context, name string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.calls = append(d.calls, "restart "+name)
+	if err := d.failing("restart", name); err != nil {
+		return err
+	}
+	c, ok := d.containers[name]
+	if !ok {
+		return fmt.Errorf("No such container: %s", name)
+	}
+	c.running, c.status = true, "running"
+	if c.locked {
 		c.running, c.status = false, "exited"
 	}
 	return nil

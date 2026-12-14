@@ -28,6 +28,7 @@ import (
 	"github.com/payram/payram-updater/internal/logger"
 	"github.com/payram/payram-updater/internal/network"
 	"github.com/payram/payram-updater/internal/policy"
+	"github.com/payram/payram-updater/internal/selfupdate"
 	"github.com/payram/payram-updater/internal/switchover"
 )
 
@@ -43,6 +44,7 @@ var (
 	errUpgradeBusy  = errors.New("an update is already running")
 	errRepairing    = errors.New("the updater is finishing an update that was interrupted")
 	errShuttingDown = errors.New("the updater is shutting down")
+	errSelfUpdating = errors.New("the updater is updating itself")
 )
 
 // Server represents the HTTP server.
@@ -93,6 +95,22 @@ type Server struct {
 	// switchWiring replaces newSwitch's Docker, programs and database in
 	// tests.
 	switchWiring func(*switchover.Switch)
+	// versionLabel reads a container's image version label (corecompat's
+	// reader unless a test replaces it).
+	versionLabel func(ctx context.Context, containerName string) (string, error)
+	// installKey reads the install key to verify signed calls with; nil
+	// reads it from the PayRam container.
+	installKey func(context.Context) (string, error)
+	// now is the clock for signed calls; nil is time.Now.
+	now func() time.Time
+	// callsSeen remembers the signed calls accepted inside their window.
+	callsSeen callReplayGuard
+
+	// selfUpdate installs a newer updater release (POST /updater/update).
+	// While it runs no PayRam update starts (claimUpgradeSlot).
+	selfUpdate *selfupdate.Manager
+	// updaterLatest caches the policy's updater_latest for GET /updater/status.
+	updaterLatest updaterLatestCache
 }
 
 // New creates a new HTTP server instance. It does not look for PayRam yet:
@@ -150,13 +168,15 @@ func New(cfg *config.Config, jobStore *jobs.Store) *Server {
 		historyStore:        history.NewStore(cfg.StateDir),
 		switchTiming:        switchover.Timing{HealthTimeout: time.Duration(cfg.HealthCheckTimeoutSeconds) * time.Second},
 		heartbeatEvery:      20 * time.Second,
+		selfUpdate:          selfupdate.NewManager(cfg.StateDir, cfg.UpdaterVersion),
 	}
+	s.selfUpdate.ReleaseBaseURL = cfg.SelfUpdateReleaseURL
 	if cfg.CoreBaseURL != "" {
 		logger.Infof("Server", "New", "PayRam API address set by CORE_BASE_URL: %s", cfg.CoreBaseURL)
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/health", HandleHealth())
+	mux.HandleFunc("/health", HandleHealth(cfg.UpdaterVersion))
 	mux.HandleFunc("/upgrade/status", s.HandleUpgradeStatus())
 	mux.HandleFunc("/upgrade/logs", s.HandleUpgradeLogs())
 	mux.HandleFunc("/upgrade/last", s.HandleUpgradeLast())
@@ -165,8 +185,11 @@ func New(cfg *config.Config, jobStore *jobs.Store) *Server {
 	mux.HandleFunc("/upgrade/plan", s.HandleUpgradePlan())
 	mux.HandleFunc("/upgrade/run", s.HandleUpgradeRun())
 	mux.HandleFunc("/upgrade/answer", s.HandleUpgradeAnswer())
+	mux.HandleFunc("/upgrade/fingerprints-rebuild", s.HandleUpgradeFingerprintsRebuild())
 	mux.HandleFunc("/history", s.HandleHistory())
 	mux.HandleFunc("/upgrade/history", s.HandleHistory())
+	mux.HandleFunc("/updater/status", s.HandleUpdaterStatus())
+	mux.HandleFunc("/updater/update", s.HandleUpdaterUpdate())
 
 	// Only this machine and the PayRam container may call the API. The
 	// container's address is looked up when it first calls, and again when
@@ -201,6 +224,9 @@ func (s *Server) Start() error {
 	serverErrors := make(chan error, 2)
 
 	s.secureStoredFiles()
+	// A self-update restarts the updater before its installer has finished:
+	// wait for the installer's result and record it.
+	s.selfUpdate.Resume()
 	if token, err := cli.EnsureToken(s.config.StateDir); err != nil {
 		logger.Warnf("Server", "Start", "Manual mode is unavailable: %v (dashboard updates are not affected)", err)
 	} else {
@@ -324,6 +350,10 @@ func (s *Server) claimUpgradeSlot() error {
 			return errRepairing
 		}
 		return errUpgradeBusy
+	}
+	if s.selfUpdate != nil && s.selfUpdate.IsRunning() {
+		s.upgradeRunning.Store(false)
+		return errSelfUpdating
 	}
 	return nil
 }

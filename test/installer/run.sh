@@ -23,7 +23,9 @@ mkdir -p "$W"
 W="$(cd "$W" && pwd)"
 PREFIX=payram-installer
 DISTROS="${INSTALLER_DISTROS:-ubuntu:24.04 debian:12 ubuntu:20.04}"
-TEST_VERSION=v0.3.0-installer-test
+# Above every real release, so installing it over the released one is an
+# upgrade (the installer refuses an older release without ALLOW_DOWNGRADE).
+TEST_VERSION=v8.0.0-installer-test
 RELEASED_INSTALLER=https://raw.githubusercontent.com/PayRam/payram-updates/main/setup_payram_updater.sh
 
 log() { printf '\n[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
@@ -48,9 +50,13 @@ build_binaries() {
   SHA="$(shasum -a 256 "$W/payram-updater" | awk '{print $1}')"
   # A build that installs and answers "version" but cannot serve: the
   # installer must put the previous updater back.
-  printf '%s\n' '#!/bin/sh' 'case "$1" in version) echo v9.9.9-broken ;; serve) echo "broken build" >&2; exit 1 ;; esac; exit 0' > "$W/payram-updater-broken"
+  printf '%s\n' '#!/bin/sh' 'case "$1" in version) echo v9.9.9 ;; serve) echo "broken build" >&2; exit 1 ;; esac; exit 0' > "$W/payram-updater-broken"
   chmod 755 "$W/payram-updater-broken"
   BROKEN_SHA="$(shasum -a 256 "$W/payram-updater-broken" | awk '{print $1}')"
+  # An older release (it cannot serve either): refused unless ALLOW_DOWNGRADE=true.
+  printf '%s\n' '#!/bin/sh' 'case "$1" in version) echo v0.0.1 ;; serve) echo "old build" >&2; exit 1 ;; esac; exit 0' > "$W/payram-updater-older"
+  chmod 755 "$W/payram-updater-older"
+  OLDER_SHA="$(shasum -a 256 "$W/payram-updater-older" | awk '{print $1}')"
 }
 
 # image_for DISTRO SUDO: the server image (systemd + Docker + curl), with or
@@ -91,6 +97,7 @@ server_up() {
   docker cp "$REPO/setup_payram_updater.sh" "$name:/opt/test/setup_payram_updater.sh" >/dev/null
   docker cp "$W/payram-updater" "$name:/opt/test/payram-updater" >/dev/null
   docker cp "$W/payram-updater-broken" "$name:/opt/test/payram-updater-broken" >/dev/null
+  docker cp "$W/payram-updater-older" "$name:/opt/test/payram-updater-older" >/dev/null
   pass "server $short up ($image)"
 }
 
@@ -194,7 +201,8 @@ case_upgrade_over_released_v0_2_3() {
   local s=upgrade tag
   tag="$(image_for ubuntu:24.04 yes)"
   server_up "$s" "$tag" || return
-  on "$s" "curl -fsSL $RELEASED_INSTALLER | bash" >"$W/$s-released.log" 2>&1
+  # Pinned: the released installer's "latest" is no longer v0.2.3.
+  on "$s" "curl -fsSL $RELEASED_INSTALLER | env PAYRAM_UPDATER_VERSION=v0.2.3 bash" >"$W/$s-released.log" 2>&1
   expect_exit 0 $? "released installer installs v0.2.3" "$W/$s-released.log"
   expect_updater "$s" released
   # The merchant's own settings: one added, one changed.
@@ -232,6 +240,20 @@ case_upgrade_over_released_v0_2_3() {
   on "$s" "curl -fsSL file:///opt/test/setup_payram_updater.sh | env PAYRAM_UPDATER_VERSION=v9.9.9 PAYRAM_UPDATER_DOWNLOAD_URL=file:///opt/test/payram-updater-broken PAYRAM_UPDATER_SHA256=$BROKEN_SHA SETUP_HEALTH_WAIT_SECONDS=20 bash" >"$W/$s-broken.log" 2>&1
   expect_exit 1 $? "installer reports the failed start" "$W/$s-broken.log"
   expect_log "$W/$s-broken.log" "The previous updater is running again"
+  expect_updater "$s" "$TEST_VERSION"
+
+  log "a binary that is not the release asked for, or an older one"
+  sum="$(on "$s" 'md5sum /usr/local/bin/payram-updater')"
+  on "$s" "curl -fsSL file:///opt/test/setup_payram_updater.sh | env PAYRAM_UPDATER_VERSION=v9.9.8 PAYRAM_UPDATER_DOWNLOAD_URL=file:///opt/test/payram-updater-broken PAYRAM_UPDATER_SHA256=$BROKEN_SHA bash" >"$W/$s-mislabelled.log" 2>&1
+  expect_exit 1 $? "installer refuses a binary that says it is another release" "$W/$s-mislabelled.log"
+  expect_log "$W/$s-mislabelled.log" "says it is v9.9.9, not v9.9.8"
+  on "$s" "curl -fsSL file:///opt/test/setup_payram_updater.sh | env PAYRAM_UPDATER_VERSION=v0.0.1 PAYRAM_UPDATER_DOWNLOAD_URL=file:///opt/test/payram-updater-older PAYRAM_UPDATER_SHA256=$OLDER_SHA bash" >"$W/$s-older.log" 2>&1
+  expect_exit 1 $? "installer refuses an older release" "$W/$s-older.log"
+  expect_log "$W/$s-older.log" "older than the updater installed here"
+  [ "$(on "$s" 'md5sum /usr/local/bin/payram-updater')" = "$sum" ] && pass "binary untouched by both" || fail "binary replaced by a refused release"
+  expect_updater "$s" "$TEST_VERSION"
+  on "$s" "curl -fsSL file:///opt/test/setup_payram_updater.sh | env PAYRAM_UPDATER_VERSION=v0.0.1 PAYRAM_UPDATER_DOWNLOAD_URL=file:///opt/test/payram-updater-older PAYRAM_UPDATER_SHA256=$OLDER_SHA ALLOW_DOWNGRADE=true SETUP_HEALTH_WAIT_SECONDS=20 bash" >"$W/$s-downgrade.log" 2>&1
+  expect_log "$W/$s-downgrade.log" "ALLOW_DOWNGRADE=true: installing v0.0.1"
   expect_updater "$s" "$TEST_VERSION"
   server_down "$s"
 }

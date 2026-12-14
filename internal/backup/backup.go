@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/payram/payram-updater/internal/container"
 	"github.com/payram/payram-updater/internal/dbexec"
 	"github.com/payram/payram-updater/internal/jobs"
 )
@@ -32,6 +33,11 @@ type BackupInfo struct {
 	Database      string    `json:"database"`
 	Host          string    `json:"host"`
 	Port          int       `json:"port"`
+	// KeysFile is the archive of PayRam's keys folder that belongs to this
+	// backup, "" when there is none. KeysWarning is the dashboard backup
+	// card's text for it.
+	KeysFile    string `json:"keysFile,omitempty"`
+	KeysWarning string `json:"keysWarning,omitempty"`
 }
 
 // BackupListItem contains metadata for a backup file discovered from filesystem.
@@ -43,6 +49,10 @@ type BackupListItem struct {
 	ToVersion   string `json:"toVersion"`   // Parsed or "unknown"
 	CreatedAt   string `json:"createdAt"`   // RFC3339 if parseable, else empty
 	SizeBytes   int64  `json:"sizeBytes"`
+	// KeysFile is the keys archive stored next to the backup ("" when none);
+	// KeysWarning is the dashboard backup card's text for it.
+	KeysFile    string `json:"keysFile,omitempty"`
+	KeysWarning string `json:"keysWarning,omitempty"`
 }
 
 // HasUpgradeVersions reports whether the backup records the versions of an
@@ -119,6 +129,9 @@ type Manager struct {
 	// Runner runs pg_dump, pg_restore, psql and supervisorctl; nil means
 	// dbexec.OSRunner.
 	Runner dbexec.Runner
+	// ContainerExec runs tar and test in the PayRam container for the keys
+	// folder; nil means the updater's docker-exec runner (dockerexec.Runner).
+	ContainerExec ContainerExecer
 }
 
 // NewManager creates a new backup manager.
@@ -278,6 +291,11 @@ func (m *Manager) CreateBackup(ctx context.Context, meta BackupMeta) (*BackupInf
 	if err := pgExec.Dump(ctx, dbCtx, backupPath, "dump"); err != nil {
 		return nil, err
 	}
+	keys, err := m.backUpKeys(ctx, dbCtx, backupPath)
+	if err != nil {
+		os.Remove(backupPath)
+		return nil, err
+	}
 
 	// Persist credentials if this is a local database
 	// Only persist after successful backup, and only for localhost/127.0.0.1
@@ -308,7 +326,7 @@ func (m *Manager) CreateBackup(ctx context.Context, meta BackupMeta) (*BackupInf
 		checksum = ""
 	}
 
-	return &BackupInfo{
+	info := &BackupInfo{
 		ID:            fmt.Sprintf("%s-%s", now.Format("20060102-150405"), sanitizeVersion(meta.FromVersion)),
 		Path:          backupPath,
 		Filename:      filename,
@@ -321,7 +339,49 @@ func (m *Manager) CreateBackup(ctx context.Context, meta BackupMeta) (*BackupInf
 		Database:      dbCtx.Creds.Database,
 		Host:          dbCtx.Creds.Host,
 		Port:          mustParsePort(dbCtx.Creds.Port),
-	}, nil
+	}
+	if keys != nil {
+		info.KeysFile, info.KeysWarning = keys.Path, KeysBackupWarning
+	}
+	return info, nil
+}
+
+// keys copies PayRam's keys folder out of (and back into) a PayRam container.
+func (m *Manager) keys() keysArchiver {
+	exec := m.ContainerExec
+	if exec == nil {
+		exec = defaultContainerExec(m.Config.DockerBin, m.Logger)
+	}
+	return keysArchiver{exec: exec, inspector: NewDockerInspector(m.Config.DockerBin, m.Executor), logger: m.Logger}
+}
+
+// appContainer is the PayRam container whose keys folder belongs to dbCtx:
+// the application container, whether the database is bundled or external.
+func appContainer(dbCtx dbexec.DBContext) string {
+	if dbCtx.AppContainer != "" {
+		return dbCtx.AppContainer
+	}
+	return dbCtx.ContainerName
+}
+
+// backUpKeys writes the keys archive that belongs to backupPath. It returns
+// nil, nil when there is nothing to archive: no known container (a backup
+// taken from persisted credentials while PayRam is down) or a container
+// without a keys folder (v3.12 and older).
+func (m *Manager) backUpKeys(ctx context.Context, dbCtx dbexec.DBContext, backupPath string) (*KeysArchive, error) {
+	name := appContainer(dbCtx)
+	if name == "" {
+		m.Logger.Printf("Warning: the PayRam container is not known, so its keys folder was not backed up")
+		return nil, nil
+	}
+	keys, err := m.keys().backUp(ctx, name, backupPath)
+	if errors.Is(err, ErrNoKeysFolder) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("BACKUP_FAILED: the keys folder could not be backed up: %w", err)
+	}
+	return keys, nil
 }
 
 // mustParsePort converts a port string to int, returns 0 if invalid.
@@ -350,7 +410,7 @@ func DescribeBackupFile(path string) (BackupListItem, error) {
 	}
 	filename := filepath.Base(path)
 	meta := parseBackupFilename(filename)
-	return BackupListItem{
+	item := BackupListItem{
 		File:        abs,
 		Filename:    filename,
 		Format:      detectBackupFormat(filename),
@@ -358,7 +418,16 @@ func DescribeBackupFile(path string) (BackupListItem, error) {
 		ToVersion:   meta.ToVersion,
 		CreatedAt:   meta.CreatedAt,
 		SizeBytes:   info.Size(),
-	}, nil
+	}
+	if keys := KeysArchivePath(abs); fileExists(keys) {
+		item.KeysFile, item.KeysWarning = keys, KeysBackupWarning
+	}
+	return item, nil
+}
+
+func fileExists(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
 }
 
 // ListBackups returns all backups by scanning the filesystem.
@@ -536,6 +605,9 @@ func (m *Manager) PruneBackups(retention int, protectedPaths ...string) ([]Backu
 			m.Logger.Printf("Warning: failed to remove backup file %s: %v", backup.File, err)
 			continue
 		}
+		if err := removeKeysArchive(backup.File); err != nil {
+			m.Logger.Printf("Warning: failed to remove the keys archive of %s: %v", backup.Filename, err)
+		}
 		m.Logger.Printf("Pruned backup: %s", backup.Filename)
 		pruned = append(pruned, backup)
 	}
@@ -685,8 +757,45 @@ type RestoreResult struct {
 	SafetyBackupPath string
 	// Database is what the database holds after the restore.
 	Database dbexec.DatabaseSummary
+	// PayoutLedgerKept says the keys were restored but the container's own
+	// payout log was left as it is (see PayoutLedgerNote).
+	PayoutLedgerKept bool
+	// FingerprintsRebuild is the note to show when the restored data was
+	// saved before v3.14 and the PayRam that runs is v3.14 or later: it
+	// names the command to run (see fingerprintsRebuildNote). "" otherwise.
+	FingerprintsRebuild string
+	// FingerprintsRebuilt is the rebuild the restore ran itself, in the
+	// container, for such data: ok, core's JSON line and any error. Nil when
+	// the data needed none. FingerprintsRebuild is set only when it did not work.
+	FingerprintsRebuilt *FingerprintsRebuildResult
 	// Warnings are problems that did not stop the restore.
 	Warnings []string
+	// ProgramsNotRunning is set when PayRam's programs, started again after
+	// the restore, are not all RUNNING: the database is restored but PayRam
+	// is not working, so the restore is not reported as a success.
+	ProgramsNotRunning *ProgramsNotRunningError
+}
+
+// fingerprintsRebuildNote is what the restore says when data from before
+// v3.14 now sits under a PayRam of v3.14 or later. v3.14 keeps a marker in the
+// keys folder that this data was never cut over; until the fingerprints are
+// rebuilt it refuses secrets saved in the retired format.
+func fingerprintsRebuildNote(containerName string) string {
+	return "The restored data was saved before v3.14, and the PayRam that runs is v3.14 or later: it refuses secrets saved in the old format until their fingerprints are rebuilt. Run this once, as root on this server (it prints one JSON line; check that it says \"ok\":true): `docker exec " + containerName + " /payram fingerprints rebuild`. The restore removed everything PayRam recorded after the backup, so check payouts before sending any again."
+}
+
+// restoredDumpNeedsFingerprints says the data just restored is from before
+// v3.14 and the container that runs is v3.14 or later.
+func (m *Manager) restoredDumpNeedsFingerprints(ctx context.Context, containerName, dumpVersion string) bool {
+	if containerName == "" {
+		return false
+	}
+	dumpBelow, dumpKnown := container.BelowKeysInFileVersion(dumpVersion)
+	if !dumpKnown || !dumpBelow {
+		return false
+	}
+	runningBelow, runningKnown := container.BelowKeysInFileVersion(NewDockerInspector(m.Config.DockerBin, m.Executor).ReleaseVersion(ctx, containerName))
+	return runningKnown && !runningBelow
 }
 
 // lockContainer takes the host-wide container lock for a restore.
@@ -737,6 +846,9 @@ func (m *Manager) RestoreBackup(ctx context.Context, backupPath string, opts Res
 	if err != nil {
 		return nil, fmt.Errorf("backup verification failed: %w", err)
 	}
+	if err := verifyKeysArchiveOf(backupPath); err != nil {
+		return nil, fmt.Errorf("backup verification failed, nothing was changed: %w", err)
+	}
 
 	if !opts.ContainerLockHeld {
 		release, err := m.lockContainer()
@@ -755,7 +867,7 @@ func (m *Manager) RestoreBackup(ctx context.Context, backupPath string, opts Res
 	} else if dbCtx, pgExec, err = m.resolveDatabase(ctx, opts.ContainerName); err != nil {
 		var dbErr *dbexec.DBError
 		if errors.As(err, &dbErr) && dbErr.Code == dbexec.ErrCodeContainerNotFound {
-			return nil, fmt.Errorf("CREDENTIALS_UNAVAILABLE: no running container and no persisted credentials found.\n\nRecovery options:\n1. Start the Payram container and retry\n2. Ensure data/state/db.env exists with valid credentials\n3. For remote databases, set POSTGRES_* environment variables\n\nError: %w", err)
+			return nil, fmt.Errorf("CREDENTIALS_UNAVAILABLE: no running container and no persisted credentials found.\n\n%s\n\nError: %w", dbexec.NoCredentialsRecovery("data/state/db.env"), err)
 		}
 		return nil, err
 	}
@@ -765,18 +877,24 @@ func (m *Manager) RestoreBackup(ctx context.Context, backupPath string, opts Res
 		return nil, fmt.Errorf("the backup file is damaged or incomplete, so nothing was changed: %w", err)
 	}
 
-	startAgain, err := m.stopAppPrograms(ctx, dbCtx.AppContainer)
+	startAgain, err := m.stopAppPrograms(ctx, dbCtx.AppContainer, fileExists(KeysArchivePath(backupPath)))
 	if err != nil {
 		return nil, err
 	}
+	// Programs that stay stopped when the keys could not be restored.
+	var keepStopped []string
 	defer func() {
-		startErr := startAgain()
+		_, startErr := startAgain(keepStopped)
 		if startErr == nil {
 			return
 		}
 		if err != nil {
 			err = fmt.Errorf("%w\nAlso: %v", err, startErr)
 		} else if result != nil {
+			var notRunning *ProgramsNotRunningError
+			if errors.As(startErr, &notRunning) {
+				result.ProgramsNotRunning = notRunning
+			}
 			result.Warnings = append(result.Warnings, startErr.Error())
 		}
 	}()
@@ -805,6 +923,37 @@ func (m *Manager) RestoreBackup(ctx context.Context, backupPath string, opts Res
 	}
 	result.DBRestored = true
 
+	keptLedger, err := m.restoreKeys(ctx, dbCtx, backupPath)
+	if err != nil {
+		// The database is replaced but its keys are not: the restore is
+		// neither done nor undone, and nothing may sign on it as it is. The
+		// signing programs stay stopped; the rest start again as always.
+		keepStopped = container.SigningPrograms
+		left, startErr := startAgain(keepStopped)
+		startAgain = func([]string) ([]string, error) { return nil, nil } // started, or reported, once
+		stopped := ""
+		if startErr != nil {
+			stopped = " Also: " + startErr.Error() + "."
+		}
+		if len(left) > 0 {
+			stopped += " The signing programs (" + strings.Join(left, ", ") + ") were left stopped: nothing may sign until the keys are back. Once they are, start them with `docker exec " + dbCtx.AppContainer + " supervisorctl start " + strings.Join(left, " ") + "`."
+		}
+		return result, &dbexec.RestoreError{Unchanged: false, Err: err,
+			Reason: "The database was restored, but the keys folder from the same backup could not be: " + err.Error() +
+				". The restored data cannot be opened without those keys. Restore them by hand from " + KeysArchivePath(backupPath) + " (tar -xpf into the container's data directory, with " + ledgerExcludes() + " if the container has those files: the payout ledger is never rolled back)." + stopped}
+	}
+	result.PayoutLedgerKept = keptLedger
+	if m.restoredDumpNeedsFingerprints(ctx, dbCtx.AppContainer, item.FromVersion) {
+		// PayRam's programs are still stopped here and start again when the
+		// restore returns, so they come up on the rebuilt fingerprints.
+		rebuilt := m.execFingerprintsRebuild(ctx, dbCtx.AppContainer)
+		result.FingerprintsRebuilt = &rebuilt
+		if !rebuilt.OK {
+			m.Logger.Printf("Warning: %s", rebuilt.Error)
+			result.FingerprintsRebuild = fingerprintsRebuildNote(dbCtx.AppContainer)
+		}
+	}
+
 	summary, err := pgExec.DescribeDatabase(ctx, dbCtx)
 	if err != nil {
 		result.Warnings = append(result.Warnings, fmt.Sprintf("the restore was committed but the tables could not be counted: %v", err))
@@ -821,6 +970,42 @@ func (m *Manager) RestoreBackup(ctx context.Context, backupPath string, opts Res
 	return result, nil
 }
 
+// ledgerExcludes is the tar options that leave the payout ledger (the log and
+// its length record, one unit) alone.
+func ledgerExcludes() string {
+	var options []string
+	for _, name := range container.PayoutLedgerFiles {
+		options = append(options, "--exclude="+container.KeysFolderName+"/"+name)
+	}
+	return strings.Join(options, " ")
+}
+
+// verifyKeysArchiveOf checks the keys archive that belongs to backupPath, if
+// it has one, before anything is changed.
+func verifyKeysArchiveOf(backupPath string) error {
+	if archive := KeysArchivePath(backupPath); fileExists(archive) {
+		if _, err := VerifyKeysArchive(archive); err != nil {
+			return fmt.Errorf("%s: %w", filepath.Base(archive), err)
+		}
+	}
+	return nil
+}
+
+// restoreKeys puts back the keys archive that was taken with backupPath, when
+// there is one. A backup without it (v3.12 and older, or a manual dump) has
+// nothing to restore.
+func (m *Manager) restoreKeys(ctx context.Context, dbCtx dbexec.DBContext, backupPath string) (keptLedger bool, err error) {
+	archive := KeysArchivePath(backupPath)
+	if !fileExists(archive) {
+		return false, nil
+	}
+	name := appContainer(dbCtx)
+	if name == "" {
+		return false, fmt.Errorf("the PayRam container is not known")
+	}
+	return m.keys().restore(ctx, name, archive)
+}
+
 // dumpSafetyBackup dumps the current database to a safety backup.
 func (m *Manager) dumpSafetyBackup(ctx context.Context, dbCtx dbexec.DBContext, pgExec dbexec.PGExecutor) (string, error) {
 	if err := SecureBackupDir(m.Config.Dir, m.Logger); err != nil {
@@ -829,6 +1014,12 @@ func (m *Manager) dumpSafetyBackup(ctx context.Context, dbCtx dbexec.DBContext, 
 	path := filepath.Join(m.Config.Dir, safetyBackupFilename(time.Now()))
 	m.Logger.Printf("Taking a safety backup of the current database: %s", path)
 	if err := pgExec.Dump(ctx, dbCtx, path, "dump"); err != nil {
+		return "", err
+	}
+	// A restore also replaces the keys folder, so the current keys are kept
+	// next to the safety dump: restoring the dump alone would not undo it.
+	if _, err := m.backUpKeys(ctx, dbCtx, path); err != nil {
+		os.Remove(path)
 		return "", err
 	}
 	return path, nil
@@ -852,6 +1043,9 @@ func (m *Manager) CreateSafetyBackup(ctx context.Context, containerName string) 
 // database it would be restored into. It changes nothing.
 func (m *Manager) CheckBackupFile(ctx context.Context, backupPath string, containerName string) error {
 	if err := m.VerifyBackupFile(backupPath); err != nil {
+		return err
+	}
+	if err := verifyKeysArchiveOf(backupPath); err != nil {
 		return err
 	}
 	format := detectBackupFormat(backupPath)
