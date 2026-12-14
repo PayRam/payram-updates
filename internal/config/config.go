@@ -62,6 +62,11 @@ type Config struct {
 	SupervisorExclude         []string
 	SupervisorInclude         []string
 	Backup                    BackupConfig
+
+	// SelfUpdateReleaseURL is where a self-update downloads releases from
+	// (<url>/<tag>/<asset>); empty is GitHub. Testing only: a release from
+	// anywhere must still be signed with the built-in key.
+	SelfUpdateReleaseURL string
 }
 
 // Load reads configuration with the following precedence order:
@@ -107,6 +112,7 @@ func Load() (*Config, error) {
 		DockerBin:                 getEnvString("DOCKER_BIN", "docker"),
 		TargetContainerName:       os.Getenv("TARGET_CONTAINER_NAME"), // Optional: no default
 		ImageRepoOverride:         os.Getenv("IMAGE_REPO_OVERRIDE"),   // Optional: for testing (e.g., "payram-dummy")
+		SelfUpdateReleaseURL:      strings.TrimRight(os.Getenv("SELF_UPDATE_RELEASE_URL"), "/"),
 		DebugVersionMode:          getEnvString("DEBUG_VERSION_MODE", "") == "true",
 		AutoUpdateEnabled:         DefaultAutoUpdateEnabled,
 		AutoUpdateInterval:        DefaultAutoUpdateIntervalHours,

@@ -23,9 +23,11 @@ import (
 	"github.com/payram/payram-updater/internal/recovery"
 )
 
-// HealthResponse represents the health check response.
+// HealthResponse represents the health check response. Version is this
+// updater's release; core reads a missing one as an updater from before it.
 type HealthResponse struct {
-	Status string `json:"status"`
+	Status  string `json:"status"`
+	Version string `json:"version"`
 }
 
 // UpgradeStatusResponse extends Job with recovery playbook for FAILED states.
@@ -178,7 +180,7 @@ type RunResponse struct {
 }
 
 // HandleHealth returns a handler for the /health endpoint.
-func HandleHealth() http.HandlerFunc {
+func HandleHealth(version string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -188,7 +190,7 @@ func HandleHealth() http.HandlerFunc {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 
-		response := HealthResponse{Status: "ok"}
+		response := HealthResponse{Status: "ok", Version: version}
 		json.NewEncoder(w).Encode(response)
 	}
 }

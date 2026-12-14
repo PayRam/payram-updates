@@ -20,6 +20,9 @@ RELEASE_TARGETS := linux/amd64 linux/arm64 darwin/amd64 darwin/arm64
 RELEASE_LDFLAGS := -s -w -X main.version=$(VERSION)
 # sha256sum on Linux runners, shasum on macOS; both print "<sum>  <file>".
 SHA256 := $(shell command -v sha256sum >/dev/null 2>&1 && echo sha256sum || echo "shasum -a 256")
+# The Ed25519 public key built into the updater (internal/selfupdate/release_key.go);
+# sign-release refuses a signing key that does not match it.
+RELEASE_PUBLIC_KEY ?= $(shell sed -n 's/^const ReleasePublicKey = "\(.*\)"$$/\1/p' internal/selfupdate/release_key.go)
 
 # Colors for help text
 CYAN := \033[36m
@@ -89,7 +92,7 @@ build: ## Build the payram-updater binary
 	@echo "Build complete: $(BUILD_DIR)/$(BINARY_NAME)"
 
 .PHONY: build-release
-build-release: ## Build static release binaries for all platforms, plus SHA256SUMS (VERSION=<tag> to override)
+build-release: ## Build static release binaries for all platforms and the installer, plus SHA256SUMS (VERSION=<tag> to override)
 	@echo "Building release binaries ($(VERSION))..."
 	@rm -rf $(BUILD_DIR)/release
 	@mkdir -p $(BUILD_DIR)/release
@@ -100,13 +103,16 @@ build-release: ## Build static release binaries for all platforms, plus SHA256SU
 		echo "Building for $$os/$$arch..."; \
 		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch $(GO) build -trimpath -ldflags "$(RELEASE_LDFLAGS)" -o $$out $(MAIN_PATH); \
 	done
+	@# A self-update runs this release's own installer, checked against SHA256SUMS.
+	@cp setup_payram_updater.sh $(BUILD_DIR)/release/setup_payram_updater.sh
 	@echo "Writing checksums (per-binary .sha256 for older installers, plus SHA256SUMS)..."
 	@set -euo pipefail; cd $(BUILD_DIR)/release; \
 	for target in $(RELEASE_TARGETS); do \
 		f=$(BINARY_NAME)-$${target%/*}-$${target#*/}; \
 		$(SHA256) "$$f" > "$$f.sha256"; \
 		cat "$$f.sha256" >> SHA256SUMS; \
-	done
+	done; \
+	$(SHA256) setup_payram_updater.sh >> SHA256SUMS
 	@echo "Release binaries built in $(BUILD_DIR)/release/"
 	@ls -lh $(BUILD_DIR)/release/
 
@@ -119,6 +125,7 @@ check-release: ## Verify release binaries: all present, checksums match, Linux o
 			if [ ! -s "$$need" ]; then echo "ERROR: missing $$need"; exit 1; fi; \
 		done; \
 	done; \
+	if ! grep -q '  setup_payram_updater.sh$$' SHA256SUMS; then echo "ERROR: SHA256SUMS does not list setup_payram_updater.sh"; exit 1; fi; \
 	$(SHA256) -c SHA256SUMS; \
 	for f in $(BINARY_NAME)-linux-*; do \
 		case $$f in *.sha256) continue ;; esac; \
@@ -132,6 +139,33 @@ check-release: ## Verify release binaries: all present, checksums match, Linux o
 		echo "ERROR: $$native version printed '$$got', expected '$(VERSION)'"; exit 1; \
 	fi; \
 	echo "Release binaries OK ($(VERSION))"
+
+.PHONY: sign-release
+sign-release: ## Sign "payram-updater release <VERSION>" + SHA256SUMS into SHA256SUMS.sig with RELEASE_SIGNING_KEY (Ed25519, PEM)
+	@set -euo pipefail; \
+	if [ -z "$${RELEASE_SIGNING_KEY:-}" ]; then \
+		echo "ERROR: RELEASE_SIGNING_KEY is empty (the UPDATER_RELEASE_SIGNING_KEY secret; see README.md, Signed releases)"; exit 1; \
+	fi; \
+	if [ -z "$(RELEASE_PUBLIC_KEY)" ]; then \
+		echo "ERROR: internal/selfupdate/release_key.go has no ReleasePublicKey; see README.md, Signed releases"; exit 1; \
+	fi; \
+	if ! printf '%s' "$(VERSION)" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$$'; then \
+		echo "ERROR: VERSION '$(VERSION)' is not a release tag (vMAJOR.MINOR.PATCH); updaters install only those"; exit 1; \
+	fi; \
+	work=$$(mktemp -d); \
+	trap 'rm -f "$$work/key.pem" "$$work/public.pem" "$$work/message" "$$work/signature"; rmdir "$$work"' EXIT; \
+	printf '%s\n' "$$RELEASE_SIGNING_KEY" > "$$work/key.pem"; \
+	openssl pkey -in "$$work/key.pem" -pubout -out "$$work/public.pem"; \
+	public=$$(openssl pkey -pubin -in "$$work/public.pem" -outform DER | tail -c 32 | openssl base64 -A); \
+	if [ "$$public" != "$(RELEASE_PUBLIC_KEY)" ]; then \
+		echo "ERROR: the signing key's public half ($$public) is not the ReleasePublicKey built into the updater"; exit 1; \
+	fi; \
+	cd $(BUILD_DIR)/release; \
+	{ printf 'payram-updater release %s\n' "$(VERSION)"; cat SHA256SUMS; } > "$$work/message"; \
+	openssl pkeyutl -sign -inkey "$$work/key.pem" -rawin -in "$$work/message" -out "$$work/signature"; \
+	openssl pkeyutl -verify -pubin -inkey "$$work/public.pem" -rawin -in "$$work/message" -sigfile "$$work/signature" >/dev/null; \
+	{ openssl base64 -A -in "$$work/signature"; echo; } > SHA256SUMS.sig; \
+	echo "Signed SHA256SUMS for $(VERSION): SHA256SUMS.sig"
 
 ##@ Run
 

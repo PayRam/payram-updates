@@ -226,6 +226,9 @@ func failedUpdateServer(t *testing.T, db *switchBackDatabase, newStatus string) 
 		jobStore:     jobs.NewStore(t.TempDir()),
 		switchTiming: switchover.Timing{HealthTimeout: 2 * time.Second, StableFor: -1, PollInterval: 10 * time.Millisecond},
 		questionWait: 2 * time.Second,
+		// The fake containers have no labels: versions come from their image
+		// tags. Never the real Docker, where a container may be named payram.
+		versionLabel: func(context.Context, string) (string, error) { return "", errors.New("no labels in this test") },
 		switchWiring: func(sw *switchover.Switch) {
 			sw.Docker = docker
 			sw.Programs = switchPrograms{}

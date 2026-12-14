@@ -844,8 +844,16 @@ func TestRestoreBackup_StopsWritersTakesSafetyBackupRestoresAndStartsWriters(t *
 	if stop < 0 || dump < 0 || restore < 0 || start < 0 || !(stop < dump && dump < restore && restore < start) {
 		t.Fatalf("expected stop < safety dump < restore < start, got %v", steps)
 	}
-	if steps[len(steps)-1] != "supervisorctl start" {
-		t.Errorf("programs must be started again last, got %v", steps)
+	// Programs are started again last; only the check that they run follows.
+	lastStart := len(steps) - 1
+	for lastStart >= 0 && steps[lastStart] != "supervisorctl start" {
+		lastStart--
+	}
+	for _, step := range steps[lastStart+1:] {
+		if step != "supervisorctl status" {
+			t.Errorf("programs must be started again last, got %v", steps)
+			break
+		}
 	}
 
 	stopped := runner.callsOf("supervisorctl stop")[0].Cmd.Args

@@ -354,3 +354,37 @@ func TestMustPrepareRollback(t *testing.T) {
 		}
 	}
 }
+
+// BundledDatabase is the updater's one answer to "is this the PostgreSQL
+// inside the PayRam container", and it must match payram-core's
+// keyfiles.BundledDatabase row for row. Before, four copies disagreed: one had
+// no ::1, one did not lowercase, two said an empty host was external, and none
+// trimmed. A host core calls bundled but the updater calls external sends the
+// backup looking for POSTGRES_PASSWORD, which 3.14 no longer sets.
+func TestBundledDatabase_MatchesCore(t *testing.T) {
+	for _, c := range []struct {
+		host    string
+		bundled bool
+	}{
+		{"", true},
+		{"   ", true},
+		{"localhost", true},
+		{"Localhost", true},
+		{"LOCALHOST", true},
+		{" localhost ", true},
+		{"\tlocalhost\n", true},
+		{"127.0.0.1", true},
+		{" 127.0.0.1", true},
+		{"::1", true},
+		{"db.example.com", false},
+		{"192.168.1.100", false},
+		{"postgres", false},
+		{"localhost.example.com", false},
+		{"127.0.0.2", false},
+		{"[::1]", false},
+	} {
+		if got := BundledDatabase(c.host); got != c.bundled {
+			t.Errorf("BundledDatabase(%q) = %v, want %v", c.host, got, c.bundled)
+		}
+	}
+}

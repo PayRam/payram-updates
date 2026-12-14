@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/payram/payram-updater/internal/container"
 	"github.com/payram/payram-updater/internal/dbexec"
 )
 
@@ -121,8 +122,12 @@ func (e *ContainerBackupExecutor) resolveDatabase(ctx context.Context, container
 	e.Logger.Printf("Extracting database configuration from container...")
 	dbConfig, err := e.DockerInspector.GetDBConfig(ctx, containerName)
 	if err != nil {
+		advice := "Check its POSTGRES_* environment variables."
+		if dbConfig != nil && container.BundledDatabase(dbConfig.Host) {
+			advice = "It uses PayRam's bundled database, which the updater finds through the container's POSTGRES_HOST, POSTGRES_DATABASE and POSTGRES_USERNAME (no password is needed on v3.14 and later: PayRam sets that login itself). The installer sets them: re-run it with --update to recreate the container."
+		}
 		return dbexec.DBContext{}, nil, nil, failedBackup(FailureInvalidDBConfig,
-			fmt.Sprintf("Failed to get database config from container %s: %v. Check its POSTGRES_* environment variables.", containerName, err), false)
+			fmt.Sprintf("Failed to get database config from container %s: %v. %s", containerName, err, advice), false)
 	}
 	e.Logger.Printf("Database config: host=%s, port=%s, database=%s, user=%s",
 		dbConfig.Host, dbConfig.Port, dbConfig.Database, dbConfig.Username)
@@ -140,7 +145,7 @@ func (e *ContainerBackupExecutor) resolveDatabase(ctx context.Context, container
 		},
 		AppContainer: containerName,
 	}
-	if dbConfig.IsLocalDB() {
+	if container.BundledDatabase(dbConfig.Host) {
 		db.Mode = dbexec.DBModeInContainer
 		db.ContainerName = containerName
 		docker := dbexec.NewDockerPGExecutor(e.runner(), e.Logger)
@@ -281,8 +286,8 @@ func (e *ContainerBackupExecutor) CheckBackupReady(ctx context.Context, containe
 	}
 
 	if err := pgExec.Ping(ctx, db); err != nil {
-		return fmt.Errorf("the database did not answer SELECT 1 as user %s: %s. Check that it is running and that the container's POSTGRES_* settings are right",
-			db.Creds.Username, errorMessage(err))
+		return fmt.Errorf("the database did not answer SELECT 1 as user %s: %s. %s",
+			db.Creds.Username, errorMessage(err), container.DatabaseLoginAdvice(db.Creds.Host, containerName))
 	}
 
 	if err := checkDirWritable(e.BackupDir); err != nil {

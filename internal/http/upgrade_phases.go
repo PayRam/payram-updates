@@ -837,7 +837,7 @@ func (s *Server) takePreUpgradeBackup(ctx context.Context, job *jobs.Job, contai
 			s.jobStore.AppendLog(fmt.Sprintf("Backup created successfully: %s (%.2f MB)", backupResult.Filename, float64(backupResult.Size)/(1024*1024)))
 			if backupResult.DBConfig != nil {
 				dbType := "external"
-				if backupResult.DBConfig.IsLocalDB() {
+				if container.BundledDatabase(backupResult.DBConfig.Host) {
 					dbType = "local (in-container)"
 				}
 				s.jobStore.AppendLog(fmt.Sprintf("Database: %s@%s:%s (%s)", backupResult.DBConfig.Database, backupResult.DBConfig.Host, backupResult.DBConfig.Port, dbType))

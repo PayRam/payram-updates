@@ -21,6 +21,52 @@ var supervisorStates = map[string]bool{
 // use the restore's context, which may already be cancelled.
 const programsStartTimeout = 2 * time.Minute
 
+// After the programs are started again they must all be RUNNING within
+// programsRunningWithin, and still RUNNING at least programsSettle after the
+// start (a program that cannot reach Redis exits after a few seconds and
+// ends FATAL while /health still says ok). Variables so tests can shorten them.
+var (
+	programsRunningWithin = 30 * time.Second
+	programsSettle        = 10 * time.Second
+	programsPollEvery     = 2 * time.Second
+)
+
+// ProgramsNotRunningError says which of the programs a restore started again
+// are not RUNNING, and how to start them.
+type ProgramsNotRunningError struct {
+	Container string
+	// States are the programs that are not RUNNING, by name.
+	States map[string]string
+}
+
+// Names are the programs that are not RUNNING, sorted.
+func (e *ProgramsNotRunningError) Names() []string {
+	names := make([]string, 0, len(e.States))
+	for name := range e.States {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// Command starts them.
+func (e *ProgramsNotRunningError) Command() string {
+	return "docker exec " + e.Container + " supervisorctl start " + strings.Join(e.Names(), " ")
+}
+
+func (e *ProgramsNotRunningError) Error() string {
+	var listed []string
+	for _, name := range e.Names() {
+		listed = append(listed, name+" ("+e.States[name]+")")
+	}
+	return fmt.Sprintf("PayRam's programs did not all come back after the restore: %s %s not running, even if /health says ok. Start them with: %s",
+		strings.Join(listed, ", "), map[bool]string{true: "is", false: "are"}[len(listed) == 1], e.Command())
+}
+
+// isRedis says a supervisord program is PayRam's Redis, which every other
+// program needs when it starts.
+func isRedis(name string) bool { return strings.Contains(strings.ToLower(name), "redis") }
+
 // startProgramsAgain starts the programs stopAppPrograms stopped, except
 // keepStopped, and returns the ones it left stopped.
 type startProgramsAgain func(keepStopped []string) (left []string, err error)
@@ -94,11 +140,30 @@ func (m *Manager) stopAppPrograms(ctx context.Context, containerName string, key
 		}
 		startCtx, cancel := context.WithTimeout(context.Background(), programsStartTimeout)
 		defer cancel()
-		m.Logger.Printf("Starting PayRam's programs again in %s: %s", containerName, strings.Join(start, ", "))
-		if _, err := m.runSupervisorctl(startCtx, containerName, append([]string{"start"}, start...)...); err != nil {
-			return left, fmt.Errorf("PayRam's programs (%s) could not be started again: %v. Start them with: docker exec %s supervisorctl start %s",
-				strings.Join(start, ", "), err, containerName, strings.Join(start, " "))
+		// Redis first, alone: the other programs give up when it is not
+		// there yet (supervisorctl start returns once it is RUNNING).
+		var redis, rest []string
+		for _, name := range start {
+			if isRedis(name) {
+				redis = append(redis, name)
+			} else {
+				rest = append(rest, name)
+			}
 		}
+		for _, batch := range [][]string{redis, rest} {
+			if len(batch) == 0 {
+				continue
+			}
+			m.Logger.Printf("Starting PayRam's programs again in %s: %s", containerName, strings.Join(batch, ", "))
+			if _, err := m.runSupervisorctl(startCtx, containerName, append([]string{"start"}, batch...)...); err != nil {
+				return left, fmt.Errorf("PayRam's programs (%s) could not be started again: %v. Start them with: docker exec %s supervisorctl start %s",
+					strings.Join(start, ", "), err, containerName, strings.Join(start, " "))
+			}
+		}
+		if err := m.waitProgramsRunning(containerName, start); err != nil {
+			return left, err
+		}
+		m.Logger.Printf("All %d PayRam programs are running in %s", len(start), containerName)
 		return left, nil
 	}
 
@@ -110,6 +175,39 @@ func (m *Manager) stopAppPrograms(ctx context.Context, containerName string, key
 		return nil, fmt.Errorf("could not stop PayRam's programs in %s before the restore, so nothing was changed: %v", containerName, err)
 	}
 	return startAgain, nil
+}
+
+// waitProgramsRunning waits until every one of names is RUNNING, at least
+// programsSettle after it was started, for up to programsRunningWithin. It
+// returns a *ProgramsNotRunningError naming the ones that are not.
+func (m *Manager) waitProgramsRunning(containerName string, names []string) error {
+	started := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), programsRunningWithin+programsStartTimeout)
+	defer cancel()
+	for {
+		status, err := m.runSupervisorctl(ctx, containerName, "status")
+		programs, parsed := ParseSupervisorStatus(status)
+		notRunning := map[string]string{}
+		for _, name := range names {
+			switch state := programs[name]; {
+			case err != nil && !parsed:
+				notRunning[name] = "UNKNOWN"
+			case state != "RUNNING":
+				if state == "" {
+					state = "UNKNOWN"
+				}
+				notRunning[name] = state
+			}
+		}
+		elapsed := time.Since(started)
+		if len(notRunning) == 0 && elapsed >= programsSettle {
+			return nil
+		}
+		if elapsed >= programsRunningWithin {
+			return &ProgramsNotRunningError{Container: containerName, States: notRunning}
+		}
+		time.Sleep(programsPollEvery)
+	}
 }
 
 // AppPrograms returns, sorted, the PayRam programs among a parsed

@@ -5,29 +5,6 @@ import (
 	"testing"
 )
 
-func TestDBConfig_IsLocalDB(t *testing.T) {
-	tests := []struct {
-		name     string
-		host     string
-		expected bool
-	}{
-		{"localhost", "localhost", true},
-		{"127.0.0.1", "127.0.0.1", true},
-		{"ipv6 localhost", "::1", true},
-		{"external host", "192.168.1.100", false},
-		{"remote host", "db.example.com", false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			config := &DBConfig{Host: tt.host}
-			if got := config.IsLocalDB(); got != tt.expected {
-				t.Errorf("IsLocalDB() = %v, want %v", got, tt.expected)
-			}
-		})
-	}
-}
-
 func TestNewDBSizeChecker(t *testing.T) {
 	// Test with empty dockerBin (should default to "docker")
 	checker := NewDBSizeChecker("")

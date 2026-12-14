@@ -53,6 +53,8 @@ func main() {
 		runCleanup()
 	case "sync":
 		runSync()
+	case "self-update":
+		runSelfUpdate()
 	default:
 		fmt.Fprintf(os.Stderr, "Unknown command: %s\n\n", command)
 		printHelp()
@@ -78,6 +80,7 @@ COMMANDS:
   recover          Attempt automated recovery from a failed upgrade
   sync             Sync internal state after external upgrade
   backup           Manage database backups (create, list, restore)
+  self-update      Install the newest updater release (signed releases only)
 	cleanup          Cleanup local state or backups (requires confirmation)
   version          Print the updater version
   help             Show this help message
@@ -100,6 +103,10 @@ RUN FLAGS:
   --yes            Skip confirmation prompts and return once the update has
                    started (default: false). Without it, on a terminal, run
                    follows the update and asks before restoring a backup.
+
+SELF-UPDATE FLAGS:
+  --check          Only show the installed and the latest updater release
+  --no-wait        Return once the self-update has started
 
 LOGS FLAGS:
 	-f, --follow     Follow logs (like tail -f)
@@ -142,6 +149,7 @@ EXAMPLES:
 
   payram-updater cleanup state
   payram-updater cleanup backups --yes
+  payram-updater self-update --check
   payram-updater version
 
 CONFIG:

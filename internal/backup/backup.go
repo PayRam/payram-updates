@@ -770,6 +770,10 @@ type RestoreResult struct {
 	FingerprintsRebuilt *FingerprintsRebuildResult
 	// Warnings are problems that did not stop the restore.
 	Warnings []string
+	// ProgramsNotRunning is set when PayRam's programs, started again after
+	// the restore, are not all RUNNING: the database is restored but PayRam
+	// is not working, so the restore is not reported as a success.
+	ProgramsNotRunning *ProgramsNotRunningError
 }
 
 // fingerprintsRebuildNote is what the restore says when data from before
@@ -863,7 +867,7 @@ func (m *Manager) RestoreBackup(ctx context.Context, backupPath string, opts Res
 	} else if dbCtx, pgExec, err = m.resolveDatabase(ctx, opts.ContainerName); err != nil {
 		var dbErr *dbexec.DBError
 		if errors.As(err, &dbErr) && dbErr.Code == dbexec.ErrCodeContainerNotFound {
-			return nil, fmt.Errorf("CREDENTIALS_UNAVAILABLE: no running container and no persisted credentials found.\n\nRecovery options:\n1. Start the Payram container and retry\n2. Ensure data/state/db.env exists with valid credentials\n3. For remote databases, set POSTGRES_* environment variables\n\nError: %w", err)
+			return nil, fmt.Errorf("CREDENTIALS_UNAVAILABLE: no running container and no persisted credentials found.\n\n%s\n\nError: %w", dbexec.NoCredentialsRecovery("data/state/db.env"), err)
 		}
 		return nil, err
 	}
@@ -887,6 +891,10 @@ func (m *Manager) RestoreBackup(ctx context.Context, backupPath string, opts Res
 		if err != nil {
 			err = fmt.Errorf("%w\nAlso: %v", err, startErr)
 		} else if result != nil {
+			var notRunning *ProgramsNotRunningError
+			if errors.As(startErr, &notRunning) {
+				result.ProgramsNotRunning = notRunning
+			}
 			result.Warnings = append(result.Warnings, startErr.Error())
 		}
 	}()

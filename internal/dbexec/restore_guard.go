@@ -32,10 +32,15 @@ import (
 //	COPY ... FROM stdin   and its data up to the line \.
 //	\restrict <key> and \unrestrict <key>  (pg_dump's own guard on meta-commands)
 //
+//	CREATE FUNCTION | TRIGGER ...       (only payramSchemaStatements, whole)
+//
 // set_config appears nowhere else (a column default or a check expression
-// could call it). A backup that needs more (functions, triggers, extensions,
-// views, types, DO blocks) is refused with an instruction to restore it by
-// hand: PayRam's own schema has none of them.
+// could call it). PayRam's schema has one function and one trigger (since
+// v3.14), so a function or trigger passes only when the whole statement, as
+// pg_dump writes it, is one of payramSchemaStatements: the body included, so
+// a backup whose function body was changed is refused. A backup that needs
+// anything else (other functions or triggers, extensions, views, types, DO
+// blocks) is refused with an instruction to restore it by hand.
 type restoreGuard struct {
 	out io.Writer
 	err error
@@ -51,6 +56,24 @@ type restoreGuard struct {
 	escape  bool   // inside an E'...' string
 	inWord  bool   // the last character was part of a word
 	lineNo  int
+
+	// norm is the statement as compared with payramSchemaStatements:
+	// comments dropped, whitespace outside quotes collapsed to one space,
+	// quoted text and dollar-quoted bodies kept byte for byte.
+	norm      strings.Builder
+	normSpace bool // whitespace or a comment was seen since the last text
+}
+
+// payramSchemaStatements are the only functions and triggers a restore
+// accepts, exactly as pg_dump writes them (normalized as in restoreGuard.norm).
+// They come from payram-core's migration 202612101200 (v3.14): the trigger
+// that keeps Smart Bridge quote notes append-only. A new function or trigger
+// in core's schema needs a line here, or backups of that release are refused.
+var payramSchemaStatements = map[string]bool{
+	"CREATE FUNCTION public.bridge_quote_notes_refuse_change() RETURNS trigger LANGUAGE plpgsql AS $$\n" +
+		"BEGIN\n\tRAISE EXCEPTION 'bridge_quote_notes is append-only: a note is never changed or removed';\nEND;\n$$": true,
+	"CREATE TRIGGER bridge_quote_notes_append_only BEFORE DELETE OR UPDATE ON public.bridge_quote_notes " +
+		"FOR EACH ROW EXECUTE FUNCTION public.bridge_quote_notes_refuse_change()": true,
 }
 
 type lexState int
@@ -158,11 +181,13 @@ func (g *restoreGuard) line(line []byte) error {
 
 	start := 0
 	for i := 0; i < len(text); i++ {
+		from, before := i, g.lexer
 		done, err := g.step(text, &i)
 		if err != nil {
 			return err
 		}
 		if !done {
+			g.addNormalized(before, text[from:min(i+1, len(text))])
 			continue
 		}
 		g.stmt.WriteString(text[start:min(i+1, len(text))])
@@ -177,7 +202,14 @@ func (g *restoreGuard) line(line []byte) error {
 			break
 		}
 	}
-	// A line comment ends with the line.
+	// A line comment ends with the line. The line break is text inside a
+	// quote and whitespace outside one.
+	switch g.lexer {
+	case lexSingle, lexDouble, lexDollar:
+		g.norm.WriteByte('\n')
+	default:
+		g.normSpace = true
+	}
 	if g.lexer == lexLineComment {
 		g.lexer = lexNormal
 	}
@@ -190,6 +222,27 @@ func (g *restoreGuard) line(line []byte) error {
 		return g.flush()
 	}
 	return nil
+}
+
+// addNormalized adds the text step just consumed (in state before) to norm.
+func (g *restoreGuard) addNormalized(before lexState, piece string) {
+	switch before {
+	case lexSingle, lexDouble, lexDollar:
+		g.norm.WriteString(piece) // quoted text, its closing quote included
+		return
+	case lexLineComment, lexBlockComment:
+		g.normSpace = true
+		return
+	}
+	if g.lexer == lexLineComment || g.lexer == lexBlockComment || strings.TrimSpace(piece) == "" {
+		g.normSpace = true
+		return
+	}
+	if g.normSpace && g.norm.Len() > 0 {
+		g.norm.WriteByte(' ')
+	}
+	g.normSpace = false
+	g.norm.WriteString(piece)
 }
 
 func isIdentStart(c byte) bool {
@@ -325,7 +378,7 @@ func (g *restoreGuard) step(text string, i *int) (done bool, err error) {
 // endStatement checks the statement just ended and forwards it.
 func (g *restoreGuard) endStatement() error {
 	tokens := g.tokens
-	if err := g.checkStatement(tokens); err != nil {
+	if err := g.checkStatement(tokens, g.norm.String()); err != nil {
 		return err
 	}
 	startsCopy := len(tokens) > 0 && tokens[0] == "COPY"
@@ -340,7 +393,8 @@ func (g *restoreGuard) endStatement() error {
 func (g *restoreGuard) flush() error {
 	_, err := g.out.Write(g.stmt.Bytes())
 	g.stmt.Reset()
-	g.tokens, g.depth, g.lexer, g.inWord = nil, 0, lexNormal, false
+	g.norm.Reset()
+	g.tokens, g.depth, g.lexer, g.inWord, g.normSpace = nil, 0, lexNormal, false, false
 	return err
 }
 
@@ -353,7 +407,9 @@ func tokenName(t string) string {
 	return t
 }
 
-func (g *restoreGuard) checkStatement(raw []string) error {
+// checkStatement checks a statement's top-level tokens; normalized is the
+// whole statement as compared with payramSchemaStatements.
+func (g *restoreGuard) checkStatement(raw []string, normalized string) error {
 	if len(raw) == 0 {
 		return nil
 	}
@@ -419,6 +475,11 @@ func (g *restoreGuard) checkStatement(raw []string) error {
 		switch at(i) {
 		case "TABLE", "SEQUENCE", "INDEX":
 			return nil
+		case "FUNCTION", "TRIGGER":
+			if i == 1 && payramSchemaStatements[normalized] {
+				return nil
+			}
+			return g.fail("this %s is not one PayRam's schema creates (a function or trigger passes only when the whole statement, body included, is exactly PayRam's own). Restore this backup by hand with pg_restore or psql", strings.ToLower(at(i)))
 		}
 	case "ALTER":
 		switch at(1) {
@@ -436,7 +497,7 @@ func (g *restoreGuard) checkStatement(raw []string) error {
 		}
 		return nil
 	}
-	return g.fail("%s statements are not allowed: the restore as the database superuser accepts only what pg_dump writes for tables, sequences, indexes and constraints. Restore this backup by hand with pg_restore or psql", strings.ToLower(first))
+	return g.fail("%s statements are not allowed: the restore as the database superuser accepts only what pg_dump writes for tables, sequences, indexes, constraints and PayRam's own function and trigger. Restore this backup by hand with pg_restore or psql", strings.ToLower(first))
 }
 
 // closesAtEnd reports whether the parenthesis opened at tokens[open] is

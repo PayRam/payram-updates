@@ -508,7 +508,7 @@ func runBackupRestore(mgr *backup.Manager, cfg *config.Config) {
 	_ = historyStore.Append(history.Event{
 		Type:    "restore",
 		Status:  "succeeded",
-		Message: "Database restored",
+		Message: restoredMessage(result),
 		Data: map[string]string{
 			"backupFile":   item.File,
 			"fromVersion":  result.FromVersion,
@@ -518,7 +518,11 @@ func runBackupRestore(mgr *backup.Manager, cfg *config.Config) {
 		},
 	})
 
-	fmt.Fprintln(os.Stderr, "\nDatabase restored successfully.")
+	if result.ProgramsNotRunning != nil {
+		fmt.Fprintln(os.Stderr, "\nThe database was restored, but PayRam is not running properly yet.")
+	} else {
+		fmt.Fprintln(os.Stderr, "\nDatabase restored successfully.")
+	}
 	if result.Database.HasMigrations {
 		fmt.Fprintf(os.Stderr, "It now holds %d tables and %d applied migrations.\n", result.Database.Tables, result.Database.MigrationRows)
 	} else if result.Database.Tables > 0 {
@@ -541,7 +545,7 @@ func runBackupRestore(mgr *backup.Manager, cfg *config.Config) {
 	}
 
 	response := map[string]interface{}{
-		"success":       true,
+		"success":       result.ProgramsNotRunning == nil,
 		"message":       "Database restored successfully",
 		"backupFile":    item.File,
 		"fromVersion":   result.FromVersion,
@@ -560,8 +564,25 @@ func runBackupRestore(mgr *backup.Manager, cfg *config.Config) {
 	if result.FingerprintsRebuilt != nil {
 		response["fingerprintsRebuilt"] = result.FingerprintsRebuilt
 	}
+	if notRunning := result.ProgramsNotRunning; notRunning != nil {
+		response["message"] = "Database restored, but PayRam's programs are not all running"
+		response["programsNotRunning"] = notRunning.States
+		response["startCommand"] = notRunning.Command()
+	}
 	jsonOut, _ := json.MarshalIndent(response, "", "  ")
 	fmt.Println(string(jsonOut))
+	if result.ProgramsNotRunning != nil {
+		fmt.Fprintf(os.Stderr, "\nNEXT STEP: start them: %s\n", result.ProgramsNotRunning.Command())
+		os.Exit(1)
+	}
+}
+
+// restoredMessage is the history line for a restore that went through.
+func restoredMessage(result *backup.RestoreResult) string {
+	if result.ProgramsNotRunning != nil {
+		return "Database restored; PayRam's programs not all running: " + result.ProgramsNotRunning.Command()
+	}
+	return "Database restored"
 }
 
 // discoverPayramContainer names the PayRam container: the configured name,

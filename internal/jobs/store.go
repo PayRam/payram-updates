@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/payram/payram-updater/internal/atomicfile"
 )
 
 // Store handles persistence of jobs and logs. Its files are readable by root
@@ -207,39 +209,7 @@ func (s *Store) ensureJobDir() error {
 	return nil
 }
 
-// atomicWrite writes data to a file atomically using a temporary file and rename.
+// atomicWrite writes a job file (root only) so a crash never leaves half of it.
 func (s *Store) atomicWrite(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	tmpFile, err := os.CreateTemp(dir, ".status-*.tmp")
-	if err != nil {
-		return fmt.Errorf("failed to create temp file: %w", err)
-	}
-	tmpPath := tmpFile.Name()
-
-	// Clean up temp file on error
-	defer func() {
-		if tmpFile != nil {
-			tmpFile.Close()
-			os.Remove(tmpPath)
-		}
-	}()
-
-	if _, err := tmpFile.Write(data); err != nil {
-		return fmt.Errorf("failed to write temp file: %w", err)
-	}
-
-	if err := tmpFile.Sync(); err != nil {
-		return fmt.Errorf("failed to sync temp file: %w", err)
-	}
-
-	if err := tmpFile.Close(); err != nil {
-		return fmt.Errorf("failed to close temp file: %w", err)
-	}
-	tmpFile = nil // Prevent cleanup
-
-	if err := os.Rename(tmpPath, path); err != nil {
-		return fmt.Errorf("failed to rename temp file: %w", err)
-	}
-
-	return nil
+	return atomicfile.Write(path, data, 0o600)
 }

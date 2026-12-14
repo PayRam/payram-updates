@@ -5,19 +5,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"strings"
 	"time"
+
+	"github.com/payram/payram-updater/internal/fetch"
 )
 
 const maxResponseSize = 1 * 1024 * 1024 // 1MB
 
 var (
-	ErrNon200Status   = errors.New("non-200 HTTP status")
-	ErrResponseTooBig = errors.New("response exceeds 1MB limit")
+	ErrNon200Status   = fetch.ErrNon200Status
+	ErrResponseTooBig = fetch.ErrTooBig
 	ErrInvalidJSON    = errors.New("invalid JSON response")
 )
 
@@ -142,27 +143,10 @@ func (c *Client) fetchHTTP(ctx context.Context, url string) ([]byte, error) {
 		return nil, err
 	}
 
-	resp, err := c.httpClient.Do(req)
+	body, err := fetch.Get(c.httpClient, req, maxResponseSize)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch manifest: %w", err)
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%w: got %d", ErrNon200Status, resp.StatusCode)
-	}
-
-	// Limit response size to 1MB
-	limitedReader := io.LimitReader(resp.Body, maxResponseSize+1)
-	body, err := io.ReadAll(limitedReader)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read response: %w", err)
-	}
-
-	if len(body) > maxResponseSize {
-		return nil, ErrResponseTooBig
-	}
-
 	return body, nil
 }
 

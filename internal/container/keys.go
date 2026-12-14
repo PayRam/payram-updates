@@ -12,6 +12,32 @@ import (
 	"github.com/payram/payram-updater/internal/dockerexec"
 )
 
+// BundledDatabase reports whether host names the PostgreSQL inside the PayRam
+// container rather than an external database: trimmed and lowercased, it is
+// empty, localhost, 127.0.0.1 or ::1. It is the same rule as payram-core's
+// keyfiles.BundledDatabase, which decides whether PayRam 3.14+ owns the
+// database login (keys/db.password); the updater must agree with it, or it
+// asks for POSTGRES_* settings that a bundled database no longer has.
+func BundledDatabase(host string) bool {
+	switch strings.ToLower(strings.TrimSpace(host)) {
+	case "", "localhost", "127.0.0.1", "::1":
+		return true
+	}
+	return false
+}
+
+// DatabaseLoginAdvice says what to check when the updater cannot log in to
+// PayRam's database at host. For the bundled database the container's
+// POSTGRES_PASSWORD is not the fix on v3.14 and later: PayRam sets that login
+// itself (keys/db.password) and the updater logs in as the postgres user
+// inside the container. The POSTGRES_* advice is for external databases only.
+func DatabaseLoginAdvice(host, containerName string) string {
+	if BundledDatabase(host) {
+		return fmt.Sprintf("This is PayRam's bundled database. On v3.14 and later PayRam sets its login itself (keys/db.password) and the updater logs in as the postgres user inside the container, so the container's POSTGRES_PASSWORD is not the fix. Check that PayRam and its database are running (docker logs %s) and retry", containerName)
+	}
+	return "This is an external database: check that it is running and reachable from this server, and that the container's POSTGRES_* settings are right"
+}
+
 // From v3.14 PayRam keeps its install key (the AES key that seals hot-wallet
 // keys and API keys) in a file in a keys folder under its data directory,
 // not in the container's environment, where `docker inspect` and every
