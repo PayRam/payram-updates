@@ -57,7 +57,7 @@ type Config struct {
 	DebugVersionMode          bool   // When true, allows arbitrary version names and uses release list ordering
 	AutoUpdateEnabled         bool
 	AutoUpdateInterval        int // Hours
-	BackupTimeoutSeconds      int // Timeout for pre-upgrade backup operations (default 600s)
+	BackupTimeoutSeconds      int // How long a pre-upgrade backup may write nothing (default 600s)
 	HealthCheckTimeoutSeconds int // How long a new version gets to answer its health check (default 600s; it migrates first)
 	SupervisorExclude         []string
 	SupervisorInclude         []string
@@ -116,7 +116,7 @@ func Load() (*Config, error) {
 		DebugVersionMode:          getEnvString("DEBUG_VERSION_MODE", "") == "true",
 		AutoUpdateEnabled:         DefaultAutoUpdateEnabled,
 		AutoUpdateInterval:        DefaultAutoUpdateIntervalHours,
-		BackupTimeoutSeconds:      getEnvInt("BACKUP_TIMEOUT_SECONDS", 600),
+		BackupTimeoutSeconds:      getEnvPositiveInt("BACKUP_TIMEOUT_SECONDS", 600),
 		HealthCheckTimeoutSeconds: getEnvInt("HEALTH_CHECK_TIMEOUT_SECONDS", 600),
 		SupervisorExclude:         parseCSV(getEnvString("SUPERVISOR_EXCLUDE", "postgres,postgresql")),
 		SupervisorInclude:         parseCSV(os.Getenv("SUPERVISOR_INCLUDE")),
@@ -174,6 +174,14 @@ func getEnvInt(key string, defaultValue int) int {
 		return defaultValue
 	}
 	return value
+}
+
+// getEnvPositiveInt is getEnvInt for a setting where 0 or less makes no sense.
+func getEnvPositiveInt(key string, defaultValue int) int {
+	if value := getEnvInt(key, defaultValue); value > 0 {
+		return value
+	}
+	return defaultValue
 }
 
 func parseCSV(value string) []string {
