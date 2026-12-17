@@ -57,7 +57,7 @@ type Config struct {
 	DebugVersionMode          bool   // When true, allows arbitrary version names and uses release list ordering
 	AutoUpdateEnabled         bool
 	AutoUpdateInterval        int // Hours
-	BackupTimeoutSeconds      int // Timeout for pre-upgrade backup operations (default 600s)
+	BackupTimeoutSeconds      int // How long a pre-upgrade backup may write nothing (default 600s)
 	HealthCheckTimeoutSeconds int // How long a new version gets to answer its health check (default 600s; it migrates first)
 	SupervisorExclude         []string
 	SupervisorInclude         []string

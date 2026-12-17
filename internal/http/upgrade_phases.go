@@ -773,6 +773,9 @@ func (s *Server) backUpBeforeSwitch(ctx context.Context, job *jobs.Job, containe
 	if err != nil {
 		return err
 	}
+	if usedSupervisor {
+		defer s.containerBackupExec.DisconnectBlockers(ctx, containerName)()
+	}
 	// What the backup holds, for a failed switch to compare the database
 	// with. It is read before the dump: a payout PayRam might still send in
 	// between (when its programs could not be stopped) then shows as a

@@ -364,7 +364,7 @@ The service is configured via environment variables in `/etc/payram/updater.env`
 |---------|---------|-------------|
 | `BACKUP_DIR` | `/var/lib/payram/backups` | Backup storage directory |
 | `BACKUP_RETENTION` | `10` | Number of backups to keep |
-| `BACKUP_TIMEOUT_SECONDS` | `600` | Time limit for the pre-upgrade backup |
+| `BACKUP_TIMEOUT_SECONDS` | `600` | How long the pre-upgrade backup may go without writing anything before it is given up. The whole backup has no limit. With the built-in database, a connection that blocks it for over a minute is disconnected |
 
 The database credentials are read from the PayRam container, so no `PG_*` settings are needed.
 

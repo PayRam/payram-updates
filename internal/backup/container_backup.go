@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -33,9 +34,12 @@ const readinessTimeout = 2 * time.Minute
 // ContainerBackupExecutor handles pg_dump backups with container-sourced credentials.
 // It supports both local (inside container) and external database backups.
 type ContainerBackupExecutor struct {
-	DockerBin       string
-	PGDumpBin       string // Used for external DB backups
-	BackupDir       string
+	DockerBin string
+	PGDumpBin string // Used for external DB backups
+	BackupDir string
+	// BackupTimeout is how long a backup may go without writing anything
+	// before it is given up. It is not a limit on the whole backup: a large
+	// database takes as long as it needs.
 	BackupTimeout   time.Duration
 	Logger          Logger
 	DockerInspector *DockerInspector
@@ -182,9 +186,13 @@ func (e *ContainerBackupExecutor) ResolveDatabase(ctx context.Context, container
 // Database credentials are extracted from the running container's environment
 // variables (POSTGRES_HOST, POSTGRES_PORT, POSTGRES_DATABASE, POSTGRES_USERNAME,
 // POSTGRES_PASSWORD, POSTGRES_SSLMODE).
+//
+// The backup is given up when it writes nothing for BackupTimeout.
 func (e *ContainerBackupExecutor) ExecuteBackup(ctx context.Context, containerName string, meta BackupMeta) *BackupResult {
-	ctx, cancel := context.WithTimeout(ctx, e.BackupTimeout)
-	defer cancel()
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	idle := time.AfterFunc(e.BackupTimeout, func() { cancel(errBackupIdle) })
+	defer idle.Stop()
 
 	db, pgExec, dbConfig, failure := e.resolveDatabase(ctx, containerName)
 	if failure != nil {
@@ -204,12 +212,22 @@ func (e *ContainerBackupExecutor) ExecuteBackup(ctx context.Context, containerNa
 	}
 	e.Logger.Printf("Creating backup: %s", backupPath)
 
-	err := pgExec.Dump(ctx, db, backupPath, "dump")
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		os.Remove(backupPath)
-		return failedBackup(FailureBackupTimeout,
-			fmt.Sprintf("Backup timed out after %v. Raise BACKUP_TIMEOUT_SECONDS if the database is large, or check that it is not overloaded.", e.BackupTimeout), false)
+	var written atomic.Int64
+	lastLog := time.Now()
+	db.DumpProgress = func(bytes int64) {
+		idle.Reset(e.BackupTimeout)
+		written.Store(bytes)
+		if time.Since(lastLog) >= progressLogInterval {
+			lastLog = time.Now()
+			e.Logger.Printf("Backup running: %.0f MB written", float64(bytes)/(1024*1024))
+		}
 	}
+	err := pgExec.Dump(ctx, db, backupPath, "dump")
+	if errors.Is(context.Cause(ctx), errBackupIdle) {
+		os.Remove(backupPath)
+		return e.idleBackup(written.Load())
+	}
+	idle.Reset(e.BackupTimeout)
 	if err != nil {
 		code, retryable := classifyBackupError(err)
 		return failedBackup(code, fmt.Sprintf("pg_dump failed: %s", errorMessage(err)), retryable)
@@ -226,9 +244,8 @@ func (e *ContainerBackupExecutor) ExecuteBackup(ctx context.Context, containerNa
 	keys, err := e.keys().backUp(ctx, containerName, backupPath)
 	if err != nil && !errors.Is(err, ErrNoKeysFolder) {
 		os.Remove(backupPath)
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return failedBackup(FailureBackupTimeout,
-				fmt.Sprintf("Backup timed out after %v. Raise BACKUP_TIMEOUT_SECONDS if the database is large, or check that it is not overloaded.", e.BackupTimeout), false)
+		if errors.Is(context.Cause(ctx), errBackupIdle) {
+			return e.idleBackup(written.Load())
 		}
 		code, retryable := classifyBackupError(err)
 		return failedBackup(code, fmt.Sprintf("The keys folder could not be backed up: %s", errorMessage(err)), retryable)
@@ -247,6 +264,76 @@ func (e *ContainerBackupExecutor) ExecuteBackup(ctx context.Context, containerNa
 		result.KeysPath, result.KeysSize, result.KeysWarning = keys.Path, keys.Size, KeysBackupWarning
 	}
 	return result
+}
+
+// errBackupIdle ends a backup that has written nothing for BackupTimeout.
+var errBackupIdle = errors.New("the backup stopped making progress")
+
+// How often a running backup logs its size, how often it is checked for a session
+// that blocks it, and how long it waits for one before disconnecting it.
+var (
+	progressLogInterval  = 30 * time.Second
+	blockedCheckInterval = 10 * time.Second
+	blockedGrace         = time.Minute
+)
+
+func (e *ContainerBackupExecutor) idleBackup(written int64) *BackupResult {
+	return failedBackup(FailureBackupTimeout,
+		fmt.Sprintf("The backup wrote nothing for %v (%.0f MB were written before that). The database is not answering, something keeps one of its tables locked, or a disk is too slow.", e.BackupTimeout, float64(written)/(1024*1024)), false)
+}
+
+// DisconnectBlockers watches PayRam's bundled database until stop is called, and
+// disconnects every session that has kept the updater's pg_dump or psql waiting for
+// a lock for longer than blockedGrace. PostgreSQL rolls back what such a session had
+// not committed.
+//
+// Call it only while PayRam's programs are stopped: a session that holds a lock then
+// is a leftover. With PayRam running it could be a migration. A database outside the
+// container is left alone, since other programs may use it.
+func (e *ContainerBackupExecutor) DisconnectBlockers(ctx context.Context, containerName string) (stop func()) {
+	target, err := e.ResolveDatabase(ctx, containerName)
+	if err != nil || target.Context.Mode != dbexec.DBModeInContainer {
+		return func() {}
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	// The blockers are settled first (MATERIALIZED) and pg_terminate_backend is
+	// called on those rows only. As a WHERE condition it could be evaluated before
+	// the others, for every session of the database.
+	query := fmt.Sprintf(`WITH blocker AS MATERIALIZED (
+	SELECT DISTINCT unnest(pg_blocking_pids(waiting.pid)) AS pid FROM pg_stat_activity waiting
+	WHERE waiting.datname = current_database() AND waiting.application_name IN ('pg_dump', 'psql')
+	AND waiting.wait_event_type = 'Lock' AND now() - waiting.query_start > interval '%d milliseconds')
+SELECT 'pid ' || pid || ' (' || COALESCE(NULLIF(application_name, ''), 'unnamed') || ', ' || COALESCE(state, 'unknown') || ')'
+	|| CASE WHEN pg_terminate_backend(pid) THEN '' ELSE ', which PostgreSQL did not disconnect' END
+FROM blocker JOIN pg_stat_activity USING (pid)`, blockedGrace.Milliseconds())
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(blockedCheckInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+			queryCtx, cancelQuery := context.WithTimeout(ctx, blockedCheckInterval)
+			out, err := target.Executor.Query(queryCtx, target.Context, query)
+			cancelQuery()
+			switch {
+			case ctx.Err() != nil:
+				return
+			case err != nil:
+				e.Logger.Printf("Could not check for sessions that block the backup, or disconnect them: %s", errorMessage(err))
+			case strings.TrimSpace(out) != "":
+				e.Logger.Printf("Disconnecting what blocked the backup for over %v: %s", blockedGrace, strings.Join(strings.Fields(out), " "))
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
 }
 
 // keys copies PayRam's keys folder out of (and back into) the container.

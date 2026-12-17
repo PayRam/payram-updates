@@ -179,6 +179,76 @@ func TestExecuteBackup_TimeoutIsNotRetryable(t *testing.T) {
 	}
 }
 
+// slowRunner answers pg_dump with one chunk per interval: longer in total than
+// BackupTimeout, never silent for that long. Everything else goes to inner.
+type slowRunner struct {
+	inner    dbexec.Runner
+	chunks   int
+	interval time.Duration
+}
+
+func (r slowRunner) Run(ctx context.Context, cmd dbexec.Command, stdin io.Reader, stdout io.Writer) ([]byte, error) {
+	if stepOf(cmd) != "pg_dump" {
+		return r.inner.Run(ctx, cmd, stdin, stdout)
+	}
+	for i := 0; i < r.chunks; i++ {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(r.interval):
+		}
+		if _, err := stdout.Write([]byte("PGDMP chunk")); err != nil {
+			return nil, err
+		}
+	}
+	return nil, nil
+}
+
+// Reported 2026-12-17: a merchant's update failed because the whole backup had 10
+// minutes. A large database takes longer than that without anything being wrong.
+func TestExecuteBackup_ALongBackupThatKeepsWritingIsNotStopped(t *testing.T) {
+	runner := slowRunner{inner: &fakeRunner{}, chunks: 8, interval: 100 * time.Millisecond}
+	e := newTestContainerBackupExecutor(t, dockerAnswers("localhost", true, true), runner)
+	e.BackupTimeout = 400 * time.Millisecond
+
+	result := e.ExecuteBackup(context.Background(), "payram", BackupMeta{FromVersion: "1.7.0", TargetVersion: "1.8.0"})
+	if !result.Success {
+		t.Fatalf("a backup that kept writing was stopped: %s %s", result.FailureCode, result.ErrorMessage)
+	}
+}
+
+func TestDisconnectBlockers_OnlyTheBundledDatabase(t *testing.T) {
+	oldInterval := blockedCheckInterval
+	blockedCheckInterval = 10 * time.Millisecond
+	defer func() { blockedCheckInterval = oldInterval }()
+
+	for host, want := range map[string]bool{"localhost": true, "db.example.com": false} {
+		runner := &fakeRunner{}
+		e := newTestContainerBackupExecutor(t, dockerAnswers(host, true, true), runner)
+		stop := e.DisconnectBlockers(context.Background(), "payram")
+		time.Sleep(100 * time.Millisecond)
+		stop()
+		checks := func() (n int) {
+			runner.mu.Lock()
+			defer runner.mu.Unlock()
+			for _, c := range runner.calls {
+				if strings.Contains(strings.Join(c.Cmd.Args, " "), "pg_terminate_backend") {
+					n++
+				}
+			}
+			return n
+		}
+		during := checks()
+		if (during > 0) != want {
+			t.Errorf("%s: checked for blocking sessions %d times, want any: %v", host, during, want)
+		}
+		time.Sleep(50 * time.Millisecond)
+		if after := checks(); after != during {
+			t.Errorf("%s: the check went on after it was stopped", host)
+		}
+	}
+}
+
 func TestExecuteBackup_DaemonDownIsNotRetryable(t *testing.T) {
 	e := newTestContainerBackupExecutor(t, dockerAnswers("localhost", true, false), &fakeRunner{})
 	result := e.ExecuteBackup(context.Background(), "payram", BackupMeta{})

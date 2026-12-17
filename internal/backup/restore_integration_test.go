@@ -372,6 +372,43 @@ var pgMajor = regexp.MustCompile(`\) (\d+)`)
 // TestIntegration_RestoreExternalDatabaseWithHostTools runs the host-tools
 // path against a database reached over TCP, using a server whose major
 // version matches the host's pg_dump (skipped when no such image is local).
+// The session that blocks the backup is disconnected; every other one is left alone,
+// the backup itself included.
+func TestIntegration_BlockedBackupDisconnectsOnlyTheBlocker(t *testing.T) {
+	oldInterval, oldGrace := blockedCheckInterval, blockedGrace
+	blockedCheckInterval, blockedGrace = time.Second, 2*time.Second
+	defer func() { blockedCheckInterval, blockedGrace = oldInterval, oldGrace }()
+
+	container := startPostgres(t, itImage, false)
+	mgr, backups := newIntegrationManager(t, container)
+	waitForDatabase(t, mgr, container)
+	seedPaymentsDatabase(t, container)
+	session := func(name, sql string) {
+		dockerOut(t, "exec", "-d", "-e", "PGAPPNAME="+name, container, "psql", "-X", "-U", itUser, "-d", itDB, "-c", sql)
+	}
+	session("bystander", "BEGIN; SELECT count(*) FROM payments; SELECT pg_sleep(300)")
+	session("blocker", "BEGIN; LOCK TABLE migrations IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(300)")
+	connected := func() string {
+		return psqlIn(t, container, "SELECT coalesce(string_agg(application_name, ',' ORDER BY application_name), '') FROM pg_stat_activity WHERE application_name IN ('bystander', 'blocker')")
+	}
+	for i := 0; connected() != "blocker,bystander"; i++ {
+		if i > 50 {
+			t.Fatalf("sessions did not start: %q", connected())
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	stop := backups.DisconnectBlockers(context.Background(), container)
+	result := backups.ExecuteBackup(context.Background(), container, BackupMeta{FromVersion: "3.13.0", TargetVersion: "3.14.0"})
+	stop()
+	if !result.Success {
+		t.Fatalf("backup failed: %s %s", result.FailureCode, result.ErrorMessage)
+	}
+	if got := connected(); got != "bystander" {
+		t.Errorf("sessions left = %q, want only the bystander", got)
+	}
+}
+
 func TestIntegration_RestoreExternalDatabaseWithHostTools(t *testing.T) {
 	out, err := exec.Command("pg_dump", "--version").Output()
 	if err != nil {
