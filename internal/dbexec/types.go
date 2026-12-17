@@ -109,6 +109,9 @@ type DBContext struct {
 	// database, in either mode. Its programs are the database's writers.
 	// Empty when the credentials did not come from a running container.
 	AppContainer string
+	// DumpProgress, when set, is called each time a Dump writes to its file,
+	// with the bytes written so far.
+	DumpProgress func(written int64)
 }
 
 // DatabaseSummary describes what a database holds after a restore.

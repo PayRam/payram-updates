@@ -285,8 +285,16 @@ func dumpToFile(ctx context.Context, tc toolCommander, db DBContext, outFile, fo
 	// O_TRUNC keeps the mode of a file left by an older run; tighten it.
 	_ = f.Chmod(0600)
 
-	stderr, runErr := tc.runner().Run(ctx, cmd, nil, f)
+	var out io.Writer = f
+	if db.DumpProgress != nil {
+		out = &progressWriter{w: f, report: db.DumpProgress}
+	}
+	stderr, runErr := tc.runner().Run(ctx, cmd, nil, out)
 	syncErr := f.Sync()
+	if p, ok := out.(*progressWriter); ok {
+		// Flushing can take long on a slow disk; the check below starts fresh.
+		p.report(p.written)
+	}
 	closeErr := f.Close()
 
 	fail := func(e *DBError) error {
@@ -332,6 +340,20 @@ func dumpToFile(ctx context.Context, tc toolCommander, db DBContext, outFile, fo
 	}
 	tc.logger().Printf("Backup written and verified: %s (%d bytes)", absOut, info.Size())
 	return nil
+}
+
+// progressWriter passes writes on to w and reports the bytes written so far.
+type progressWriter struct {
+	w       io.Writer
+	report  func(written int64)
+	written int64
+}
+
+func (p *progressWriter) Write(b []byte) (int, error) {
+	n, err := p.w.Write(b)
+	p.written += int64(n)
+	p.report(p.written)
+	return n, err
 }
 
 // SyncDir flushes a directory entry (a rename) to disk. Filesystems that do

@@ -295,3 +295,34 @@ func itoa(n int) string {
 	b, _ := json.Marshal(n)
 	return string(b)
 }
+
+// Connections that block the backup may only be dropped when nothing of PayRam
+// can be using the database, a program supervisor is restarting included.
+func TestAllAppProgramsStopped(t *testing.T) {
+	const db = "postgres RUNNING pid 10, uptime 1:00:00\n"
+	cases := map[string]struct {
+		status string
+		want   bool
+	}{
+		"only the database runs":      {db + "payram-core STOPPED Dec 17\neth-listener EXITED Dec 17\nredis FATAL gave up", true},
+		"a program was kept running":  {db + "payram-core RUNNING pid 11, uptime 1:00:00\neth-listener STOPPED Dec 17", false},
+		"a crashed program restarts":  {db + "payram-core BACKOFF Exited too quickly\neth-listener STOPPED Dec 17", false},
+		"the answer is not a listing": {"unix:///var/run/supervisor.sock no such file", false},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			docker := filepath.Join(dir, "docker")
+			if err := os.WriteFile(docker, []byte("#!/bin/sh\ncat <<'EOF'\n"+tc.status+"\nEOF\nexit 3\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			s := newTestServer(t, "", "")
+			s.config.DockerBin = docker
+			s.config.SupervisorExclude = []string{"payram-core"}
+			s.jobStore = jobs.NewStore(dir)
+			if got := s.allAppProgramsStopped(context.Background(), "payram"); got != tc.want {
+				t.Errorf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

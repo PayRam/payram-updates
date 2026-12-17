@@ -95,6 +95,23 @@ func TestLoad_Defaults(t *testing.T) {
 	}
 }
 
+// 0 would end every backup the moment it starts.
+func TestLoad_BackupTimeoutIsNeverZeroOrLess(t *testing.T) {
+	os.Clearenv()
+	os.Setenv("POLICY_URL", "https://example.com/policy")
+	os.Setenv("RUNTIME_MANIFEST_URL", "https://example.com/manifest")
+	for value, want := range map[string]int{"0": 600, "-5": 600, "": 600, "1800": 1800} {
+		os.Setenv("BACKUP_TIMEOUT_SECONDS", value)
+		cfg, err := Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.BackupTimeoutSeconds != want {
+			t.Errorf("BACKUP_TIMEOUT_SECONDS=%q gives %d, want %d", value, cfg.BackupTimeoutSeconds, want)
+		}
+	}
+}
+
 func TestLoad_BackupDefaults(t *testing.T) {
 	os.Clearenv()
 	os.Setenv("POLICY_URL", "https://example.com/policy")
