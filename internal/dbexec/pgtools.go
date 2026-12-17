@@ -291,6 +291,10 @@ func dumpToFile(ctx context.Context, tc toolCommander, db DBContext, outFile, fo
 	}
 	stderr, runErr := tc.runner().Run(ctx, cmd, nil, out)
 	syncErr := f.Sync()
+	if p, ok := out.(*progressWriter); ok {
+		// Flushing can take long on a slow disk; the check below starts fresh.
+		p.report(p.written)
+	}
 	closeErr := f.Close()
 
 	fail := func(e *DBError) error {

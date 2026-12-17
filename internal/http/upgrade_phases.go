@@ -759,6 +759,23 @@ func (s *Server) listAppPrograms(ctx context.Context, containerName string, incl
 	return backup.AppPrograms(programs, include, s.config.SupervisorExclude, states...), nil
 }
 
+// allAppProgramsStopped reports whether nothing but the database runs, or is about
+// to, in containerName. quiesceForBackup alone does not say so: it leaves programs
+// that SUPERVISOR_INCLUDE or SUPERVISOR_EXCLUDE keep out, and one that supervisor is
+// restarting after a crash (BACKOFF), which may be in the middle of a migration.
+func (s *Server) allAppProgramsStopped(ctx context.Context, containerName string) bool {
+	status, err := s.supervisorctlStatus(ctx, containerName)
+	if err != nil {
+		return false
+	}
+	programs, parsed := backup.ParseSupervisorStatus(status)
+	active := backup.AppPrograms(programs, nil, nil, "RUNNING", "STARTING", "BACKOFF", "STOPPING", "UNKNOWN")
+	if len(active) > 0 {
+		s.jobStore.AppendLog(fmt.Sprintf("Still running during the backup, so connections that block it are left alone: %s", strings.Join(active, ", ")))
+	}
+	return parsed && len(active) == 0
+}
+
 // backUpBeforeSwitch takes the pre-update backup with PayRam's programs
 // stopped. On failure the caller's restore starts the programs again.
 func (s *Server) backUpBeforeSwitch(ctx context.Context, job *jobs.Job, containerName, imageTag string) error {
@@ -773,7 +790,7 @@ func (s *Server) backUpBeforeSwitch(ctx context.Context, job *jobs.Job, containe
 	if err != nil {
 		return err
 	}
-	if usedSupervisor {
+	if usedSupervisor && s.allAppProgramsStopped(ctx, containerName) {
 		defer s.containerBackupExec.DisconnectBlockers(ctx, containerName)()
 	}
 	// What the backup holds, for a failed switch to compare the database

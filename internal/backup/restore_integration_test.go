@@ -409,6 +409,31 @@ func TestIntegration_BlockedBackupDisconnectsOnlyTheBlocker(t *testing.T) {
 	}
 }
 
+// A backup that is given up must not leave a pg_dump behind that keeps its locks;
+// somebody else's older pg_dump is left alone.
+func TestIntegration_AGivenUpBackupLeavesNoLocks(t *testing.T) {
+	container := startPostgres(t, itImage, false)
+	mgr, backups := newIntegrationManager(t, container)
+	waitForDatabase(t, mgr, container)
+	seedPaymentsDatabase(t, container)
+	session := func(name, sql string) {
+		dockerOut(t, "exec", "-d", "-e", "PGAPPNAME="+name, container, "psql", "-X", "-U", itUser, "-d", itDB, "-c", sql)
+	}
+	session("pg_dump", "SELECT pg_sleep(300)")
+	session("blocker", "BEGIN; LOCK TABLE migrations IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(300)")
+	time.Sleep(2 * time.Second)
+
+	backups.BackupTimeout = 4 * time.Second
+	result := backups.ExecuteBackup(context.Background(), container, BackupMeta{FromVersion: "3.13.0", TargetVersion: "3.14.0"})
+	if result.Success || result.FailureCode != FailureBackupTimeout {
+		t.Fatalf("got success=%v code=%s", result.Success, result.FailureCode)
+	}
+	time.Sleep(500 * time.Millisecond)
+	if got := psqlIn(t, container, "SELECT count(*) || ' ' || coalesce(bool_and(query LIKE '%pg_sleep%'), false) FROM pg_stat_activity WHERE application_name = 'pg_dump'"); got != "1 true" {
+		t.Errorf("pg_dump sessions left = %q, want only the older one", got)
+	}
+}
+
 func TestIntegration_RestoreExternalDatabaseWithHostTools(t *testing.T) {
 	out, err := exec.Command("pg_dump", "--version").Output()
 	if err != nil {

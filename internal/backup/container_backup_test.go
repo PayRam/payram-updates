@@ -217,6 +217,30 @@ func TestExecuteBackup_ALongBackupThatKeepsWritingIsNotStopped(t *testing.T) {
 	}
 }
 
+// lateRunner finishes pg_dump just after the backup was given up.
+type lateRunner struct{ inner dbexec.Runner }
+
+func (r lateRunner) Run(ctx context.Context, cmd dbexec.Command, stdin io.Reader, stdout io.Writer) ([]byte, error) {
+	if stepOf(cmd) == "pg_dump" {
+		<-ctx.Done()
+		stdout.Write([]byte("PGDMP"))
+		return nil, nil
+	}
+	return r.inner.Run(ctx, cmd, stdin, stdout)
+}
+
+func TestExecuteBackup_AFinishedBackupIsKeptEvenAtTheLimit(t *testing.T) {
+	e := newTestContainerBackupExecutor(t, dockerAnswers("localhost", true, true), lateRunner{inner: &fakeRunner{}})
+	e.BackupTimeout = 100 * time.Millisecond
+	result := e.ExecuteBackup(context.Background(), "payram", BackupMeta{})
+	if !result.Success {
+		t.Fatalf("a finished, verified backup was thrown away: %s %s", result.FailureCode, result.ErrorMessage)
+	}
+	if _, err := os.Stat(result.Path); err != nil {
+		t.Error(err)
+	}
+}
+
 func TestDisconnectBlockers_OnlyTheBundledDatabase(t *testing.T) {
 	oldInterval := blockedCheckInterval
 	blockedCheckInterval = 10 * time.Millisecond
