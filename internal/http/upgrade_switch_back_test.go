@@ -24,35 +24,89 @@ import (
 // switchover package's own fake lives in its internal tests, which another
 // package cannot import.)
 type switchDocker struct {
-	mu         sync.Mutex
-	containers map[string]*dockerContainer
+	mu          sync.Mutex
+	containers  map[string]*dockerContainer
+	calls       []string        // "start payram", "restart payram", ...
+	failStart   map[string]bool // containers whose start fails
+	failRestart bool            // every restart fails
 }
 
 type dockerContainer struct {
 	image   string
 	status  string // created, running, exited
 	restart string
+	// locked models core's rollback marker: `payram prepare-rollback` writes
+	// it, and the container then exits at once on every start and restart
+	// until `payram cancel-rollback` removes it. A new container has none.
+	locked bool
 }
 
-func (d *switchDocker) RunWithEnv(context.Context, []string, []string) error {
-	return errors.New("not used")
+func (d *switchDocker) RunWithEnv(_ context.Context, args []string, _ []string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(args) < 3 || args[0] != "create" {
+		return errors.New("not used")
+	}
+	d.calls = append(d.calls, "create "+args[2])
+	if _, taken := d.containers[args[2]]; taken {
+		return fmt.Errorf("name %s in use", args[2])
+	}
+	d.containers[args[2]] = &dockerContainer{image: args[len(args)-1], status: "created", restart: "no"}
+	return nil
 }
 func (d *switchDocker) ConnectNetwork(context.Context, string, string) error { return nil }
 
 func (d *switchDocker) Start(_ context.Context, name string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.calls = append(d.calls, "start "+name)
+	c, ok := d.containers[name]
+	if !ok {
+		return fmt.Errorf("No such container: %s", name)
+	}
+	if d.failStart[name] {
+		return errors.New("injected start failure")
+	}
+	c.status = "running"
+	if c.locked {
+		c.status = "exited"
+	}
+	return nil
+}
+
+func (d *switchDocker) Restart(_ context.Context, name string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.calls = append(d.calls, "restart "+name)
+	if d.failRestart {
+		return errors.New("injected restart failure")
+	}
 	c, ok := d.containers[name]
 	if !ok {
 		return fmt.Errorf("No such container: %s", name)
 	}
 	c.status = "running"
+	if c.locked {
+		c.status = "exited"
+	}
 	return nil
+}
+
+func (d *switchDocker) did(call string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, c := range d.calls {
+		if c == call {
+			return true
+		}
+	}
+	return false
 }
 
 func (d *switchDocker) Stop(_ context.Context, name string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.calls = append(d.calls, "stop "+name)
 	if c, ok := d.containers[name]; ok && c.status == "running" {
 		c.status = "exited"
 	}
@@ -118,6 +172,7 @@ func (switchPrograms) Stop(context.Context, string, []string) error  { return ni
 func (switchPrograms) Start(context.Context, string, []string) error { return nil }
 
 type switchBackDatabase struct {
+	external   bool // the database is not inside PayRam's container
 	mu         sync.Mutex
 	now        *jobs.DatabaseState
 	readErr    error
@@ -125,7 +180,9 @@ type switchBackDatabase struct {
 	restores   int
 }
 
-func (f *switchBackDatabase) IsBundled(context.Context, string) (bool, error) { return true, nil }
+func (f *switchBackDatabase) IsBundled(context.Context, string) (bool, error) {
+	return !f.external, nil
+}
 func (f *switchBackDatabase) ReadState(context.Context, string) (*jobs.DatabaseState, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -169,6 +226,9 @@ func failedUpdateServer(t *testing.T, db *switchBackDatabase, newStatus string) 
 		jobStore:     jobs.NewStore(t.TempDir()),
 		switchTiming: switchover.Timing{HealthTimeout: 2 * time.Second, StableFor: -1, PollInterval: 10 * time.Millisecond},
 		questionWait: 2 * time.Second,
+		// The fake containers have no labels: versions come from their image
+		// tags. Never the real Docker, where a container may be named payram.
+		versionLabel: func(context.Context, string) (string, error) { return "", errors.New("no labels in this test") },
 		switchWiring: func(sw *switchover.Switch) {
 			sw.Docker = docker
 			sw.Programs = switchPrograms{}

@@ -9,13 +9,15 @@ scenario, the one promise an update makes to a merchant:
 > its own; the database's marker row is intact.
 
 and, over the whole run, that no docker command the updater ran carried the
-AES key or the database password (anyone on the server can read a command
-line while it runs).
+AES key, the install key or the database password (anyone on the server can
+read a command line while it runs), and that the database was reached as the
+`postgres` user over the local socket.
 
 ```bash
 test/e2e/run.sh                      # every scenario, in order (about an hour)
 test/e2e/run.sh happy_upgrade        # one or more scenarios by name
 E2E_OLD=3.9.0 E2E_NEW=3.10.0 test/e2e/run.sh
+E2E_KEYS_VERSION=3.14.0 E2E_KEYS_NEXT=3.14.1 test/e2e/run.sh keys_in_file
 ```
 
 Needs Docker, Go, curl, python3, lsof, openssl and about 8 GB of disk. It works on
@@ -44,6 +46,12 @@ update flow (`internal/switchover`, `internal/http/upgrade_*.go`) changes.
 | `https_only_install` | fresh old, HTTPS (443) only | update to `E2E_NEW` | the updater finds PayRam on HTTPS and checks it over TLS; `READY` |
 | `money_moved_not_restored` | fresh old | update to a build that migrates, then never answers; a sweep is started meanwhile | `UPGRADE_MONEY_MOVED_NOT_RESTORED`: not restored, not switched back; the new version runs as it was, the old one stays stopped |
 | `auto_remove_refused` | fresh old, started with `--rm` (as the DigitalOcean unit does) | update to `E2E_NEW` | `CONTAINER_NOT_REPLACEABLE`; the container is not touched and keeps running |
+| `keys_in_file` | fresh `E2E_KEYS_VERSION` (v3.14 or later; skipped without it) | `backup create`, delete the key, `backup restore --mode db-only`; then, with `E2E_KEYS_NEXT`, update to it | install-key marker present and no `AES_KEY` in the environment; the keys are a separate `.keys.tar` next to the dump, mode 600, not in the dump; restore puts them back; the updated container has no `AES_KEY` and the same key |
+
+`keys_in_file` needs a release image that keeps its keys in files; none was
+published when it was written, so it has not been run yet. Run it before the
+v3.14 updater ships. Going back below v3.14 (`prepare-rollback`) is covered by
+unit tests only, for the same reason.
 
 ## How it stays out of the way
 

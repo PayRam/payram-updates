@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/payram/payram-updater/internal/container"
 	"github.com/payram/payram-updater/internal/dbexec"
 )
 
@@ -40,6 +41,9 @@ type ContainerBackupExecutor struct {
 	DockerInspector *DockerInspector
 	// Runner runs pg_dump, pg_restore and psql; nil means dbexec.OSRunner.
 	Runner dbexec.Runner
+	// ContainerExec runs tar and test in the PayRam container for the keys
+	// folder; nil means the updater's docker-exec runner (dockerexec.Runner).
+	ContainerExec ContainerExecer
 }
 
 // NewContainerBackupExecutor creates a new ContainerBackupExecutor.
@@ -76,6 +80,13 @@ type BackupResult struct {
 	// retrying them only keeps PayRam stopped longer.
 	Retryable bool
 	DBConfig  *ContainerDBConfig // For metadata purposes
+	// KeysPath is the archive of PayRam's keys folder written next to the
+	// dump (KeysArchivePath), "" when the container has no keys folder
+	// (v3.12 and older). KeysWarning is the text the dashboard's backup card
+	// shows for it.
+	KeysPath    string
+	KeysSize    int64
+	KeysWarning string
 }
 
 func failedBackup(code, message string, retryable bool) *BackupResult {
@@ -111,8 +122,12 @@ func (e *ContainerBackupExecutor) resolveDatabase(ctx context.Context, container
 	e.Logger.Printf("Extracting database configuration from container...")
 	dbConfig, err := e.DockerInspector.GetDBConfig(ctx, containerName)
 	if err != nil {
+		advice := "Check its POSTGRES_* environment variables."
+		if dbConfig != nil && container.BundledDatabase(dbConfig.Host) {
+			advice = "It uses PayRam's bundled database, which the updater finds through the container's POSTGRES_HOST, POSTGRES_DATABASE and POSTGRES_USERNAME (no password is needed on v3.14 and later: PayRam sets that login itself). The installer sets them: re-run it with --update to recreate the container."
+		}
 		return dbexec.DBContext{}, nil, nil, failedBackup(FailureInvalidDBConfig,
-			fmt.Sprintf("Failed to get database config from container %s: %v. Check its POSTGRES_* environment variables.", containerName, err), false)
+			fmt.Sprintf("Failed to get database config from container %s: %v. %s", containerName, err, advice), false)
 	}
 	e.Logger.Printf("Database config: host=%s, port=%s, database=%s, user=%s",
 		dbConfig.Host, dbConfig.Port, dbConfig.Database, dbConfig.Username)
@@ -130,7 +145,7 @@ func (e *ContainerBackupExecutor) resolveDatabase(ctx context.Context, container
 		},
 		AppContainer: containerName,
 	}
-	if dbConfig.IsLocalDB() {
+	if container.BundledDatabase(dbConfig.Host) {
 		db.Mode = dbexec.DBModeInContainer
 		db.ContainerName = containerName
 		docker := dbexec.NewDockerPGExecutor(e.runner(), e.Logger)
@@ -205,15 +220,42 @@ func (e *ContainerBackupExecutor) ExecuteBackup(ctx context.Context, containerNa
 		return failedBackup(FailureBackupFailed, fmt.Sprintf("Backup file not created: %v", err), false)
 	}
 
+	// The keys folder is a second file, never part of the dump. A backup of a
+	// database whose sealed secrets cannot be opened is not a backup, so a
+	// failed keys archive fails the whole backup and removes the dump.
+	keys, err := e.keys().backUp(ctx, containerName, backupPath)
+	if err != nil && !errors.Is(err, ErrNoKeysFolder) {
+		os.Remove(backupPath)
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return failedBackup(FailureBackupTimeout,
+				fmt.Sprintf("Backup timed out after %v. Raise BACKUP_TIMEOUT_SECONDS if the database is large, or check that it is not overloaded.", e.BackupTimeout), false)
+		}
+		code, retryable := classifyBackupError(err)
+		return failedBackup(code, fmt.Sprintf("The keys folder could not be backed up: %s", errorMessage(err)), retryable)
+	}
+
 	e.Logger.Printf("Backup completed successfully: %s (%.2f MB)", filename, float64(fileInfo.Size())/(1024*1024))
 
-	return &BackupResult{
+	result := &BackupResult{
 		Success:  true,
 		Path:     backupPath,
 		Filename: filename,
 		Size:     fileInfo.Size(),
 		DBConfig: dbConfig,
 	}
+	if keys != nil {
+		result.KeysPath, result.KeysSize, result.KeysWarning = keys.Path, keys.Size, KeysBackupWarning
+	}
+	return result
+}
+
+// keys copies PayRam's keys folder out of (and back into) the container.
+func (e *ContainerBackupExecutor) keys() keysArchiver {
+	exec := e.ContainerExec
+	if exec == nil {
+		exec = defaultContainerExec(e.DockerBin, e.Logger)
+	}
+	return keysArchiver{exec: exec, inspector: e.DockerInspector, logger: e.Logger}
 }
 
 // CheckBackupReady confirms, before anything is stopped, that a backup of
@@ -244,8 +286,8 @@ func (e *ContainerBackupExecutor) CheckBackupReady(ctx context.Context, containe
 	}
 
 	if err := pgExec.Ping(ctx, db); err != nil {
-		return fmt.Errorf("the database did not answer SELECT 1 as user %s: %s. Check that it is running and that the container's POSTGRES_* settings are right",
-			db.Creds.Username, errorMessage(err))
+		return fmt.Errorf("the database did not answer SELECT 1 as user %s: %s. %s",
+			db.Creds.Username, errorMessage(err), container.DatabaseLoginAdvice(db.Creds.Host, containerName))
 	}
 
 	if err := checkDirWritable(e.BackupDir); err != nil {

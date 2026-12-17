@@ -1,6 +1,7 @@
 package container
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
@@ -65,6 +66,59 @@ func PublishesDatabasePort(state *RuntimeState) bool {
 	return false
 }
 
+const (
+	// APIListenEnv is the setting that says which address PayRam's API binds
+	// to inside the container: v3.14 and later default to loopback, releases
+	// before bind every interface.
+	APIListenEnv = "PAYRAM_API_LISTEN"
+	// apiContainerPort is the API's own port inside the container.
+	apiContainerPort = "8080"
+	// APIListenCarryNote is the line a job logs when the update carried the
+	// open API port over.
+	APIListenCarryNote = "Port 8080 stays open as before; to close it, drop the 8080 mapping or set " + APIListenEnv + "=127.0.0.1"
+)
+
+// PublishesAPIPort reports whether a container publishes the API's own port
+// (8080) on the host, on any host port or address.
+func PublishesAPIPort(state *RuntimeState) bool {
+	if state == nil || state.NetworkMode == "host" {
+		return false
+	}
+	for _, port := range state.Ports {
+		if port.ContainerPort == apiContainerPort && port.HostPort != "" && (port.Protocol == "" || port.Protocol == "tcp") {
+			return true
+		}
+	}
+	return false
+}
+
+// shouldCarryAPIListen is the one rule for keeping a published API port open
+// across the move to v3.14 (the installer follows the same rule): carry
+// PAYRAM_API_LISTEN=0.0.0.0 if and only if the running container is a known
+// release below 3.14 (image label, else tag), the new image is a known release
+// of 3.14 or later (its tag: it is not pulled yet, so it has no label to
+// read), the running container publishes 8080, and PAYRAM_API_LISTEN is not set
+// to a non-empty value (an empty one counts as unset). A container already on
+// 3.14 or later is never changed: its owner may have closed the port. A
+// running version that cannot be told is not judged to be below 3.14.
+func shouldCarryAPIListen(state *RuntimeState, targetTag string) bool {
+	if below, known := BelowKeysInFileVersion(ReleaseVersion(state.Labels, state.ImageTag)); !known || !below {
+		return false
+	}
+	if below, known := BelowKeysInFileVersion(targetTag); !known || below {
+		return false
+	}
+	if !PublishesAPIPort(state) {
+		return false
+	}
+	for _, pair := range state.Env {
+		if key, value, _ := strings.Cut(pair, "="); key == APIListenEnv && value != "" {
+			return false
+		}
+	}
+	return true
+}
+
 // DockerRunBuilder constructs docker run arguments from runtime state and manifest.
 type DockerRunBuilder struct {
 	logger Logger
@@ -94,6 +148,9 @@ type ContainerSpec struct {
 	// ExtraNetworks are attached after creation (docker create attaches one).
 	ExtraNetworks []string
 	Image         string
+	// CarriedAPIListen says the build added PAYRAM_API_LISTEN=0.0.0.0 so the
+	// published API port keeps working on v3.14 or later (see APIListenCarryNote).
+	CarriedAPIListen bool
 }
 
 // CreateArgs returns `docker create --name <name> ...` arguments, so the new
@@ -232,6 +289,7 @@ func (b *DockerRunBuilder) BuildContainerSpec(
 	for _, env := range runtimeState.ImageEnv {
 		imageDefaults[env] = true
 	}
+	carriedAPIListen := shouldCarryAPIListen(runtimeState, newImageTag)
 	var env []string
 	for _, pair := range reconciled.Env {
 		if imageDefaults[pair] {
@@ -239,6 +297,16 @@ func (b *DockerRunBuilder) BuildContainerSpec(
 		}
 		key, _, hasValue := strings.Cut(pair, "=")
 		if !hasValue || key == "" {
+			continue
+		}
+		if carriedAPIListen && key == APIListenEnv {
+			continue // an empty value counts as unset: the carried one replaces it
+		}
+		if key == InstallKeyEnv && runtimeState.InstallKeyInFile {
+			// The running container keeps the key in a file on a mount the
+			// new container gets too. Leaving it out keeps it out of the
+			// new container's `docker inspect` and process environments.
+			b.logger.Printf("Not passing %s to the new container: it reads the install key from %s", InstallKeyEnv, InstallKeyPath(runtimeState.Env))
 			continue
 		}
 		if dockerCommandReads(key) {
@@ -249,6 +317,11 @@ func (b *DockerRunBuilder) BuildContainerSpec(
 		}
 		args = append(args, "-e", key)
 		env = append(env, pair)
+	}
+	if carriedAPIListen {
+		args = append(args, "-e", APIListenEnv)
+		env = append(env, APIListenEnv+"=0.0.0.0")
+		b.logger.Printf("%s", APIListenCarryNote)
 	}
 	b.logger.Printf("Environment variables: %d passed (%d from runtime, %d added from manifest, %d left to the new image's defaults)",
 		len(env), len(runtimeState.Env), reconciled.AddedEnvs, len(reconciled.Env)-len(env))
@@ -284,7 +357,7 @@ func (b *DockerRunBuilder) BuildContainerSpec(
 	args = append(args, newImage)
 	b.logger.Printf("Image: %s (UPGRADED from %s)", newImage, runtimeState.Image)
 
-	return &ContainerSpec{Options: args, Env: env, RestartPolicy: restartPolicy, ExtraNetworks: extraNetworks, Image: newImage}, nil
+	return &ContainerSpec{Options: args, Env: env, RestartPolicy: restartPolicy, ExtraNetworks: extraNetworks, Image: newImage, CarriedAPIListen: carriedAPIListen}, nil
 }
 
 // dockerCommandReads reports whether the docker command itself reads an
@@ -342,4 +415,18 @@ func FormatRestartPolicy(policy RestartPolicy) string {
 		return fmt.Sprintf("on-failure:%d", policy.MaximumRetryCount)
 	}
 	return policy.Name
+}
+
+// SameSpec reads a container's settings and builds the settings of a new
+// container made from the same image, ports, mounts, environment and
+// networks (what `docker create` needs to make an identical one). It is how
+// a container that cannot be started again, because `payram prepare-rollback`
+// locked it, is replaced by one that can. Nothing about the container changes.
+func (i *Inspector) SameSpec(ctx context.Context, name string) (*ContainerSpec, error) {
+	state, err := i.ExtractRuntimeState(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	repo, tag := SplitImage(state.Image)
+	return NewDockerRunBuilder(i.logger).BuildContainerSpec(state, &manifest.Manifest{Image: manifest.Image{Repo: repo}}, tag)
 }

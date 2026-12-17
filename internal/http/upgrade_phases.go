@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -88,6 +89,8 @@ func (s *Server) runUpgrade(ctx context.Context, job *jobs.Job, plan *UpgradePla
 	if !ok {
 		return
 	}
+	// The release this update started from (job.FromVersion moves with each hop).
+	startedFrom := container.ReleaseVersion(current.Labels, current.ImageTag, job.FromVersion)
 
 	if isDryRun {
 		s.executeDryRun(job, imageRepo, tag, containerName, spec)
@@ -120,7 +123,7 @@ func (s *Server) runUpgrade(ctx context.Context, job *jobs.Job, plan *UpgradePla
 		}
 	}
 
-	s.finalizeUpgrade(ctx, job, imageRepo, tag)
+	s.finalizeUpgrade(ctx, job, imageRepo, tag, startedFrom)
 }
 
 // prepareHop reads the running container and builds the next version's
@@ -146,6 +149,15 @@ func (s *Server) prepareHop(ctx context.Context, job *jobs.Job, containerName st
 
 	tag := s.applyArchSuffix(job, runtimeState.ImageTag, baseVersionTag(baseTag), archSupport)
 
+	// A running container that keeps its install key in a file does not get
+	// the key in the new container's environment, provided the target is a
+	// release that reads it from there; one that does not (v3.12 and older,
+	// or a target older than v3.14) keeps today's behaviour so it still starts.
+	inspector.CheckInstallKeyInFile(ctx, runtimeState, tag)
+	if runtimeState.InstallKeyInFile {
+		s.jobStore.AppendLog("The install key stays in PayRam's keys folder; it is not copied into the new container's environment")
+	}
+
 	builder := container.NewDockerRunBuilder(logger.StdLogger())
 	spec, err := builder.BuildContainerSpec(runtimeState, manifestData, tag)
 	if err != nil {
@@ -153,6 +165,9 @@ func (s *Server) prepareHop(ctx context.Context, job *jobs.Job, containerName st
 		return nil, nil, "", false
 	}
 	s.jobStore.AppendLog("New container settings built (same ports, mounts, settings and networks)")
+	if spec.CarriedAPIListen {
+		s.jobStore.AppendLog(container.APIListenCarryNote)
+	}
 	return runtimeState, spec, tag, true
 }
 
@@ -263,6 +278,9 @@ func (s *Server) putPayramBack(ctx context.Context, sw *switchover.Switch, job *
 			neverStarted = notStarted
 		}
 		restored := job.DatabaseCheck == jobs.DatabaseCheckRestored
+		if changed && !s.prepareOlderVersion(ctx, sw, job, causeCode, reason) {
+			return
+		}
 		s.setProgress(job, jobs.JobStateVerifying, fmt.Sprintf("Putting PayRam %s back", from))
 		if err := sw.Restore(ctx, job); err != nil {
 			if restored {
@@ -370,6 +388,10 @@ func (s *Server) newSwitch() *switchover.Switch {
 		Timing:   s.switchTiming,
 		Programs: supervisorPrograms{s: s},
 		Database: switchDatabase{containers: s.containerBackupExec, restorer: s.backupManager},
+		Exec:     s.dockerRunner,
+		RecreateSpec: func(ctx context.Context, name string) (*container.ContainerSpec, error) {
+			return container.NewInspector(s.config.DockerBin, logger.StdLogger()).SameSpec(ctx, name)
+		},
 	}
 	if s.switchWiring != nil {
 		s.switchWiring(sw)
@@ -815,7 +837,7 @@ func (s *Server) takePreUpgradeBackup(ctx context.Context, job *jobs.Job, contai
 			s.jobStore.AppendLog(fmt.Sprintf("Backup created successfully: %s (%.2f MB)", backupResult.Filename, float64(backupResult.Size)/(1024*1024)))
 			if backupResult.DBConfig != nil {
 				dbType := "external"
-				if backupResult.DBConfig.IsLocalDB() {
+				if container.BundledDatabase(backupResult.DBConfig.Host) {
 					dbType = "local (in-container)"
 				}
 				s.jobStore.AppendLog(fmt.Sprintf("Database: %s@%s:%s (%s)", backupResult.DBConfig.Database, backupResult.DBConfig.Host, backupResult.DBConfig.Port, dbType))
@@ -826,6 +848,11 @@ func (s *Server) takePreUpgradeBackup(ctx context.Context, job *jobs.Job, contai
 				"targetVersion": imageTag,
 				"backupPath":    backupResult.Path,
 				"sizeBytes":     fmt.Sprintf("%d", backupResult.Size),
+			}
+			if backupResult.KeysPath != "" {
+				job.BackupKeysPath, job.BackupKeysWarning = backupResult.KeysPath, backupResult.KeysWarning
+				backupData["keysPath"] = backupResult.KeysPath
+				s.jobStore.AppendLog(fmt.Sprintf("Keys archive created: %s (a separate file, kept next to the database backup). %s", filepath.Base(backupResult.KeysPath), backupResult.KeysWarning))
 			}
 			if backupResult.DBConfig != nil {
 				backupData["dbHost"] = backupResult.DBConfig.Host
@@ -942,13 +969,37 @@ func splitPortMapping(mapping string) (hostIP, hostPort, proto string) {
 	return hostIP, "", proto
 }
 
+// upgradeCompletedMessage is the message of a finished update: the fixed words,
+// then one line about the keys folder when it is true. v3.12 has no keys
+// folder, so the update that reaches v3.14 from it has no archive to name; its
+// later backups will. An update taken from v3.14 on names the archive it made.
+func upgradeCompletedMessage(startedFrom, target string, keysArchived bool) string {
+	switch {
+	case keysArchived:
+		return jobs.UpgradeCompletedMessage + ". The keys folder is in the backup."
+	case reachesKeysInFile(startedFrom, target):
+		return jobs.UpgradeCompletedMessage + ". From now on the backup includes the keys folder."
+	}
+	return jobs.UpgradeCompletedMessage
+}
+
+// reachesKeysInFile reports whether an update goes from a known release below
+// v3.14 to a known v3.14 or later (arm64 tags read as their release).
+func reachesKeysInFile(from, target string) bool {
+	fromBelow, fromKnown := container.BelowKeysInFileVersion(baseVersionTag(from))
+	targetBelow, targetKnown := container.BelowKeysInFileVersion(baseVersionTag(target))
+	return fromKnown && fromBelow && targetKnown && !targetBelow
+}
+
 // finalizeUpgrade marks the job complete and prunes old images, keeping the
 // one a manual rollback would need.
-func (s *Server) finalizeUpgrade(ctx context.Context, job *jobs.Job, imageRepo, imageTag string) {
+// startedFrom is the release the update began on ("" when it is not known, as
+// after the updater restarted mid-update).
+func (s *Server) finalizeUpgrade(ctx context.Context, job *jobs.Job, imageRepo, imageTag, startedFrom string) {
 	job.State = jobs.JobStateReady
 	job.FailureCode = ""
 	job.CauseCode = ""
-	job.Message = "Upgrade completed successfully"
+	job.Message = upgradeCompletedMessage(startedFrom, imageTag, job.BackupKeysPath != "")
 	job.UpdatedAt = time.Now().UTC()
 	if err := s.jobStore.Save(job); err != nil {
 		logger.Error("Server", "finalizeUpgrade", err)

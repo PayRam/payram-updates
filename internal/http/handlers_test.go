@@ -23,7 +23,7 @@ func TestHandleHealth(t *testing.T) {
 			name:           "GET request returns ok",
 			method:         http.MethodGet,
 			wantStatusCode: http.StatusOK,
-			wantResponse:   &HealthResponse{Status: "ok"},
+			wantResponse:   &HealthResponse{Status: "ok", Version: "v0.4.0"},
 		},
 		{
 			name:           "POST request returns method not allowed",
@@ -44,7 +44,7 @@ func TestHandleHealth(t *testing.T) {
 			req := httptest.NewRequest(tt.method, "/health", nil)
 			w := httptest.NewRecorder()
 
-			handler := HandleHealth()
+			handler := HandleHealth("v0.4.0")
 			handler(w, req)
 
 			resp := w.Result()
@@ -60,8 +60,8 @@ func TestHandleHealth(t *testing.T) {
 					t.Fatalf("failed to decode response: %v", err)
 				}
 
-				if got.Status != tt.wantResponse.Status {
-					t.Errorf("expected status %q, got %q", tt.wantResponse.Status, got.Status)
+				if got != *tt.wantResponse {
+					t.Errorf("expected %+v, got %+v", *tt.wantResponse, got)
 				}
 
 				contentType := resp.Header.Get("Content-Type")

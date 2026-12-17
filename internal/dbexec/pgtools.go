@@ -51,6 +51,24 @@ CREATE SCHEMA public;
 GRANT USAGE ON SCHEMA public TO PUBLIC;
 `
 
+// restorePreambleFor is restorePreamble for the login the restore runs with.
+// A peer login is the postgres superuser, whose tables would belong to
+// postgres and be out of PayRam's reach: the transaction therefore runs as
+// the database's own user (SET LOCAL ROLE), so every table, sequence and
+// schema is created with the owner PayRam expects, exactly as when the
+// restore connects as that user.
+func restorePreambleFor(db DBContext) string {
+	if db.Access != AccessPeer || db.Creds.Username == "" || db.Creds.Username == peerUser {
+		return restorePreamble
+	}
+	return strings.Replace(restorePreamble, "BEGIN;\n", "BEGIN;\nSET LOCAL ROLE "+quoteIdentifier(db.Creds.Username)+";\n", 1)
+}
+
+// quoteIdentifier quotes a PostgreSQL identifier.
+func quoteIdentifier(name string) string {
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
+}
+
 // restoreEpilogue is sent only after the whole backup was streamed without
 // an error. The check inside the transaction refuses a backup that restored
 // nothing, and COMMIT is the only commit in the stream: if the stream stops
@@ -181,7 +199,12 @@ func TruncateOutput(out []byte) string {
 }
 
 // connArgs are the connection flags shared by psql, pg_dump and pg_isready.
+// A peer login names no host (the local socket) and no user (the operating
+// system user is the database user).
 func connArgs(db DBContext) []string {
+	if db.Access == AccessPeer {
+		return []string{"-p", db.Creds.Port, "-d", db.Creds.Database}
+	}
 	return []string{
 		"-h", db.Creds.Host,
 		"-p", db.Creds.Port,
@@ -303,7 +326,7 @@ func dumpToFile(ctx context.Context, tc toolCommander, db DBContext, outFile, fo
 	if err := os.Rename(partial, absOut); err != nil {
 		return fail(&DBError{Code: ErrCodeBackupFailed, Message: "could not move the finished backup into place", Err: err})
 	}
-	if err := syncDir(filepath.Dir(absOut)); err != nil {
+	if err := SyncDir(filepath.Dir(absOut)); err != nil {
 		os.Remove(absOut)
 		return &DBError{Code: ErrCodeBackupFailed, Message: "could not write the backup directory to disk", Err: err}
 	}
@@ -311,9 +334,9 @@ func dumpToFile(ctx context.Context, tc toolCommander, db DBContext, outFile, fo
 	return nil
 }
 
-// syncDir flushes a directory entry (a rename) to disk. Filesystems that do
+// SyncDir flushes a directory entry (a rename) to disk. Filesystems that do
 // not support syncing a directory are accepted as they are.
-func syncDir(dir string) error {
+func SyncDir(dir string) error {
 	d, err := os.Open(dir)
 	if err != nil {
 		return err
@@ -549,6 +572,10 @@ func restoreFromFile(ctx context.Context, tc toolCommander, db DBContext, inFile
 	case streamErr != nil && !psqlDiedFirst && !interrupted:
 		// The backup itself could not be streamed to the end; psql got end of
 		// input inside the open transaction and nothing was committed.
+		var refused *guardError
+		if errors.As(streamErr, &refused) {
+			return unchanged("The backup was not restored, and nothing was changed: "+refused.Error(), streamErr)
+		}
 		return unchanged("The backup could not be read to the end: "+messageOf(streamErr), streamErr)
 	}
 
@@ -570,19 +597,30 @@ func restoreFromFile(ctx context.Context, tc toolCommander, db DBContext, inFile
 // written only after the backup was streamed completely; commitSent says
 // whether it was.
 func writeRestoreStream(ctx context.Context, tc toolCommander, db DBContext, src *os.File, format string, w io.Writer) (commitSent bool, err error) {
-	if _, err := io.WriteString(w, restorePreamble); err != nil {
+	if _, err := io.WriteString(w, restorePreambleFor(db)); err != nil {
 		return false, err
+	}
+	// The backup's SQL reaches psql through the guard when psql is the
+	// postgres superuser (see restoreGuard).
+	body := w
+	var guard *restoreGuard
+	if db.Access == AccessPeer {
+		guard = newRestoreGuard(w)
+		body = guard
 	}
 	switch format {
 	case "sql":
-		if _, err := io.Copy(w, src); err != nil {
-			return false, err
+		if _, err := io.Copy(body, src); err != nil {
+			return false, guardOr(guard, err)
 		}
 	case "dump":
 		// pg_restore turns the archive into SQL text; it never connects.
 		cmd := tc.toolCommand(db, "pg_restore", true, "--no-owner", "--no-privileges", "-f", "-")
 		logCommand(tc.logger(), cmd)
-		stderr, err := tc.runner().Run(ctx, cmd, src, w)
+		stderr, err := tc.runner().Run(ctx, cmd, src, body)
+		if guard != nil && guard.err != nil {
+			return false, guard.err
+		}
 		if err != nil {
 			return false, &DBError{
 				Code:    failureCode(err, stderr, ErrCodeBackupDamaged),
@@ -591,10 +629,23 @@ func writeRestoreStream(ctx context.Context, tc toolCommander, db DBContext, src
 			}
 		}
 	}
+	if guard != nil {
+		if err := guard.Close(); err != nil {
+			return false, err
+		}
+	}
 	if _, err := io.WriteString(w, restoreEpilogue); err != nil {
 		return true, err
 	}
 	return true, nil
+}
+
+// guardOr is the guard's refusal when it caused err, else err.
+func guardOr(guard *restoreGuard, err error) error {
+	if guard != nil && guard.err != nil {
+		return guard.err
+	}
+	return err
 }
 
 // messageOf is an error's text without a DBError code prefix.

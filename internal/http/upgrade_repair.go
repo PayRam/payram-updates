@@ -97,7 +97,7 @@ func (s *Server) repairInterruptedUpgrade(ctx context.Context) {
 				s.jobStore.AppendLog(fmt.Sprintf("%s is up and healthy; finishing the update", target))
 				sw.Finish(work, job)
 				repo, tag := container.SplitImage(state.Image)
-				s.finalizeUpgrade(work, job, repo, tag)
+				s.finalizeUpgrade(work, job, repo, tag, "")
 				return
 			}
 		}

@@ -41,6 +41,7 @@
 #   PAYRAM_UPDATER_CHECKSUM_URL - Override checksum URL for the binary (default: ${DOWNLOAD_URL}.sha256)
 #   PAYRAM_UPDATER_SHA256      - Provide checksum directly (skips checksum download)
 #   FORCE_REINSTALL           - Skip all prompts and reinstall the binary (default: false)
+#   ALLOW_DOWNGRADE           - Allow installing a release older than the installed one (default: false)
 #   QUIET                     - Suppress progress output; errors are still printed (default: false)
 #   ENABLE_SERVICE            - Enable and (re)start the service after install (default: true)
 #   SETUP_BUSY_WAIT_SECONDS   - How long to wait for an update in progress (default: 1800)
@@ -85,6 +86,7 @@ fi
 
 # Force reinstall mode (set FORCE_REINSTALL=true to skip prompts)
 FORCE_REINSTALL="${FORCE_REINSTALL:-false}"
+ALLOW_DOWNGRADE="${ALLOW_DOWNGRADE:-false}"
 QUIET="${QUIET:-false}"
 ENABLE_SERVICE="${ENABLE_SERVICE:-true}"
 
@@ -803,6 +805,38 @@ stage_and_test_binary() {
   log "New binary runs on this server (version: ${NEW_VERSION})"
 }
 
+# version_is_older A B: release A sorts before release B (sort -V; a leading
+# "v" is ignored). Equal versions are not older.
+version_is_older() {
+  local a="${1#v}" b="${2#v}"
+  [[ "$a" != "$b" && "$(printf '%s\n%s\n' "$a" "$b" | sort -V | head -n 1)" == "$a" ]]
+}
+
+# The staged binary must be the release that was asked for, and not older
+# than the installed one unless ALLOW_DOWNGRADE=true. An old binary served
+# under a newer tag is refused here, before anything changes. Releases from
+# before the version command, and "latest" (GitHub's API was unreachable, so
+# no tag is known), are not compared.
+check_new_version() {
+  if [[ "$NEW_VERSION" == *"(no version command)" ]]; then
+    return 0
+  fi
+  if [[ "$VERSION" != "latest" && "$NEW_VERSION" != "$VERSION" ]]; then
+    log_error "The downloaded updater says it is ${NEW_VERSION}, not ${VERSION} as requested."
+    log_error "Nothing was changed; the current updater keeps running."
+    exit 1
+  fi
+  if [[ "$CURRENT_VERSION" =~ ^v[0-9] ]] && version_is_older "$NEW_VERSION" "$CURRENT_VERSION"; then
+    if [[ "$ALLOW_DOWNGRADE" == "true" ]]; then
+      log "ALLOW_DOWNGRADE=true: installing ${NEW_VERSION}, older than the installed ${CURRENT_VERSION}"
+      return 0
+    fi
+    log_error "${NEW_VERSION} is older than the updater installed here (${CURRENT_VERSION})."
+    log_error "Nothing was changed. To install an older release on purpose, run again with ALLOW_DOWNGRADE=true."
+    exit 1
+  fi
+}
+
 # Put back the binary this run replaced. Returns 1 when there is none.
 restore_previous_binary() {
   if [[ "$BINARY_REPLACED" != "true" || "$PREVIOUS_SAVED" != "true" ]] || ! $SUDO test -f "$PREVIOUS_BIN"; then
@@ -1149,6 +1183,7 @@ main() {
       log "Non-interactive mode - overriding existing binary"
     fi
   fi
+  check_new_version
 
   # Nothing is changed while an update is running: it waits, or gives up.
   UPDATER_HTTP_PORT="$(effective_updater_port)"

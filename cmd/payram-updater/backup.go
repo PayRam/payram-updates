@@ -11,6 +11,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -20,6 +21,7 @@ import (
 	"github.com/payram/payram-updater/internal/backup"
 	"github.com/payram/payram-updater/internal/config"
 	"github.com/payram/payram-updater/internal/container"
+	"github.com/payram/payram-updater/internal/dbexec"
 	"github.com/payram/payram-updater/internal/history"
 	"github.com/payram/payram-updater/internal/jobs"
 )
@@ -128,6 +130,10 @@ func runBackupCreate(mgr *backup.Manager, cfg *config.Config) {
 			"sizeBytes":     fmt.Sprintf("%d", info.Size),
 		},
 	})
+
+	if info.KeysFile != "" {
+		fmt.Fprintf(os.Stderr, "\nKeys archive: %s\n%s\n", info.KeysFile, info.KeysWarning)
+	}
 
 	// Prune old backups (never the recovery point of a failed update)
 	pruned, _ := mgr.PruneBackups(mgr.Config.Retention)
@@ -319,7 +325,10 @@ func printRestoreSummary(out io.Writer, item backup.BackupListItem, now time.Tim
 		fmt.Fprintf(out, "Versions:    not recorded (from %q to %q)\n", item.FromVersion, item.ToVersion)
 	}
 	fmt.Fprintf(out, "\nWARNING: every payment, deposit and payout recorded after this backup was taken\n")
-	fmt.Fprintf(out, "will be removed from the database.\n")
+	fmt.Fprintf(out, "will be removed from the database. A payout sent since then can be sent a second time.\n")
+	if item.KeysFile != "" {
+		fmt.Fprintf(out, "\nThe keys folder saved with this backup (%s) is restored too. %s\n", filepath.Base(item.KeysFile), backup.PayoutLedgerNote)
+	}
 }
 
 func runBackupRestore(mgr *backup.Manager, cfg *config.Config) {
@@ -436,7 +445,11 @@ func runBackupRestore(mgr *backup.Manager, cfg *config.Config) {
 		if revertErr := rollback.Revert(ctx); revertErr != nil {
 			fail(fmt.Errorf("%v\nDatabase NOT restored, and PayRam could not be switched back to the newer version: %v", cause, revertErr))
 		}
-		fail(fmt.Errorf("%v\nDatabase NOT restored; PayRam was switched back to the version it ran before this restore and is running", cause))
+		back := "PayRam was switched back to the version it ran before this restore and is running"
+		if undone := rollback.sw.Undone(); undone != nil {
+			back += ". " + undone.Message
+		}
+		fail(fmt.Errorf("%v\nDatabase NOT restored; %s", cause, back))
 	}
 	if fullRecovery {
 		// The safety backup comes first: once the container is rolled back the
@@ -473,6 +486,12 @@ func runBackupRestore(mgr *backup.Manager, cfg *config.Config) {
 		if safetyBackupPath != "" {
 			err = fmt.Errorf("%w\nThe database as it was before this attempt is saved in %s", err, safetyBackupPath)
 		}
+		var restoreErr *dbexec.RestoreError
+		if rollback != nil && errors.As(err, &restoreErr) && !restoreErr.Unchanged {
+			// The database was replaced (or may have been), so the newer
+			// version, whose database it no longer is, must not be started again.
+			fail(fmt.Errorf("%w\nPayRam was rolled back to %s and left as it is; do not start the newer version on this database", err, item.FromVersion))
+		}
 		if rollback != nil {
 			// The restore is all-or-nothing: the database is unchanged.
 			revertRollback(err)
@@ -489,7 +508,7 @@ func runBackupRestore(mgr *backup.Manager, cfg *config.Config) {
 	_ = historyStore.Append(history.Event{
 		Type:    "restore",
 		Status:  "succeeded",
-		Message: "Database restored",
+		Message: restoredMessage(result),
 		Data: map[string]string{
 			"backupFile":   item.File,
 			"fromVersion":  result.FromVersion,
@@ -499,7 +518,11 @@ func runBackupRestore(mgr *backup.Manager, cfg *config.Config) {
 		},
 	})
 
-	fmt.Fprintln(os.Stderr, "\nDatabase restored successfully.")
+	if result.ProgramsNotRunning != nil {
+		fmt.Fprintln(os.Stderr, "\nThe database was restored, but PayRam is not running properly yet.")
+	} else {
+		fmt.Fprintln(os.Stderr, "\nDatabase restored successfully.")
+	}
 	if result.Database.HasMigrations {
 		fmt.Fprintf(os.Stderr, "It now holds %d tables and %d applied migrations.\n", result.Database.Tables, result.Database.MigrationRows)
 	} else if result.Database.Tables > 0 {
@@ -511,12 +534,18 @@ func runBackupRestore(mgr *backup.Manager, cfg *config.Config) {
 	if safetyBackupPath != "" {
 		fmt.Fprintf(os.Stderr, "To undo this restore: payram-updater backup restore --file %s --mode db-only\n", safetyBackupPath)
 	}
+	if rebuilt := result.FingerprintsRebuilt; rebuilt != nil && rebuilt.OK {
+		fmt.Fprintf(os.Stderr, "\nThe restored data was saved before v3.14, so PayRam's fingerprints were rebuilt for you (payram fingerprints rebuild said ok): %s\n", strings.SplitN(rebuilt.Output, "\n", 2)[0])
+	}
+	if result.FingerprintsRebuild != "" {
+		fmt.Fprintf(os.Stderr, "\nNEXT STEP: %s\n", result.FingerprintsRebuild)
+	}
 	for _, warning := range result.Warnings {
 		fmt.Fprintf(os.Stderr, "WARNING: %s\n", warning)
 	}
 
 	response := map[string]interface{}{
-		"success":       true,
+		"success":       result.ProgramsNotRunning == nil,
 		"message":       "Database restored successfully",
 		"backupFile":    item.File,
 		"fromVersion":   result.FromVersion,
@@ -529,8 +558,31 @@ func runBackupRestore(mgr *backup.Manager, cfg *config.Config) {
 	if len(result.Warnings) > 0 {
 		response["warnings"] = result.Warnings
 	}
+	if result.FingerprintsRebuild != "" {
+		response["fingerprintsRebuild"] = result.FingerprintsRebuild
+	}
+	if result.FingerprintsRebuilt != nil {
+		response["fingerprintsRebuilt"] = result.FingerprintsRebuilt
+	}
+	if notRunning := result.ProgramsNotRunning; notRunning != nil {
+		response["message"] = "Database restored, but PayRam's programs are not all running"
+		response["programsNotRunning"] = notRunning.States
+		response["startCommand"] = notRunning.Command()
+	}
 	jsonOut, _ := json.MarshalIndent(response, "", "  ")
 	fmt.Println(string(jsonOut))
+	if result.ProgramsNotRunning != nil {
+		fmt.Fprintf(os.Stderr, "\nNEXT STEP: start them: %s\n", result.ProgramsNotRunning.Command())
+		os.Exit(1)
+	}
+}
+
+// restoredMessage is the history line for a restore that went through.
+func restoredMessage(result *backup.RestoreResult) string {
+	if result.ProgramsNotRunning != nil {
+		return "Database restored; PayRam's programs not all running: " + result.ProgramsNotRunning.Command()
+	}
+	return "Database restored"
 }
 
 // discoverPayramContainer names the PayRam container: the configured name,
@@ -554,5 +606,5 @@ func isSuccessfulUpgradeJob(job *jobs.Job) bool {
 	if job == nil {
 		return false
 	}
-	return job.State == jobs.JobStateReady && strings.TrimSpace(job.Message) == "Upgrade completed successfully"
+	return job.State == jobs.JobStateReady && strings.HasPrefix(strings.TrimSpace(job.Message), jobs.UpgradeCompletedMessage)
 }

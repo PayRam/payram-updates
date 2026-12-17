@@ -33,6 +33,7 @@ type Docker interface {
 	RunWithEnv(ctx context.Context, args []string, env []string) error
 	Start(ctx context.Context, name string) error
 	Stop(ctx context.Context, name string) error
+	Restart(ctx context.Context, name string) error
 	Remove(ctx context.Context, name string) error
 	Rename(ctx context.Context, from, to string) error
 	UpdateRestartPolicy(ctx context.Context, name, policy string) error
@@ -66,6 +67,9 @@ type Timing struct {
 	// MaxRestarts is how many times the container may restart while
 	// starting before it is judged broken.
 	MaxRestarts int
+	// ReadyTimeout is how long a container started only to run a command in
+	// it (StartForPrepare) gets for its database to accept connections.
+	ReadyTimeout time.Duration
 }
 
 // DefaultTiming is used for every zero field of Switch.Timing.
@@ -74,6 +78,7 @@ var DefaultTiming = Timing{
 	StableFor:     30 * time.Second,
 	PollInterval:  2 * time.Second,
 	MaxRestarts:   3,
+	ReadyTimeout:  3 * time.Minute,
 }
 
 // Programs runs PayRam's own programs (everything supervisord runs except
@@ -104,7 +109,30 @@ type Switch struct {
 	// Database reaches PayRam's database for CheckDatabase and
 	// RestoreDatabase. Nil: the database cannot be checked.
 	Database Database
+	// Exec runs `payram prepare-rollback` in the container that is replaced
+	// by an older release (PrepareRollback). Nil: it cannot be run, and a
+	// rollback past v3.14 is refused.
+	Exec Executor
+
+	// RecreateSpec reads the settings of a container (its image, ports,
+	// mounts, environment, networks, restart policy) so that a new one can
+	// be made in its place: the way a container locked by
+	// `payram prepare-rollback` is put back to work when it cannot be
+	// unlocked or is stopped (UndoPrepare). Nil: it cannot be recreated.
+	RecreateSpec func(ctx context.Context, container string) (*container.ContainerSpec, error)
+
+	// preparedName is the name of the container `payram prepare-rollback`
+	// ran in and may have changed, or "": it is locked (see PrepareRollback).
+	// It follows the container through the renames of a switch.
+	preparedName string
+	// undone is what UndoPrepare last did, for the message of a caller that
+	// reached it through Restore.
+	undone *UndoResult
 }
+
+// Undone says what Restore (or UndoPrepare) did with a container that
+// `payram prepare-rollback` had locked: nil when none was.
+func (w *Switch) Undone() *UndoResult { return w.undone }
 
 // StepError is a failed switch step. Code is the step's failure code
 // (DOCKER_CREATE_FAILED, DOCKER_ERROR, HEALTHCHECK_FAILED, ...). Changed says
@@ -144,6 +172,9 @@ func (w *Switch) timing() Timing {
 	if t.MaxRestarts <= 0 {
 		t.MaxRestarts = DefaultTiming.MaxRestarts
 	}
+	if t.ReadyTimeout <= 0 {
+		t.ReadyTimeout = DefaultTiming.ReadyTimeout
+	}
 	return t
 }
 
@@ -168,7 +199,7 @@ func (w *Switch) save(job *jobs.Job) error {
 // not running is removed (all PayRam data lives in volumes, not containers).
 // A leftover that is running is unexpected; the update is refused.
 func (w *Switch) ClearLeftovers(ctx context.Context, name string) error {
-	for _, leftover := range []string{NextName(name), FailedName(name), PreviousName(name)} {
+	for _, leftover := range []string{NextName(name), FailedName(name), PreparedName(name), PreviousName(name)} {
 		state, err := w.Docker.State(ctx, leftover)
 		if err != nil {
 			return &StepError{Code: "DOCKER_ERROR", Message: fmt.Sprintf("Could not check container %s: %v", leftover, err)}
@@ -258,6 +289,9 @@ func (w *Switch) Cutover(ctx context.Context, job *jobs.Job, currentImage, curre
 	// From here PayRam is down until the new or the old container runs.
 	if err := w.Docker.Rename(ctx, name, previous); err != nil {
 		return &StepError{Code: "DOCKER_ERROR", Message: fmt.Sprintf("Could not set the old container aside: %s", shortError(err)), Changed: true}
+	}
+	if w.preparedName == name {
+		w.preparedName = previous
 	}
 	job.SwitchStage = jobs.SwitchStageSwitched
 	if err := w.save(job); err != nil {
@@ -455,8 +489,16 @@ func (w *Switch) Restore(ctx context.Context, job *jobs.Job) error {
 		return fmt.Errorf("could not read container %s: %w", name, err)
 	}
 
+	// The container that goes back may be one `payram prepare-rollback` ran
+	// in: it is locked, exits at once when started, and is put back to work
+	// by UndoPrepare instead of being started. It is known from this switch
+	// (preparedName) or, for an updater that restarted and knows nothing of
+	// it, from the job: a switch below v3.14 from a container that ran
+	// v3.14 or later is only ever made after a successful prepare.
 	startedFresh := false
+	recreated := false
 	if prevState.Exists {
+		lockedBack := w.preparedName == previous || w.switchedBelowKeysInFile(job)
 		if current.Exists {
 			if err := w.StopFailedVersion(ctx, name); err != nil {
 				return err
@@ -466,21 +508,44 @@ func (w *Switch) Restore(ctx context.Context, job *jobs.Job) error {
 			if err := w.Docker.Rename(ctx, name, failed); err != nil {
 				return fmt.Errorf("could not move the new container aside: %w", err)
 			}
+			if w.preparedName == name {
+				w.preparedName = failed
+			}
 		}
-		if err := w.Docker.Rename(ctx, previous, name); err != nil {
-			return fmt.Errorf("could not give the old container its name back: %w", err)
+		if lockedBack {
+			result := w.recreatePrepared(ctx, previous, name, job.PreviousRestartPolicy)
+			w.logf("%s", result.Message)
+			if result.Outcome != PreparedRecreated {
+				return errors.New(result.Message)
+			}
+			recreated = true
+		} else {
+			if err := w.Docker.Rename(ctx, previous, name); err != nil {
+				return fmt.Errorf("could not give the old container its name back: %w", err)
+			}
+			w.logf("Old container is %s again", name)
+			startedFresh = true
 		}
-		w.logf("Old container is %s again", name)
-		startedFresh = true
 	} else if !current.Exists {
 		return fmt.Errorf("neither %s nor %s exists; the previous PayRam container is missing", name, previous)
 	} else if !current.Running {
 		startedFresh = true
 	}
 
+	// The container that holds the name was prepared and has not been
+	// switched away from: it is put back to work, not started.
+	if !recreated && w.preparedName == name {
+		result := w.UndoPrepare(ctx, name, job.PreviousRestartPolicy)
+		w.logf("%s", result.Message)
+		if result.Outcome == PreparedStopped {
+			return errors.New(result.Message)
+		}
+		recreated = true
+	}
+
 	// The restart policy is put back before the start, and retried after
 	// it: failing to restore it must not keep PayRam down.
-	policyRestored := job.PreviousRestartPolicy == ""
+	policyRestored := recreated || job.PreviousRestartPolicy == ""
 	if !policyRestored {
 		policyRestored = w.Docker.UpdateRestartPolicy(ctx, name, job.PreviousRestartPolicy) == nil
 	}
@@ -492,7 +557,9 @@ func (w *Switch) Restore(ctx context.Context, job *jobs.Job) error {
 			w.logf("Warning: PayRam runs, but its restart policy could not be set back to %s (%s). Set it with `docker update --restart %s %s`, or it will not start by itself after a reboot.", job.PreviousRestartPolicy, shortError(err), job.PreviousRestartPolicy, name)
 		}
 	}()
-	if startedFresh {
+	if recreated {
+		// Started (or restarted) and made fit by UndoPrepare.
+	} else if startedFresh {
 		w.logf("Starting %s", name)
 		if err := w.Docker.Start(ctx, name); err != nil {
 			return fmt.Errorf("could not start %s: %w", name, err)
@@ -511,6 +578,14 @@ func (w *Switch) Restore(ctx context.Context, job *jobs.Job) error {
 	}
 	w.removeQuietly(ctx, NextName(name))
 	return nil
+}
+
+// switchedBelowKeysInFile says the container a switch goes back to ran v3.14
+// or later and the switch was to an older release: such a switch is only made
+// after `payram prepare-rollback` ran in that container, so it is locked.
+func (w *Switch) switchedBelowKeysInFile(job *jobs.Job) bool {
+	_, backTag := container.SplitImage(job.PreviousImage)
+	return container.RollsBackPastKeysInFile(container.ReleaseVersion(nil, backTag, job.FromVersion), job.ResolvedTarget)
 }
 
 // StopFailedVersion stops the new version's container (named name, after a

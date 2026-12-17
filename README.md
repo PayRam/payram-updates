@@ -20,7 +20,16 @@ payram-updater status
 
 ### Upgrading the updater
 
-Run the same command again. It is safe to re-run at any time:
+From v0.4.0, the updater can install its newest release itself: the **Update** button on the dashboard's updater warning, or
+
+```bash
+sudo payram-updater self-update          # install the newest release and wait for it
+payram-updater self-update --check       # only show the installed and the newest release
+```
+
+It installs the release the update policy names (`updater_latest`), and only when that release is signed with PayRam's release key (see [Signed releases](#signed-releases)). It runs that release's own `setup_payram_updater.sh`, pinned to the release's tag and binary checksum, so everything below applies to it too. It is refused while a PayRam update runs, and no PayRam update starts while it runs.
+
+Or run the install command again. It is safe to re-run at any time:
 
 - **Your settings are kept.** Settings already in `/etc/payram/updater.env` are never changed or removed. Settings the file does not have yet are added with their defaults, after a copy of the file is saved to `/etc/payram/installer-backups/`. If you pass a value (for example `UPDATER_PORT=3000`) that the file already sets differently, the installer says so and keeps the file's value; edit the file to change it.
 - **The service definition is refreshed.** `/etc/systemd/system/payram-updater.service` is rewritten on every run (the old one is saved to `/etc/payram/installer-backups/` when it differs). Put local changes in a drop-in instead: `sudo systemctl edit payram-updater`.
@@ -41,6 +50,7 @@ curl -fsSL https://raw.githubusercontent.com/PayRam/payram-updates/main/setup_pa
 | `PAYRAM_UPDATER_SHA256` | the release's `.sha256` file | Expected SHA-256 of the binary, given out of band |
 | `ENABLE_SERVICE` | `true` | `false` installs without enabling or restarting the service |
 | `FORCE_REINSTALL` | `false` | Skip the prompts (the env file is still kept and merged, never regenerated) |
+| `ALLOW_DOWNGRADE` | `false` | Install a release older than the installed one (refused otherwise, as is a binary whose `version` is not the requested tag) |
 | `QUIET` | `false` | No progress output (errors are still printed) |
 | `UPDATER_PORT`, `POLICY_URL`, `RUNTIME_MANIFEST_URL`, `EXECUTION_MODE`, ... | see [Configuration](#configuration) | Written to a new env file, or added when the file does not have them |
 
@@ -85,8 +95,9 @@ curl http://127.0.0.1:2567/health
 
 Returns:
 ```json
-{"status":"ok"}
+{"status":"ok","version":"v0.4.0"}
 ```
+(Updaters before v0.4.0 return no `version`.)
 
 ### View upgrade logs
 ```bash
@@ -268,6 +279,7 @@ deposit and payout recorded after the backup was taken.
 | `UPGRADE_ROLLED_BACK_RESTORED` | Yes, on the version it had before. The new version failed after migrating the database and had moved no money, so the updater restored the pre-update backup and switched back. | Nothing to restore. Check that recent deposits show up again over the next minutes; send the updater logs to PayRam support, then retry later. |
 | `UPGRADE_MONEY_MOVED_NOT_RESTORED` | On the new version, which failed its checks. It migrated the database and moved money, so the updater did not restore or switch back. | Do not restore the backup or start `<name>-previous`. Contact PayRam support. |
 | `UPGRADE_DATABASE_UNCHECKED` | On the new version (maybe stopped). The database could not be read to check it, so the updater did not restore or switch back. | Do not restore the backup or start `<name>-previous`. Contact PayRam support. |
+| `ROLLBACK_PREPARE_REFUSED` | No: the older version was not started. The new version (v3.14 or later) failed its checks, and going back to an older release first needs `payram prepare-rollback` (secrets back in the older format, the database login the older version expects). It was refused, failed or could not run. The job's message says which of four things became of the new version's container: unchanged and running; unchanged and stopped, as it was; changed by the step, which locks the container (it exits at once on every start until `payram cancel-rollback`), so the updater removed the lock and restarted it, or recreated it from the same image and settings (the locked one is kept, stopped, as `<name>-prepared`), and it runs again; or stopped, because neither worked (the message gives the commands to recreate it). | Do not start `<name>-previous` or `<name>-prepared`, and do not restore a backup: the older version could not open its secrets, and a restore can send a payout twice. Contact PayRam support. |
 | `UPGRADE_RESTORE_FAILED` | Maybe not. The backup had to be restored before switching back, and the restore failed. | Contact PayRam support; the message says whether the database is unchanged. |
 | `UPGRADE_RESTORE_DECLINED` | No: you answered "no" to the restore, so both versions are stopped. | Follow the playbook and contact PayRam support. |
 | `ROLLBACK_FAILED` | Maybe not. The new version failed and switching back failed too. | Follow the playbook: it shows how to start `<name>-previous`, the version that ran before. Do not restore a backup unless support asks. |
@@ -323,6 +335,10 @@ payram-updater backup restore --file /path/to/backup.dump
 
 ⚠️ **Warning**: Restore replaces all current database data with the backup contents. You'll be prompted for confirmation unless you use `--yes`.
 
+PayRam's programs are stopped while the database is replaced, then started again: Redis first, then the rest. Every one must be RUNNING within 30 seconds. If one is not, the restore says which ones and gives the exact `docker exec <container> supervisorctl start …` command, reports `"success": false` and exits 1. The database is restored either way: PayRam's `/health` can say ok while its workers are down.
+
+The restore runs the backup's SQL as the database superuser, so it accepts only what pg_dump writes for PayRam's schema: tables, sequences, indexes, constraints, comments, row data, and PayRam's own function and trigger (v3.14 keeps Smart Bridge quote notes append-only), matched as whole statements. A backup with anything else, including a changed function body, is refused before anything is changed.
+
 ## Configuration
 
 The service is configured via environment variables in `/etc/payram/updater.env`. The installer writes it on a new install and only adds missing settings afterwards. See `packaging/examples/updater.env.example` for a complete, commented template.
@@ -359,6 +375,7 @@ The database credentials are read from the PayRam container, so no `PG_*` settin
 | `DEBUG_VERSION_MODE` | `false` | Allow arbitrary version strings (testing) |
 | `IMAGE_REPO_OVERRIDE` | (none) | Override image repository for testing |
 | `TARGET_CONTAINER_NAME` | (auto-detect) | Override target container name |
+| `SELF_UPDATE_RELEASE_URL` | GitHub releases | Where `self-update` downloads releases (`<url>/<tag>/<asset>`), for testing; the release must still be signed with the built-in key |
 
 To reconfigure, edit the file and restart the service. Check `payram-updater status` first: restart only when no update is in progress.
 ```bash
@@ -393,8 +410,27 @@ Other Docker containers are blocked. The API is primarily used by the PayRam das
 **Health check**
 ```bash
 curl http://127.0.0.1:2567/health
-# Returns: {"status":"ok"}
+# Returns: {"status":"ok","version":"v0.4.0"}
 ```
+
+**Updater version and self-update** (v0.4.0 and later)
+```bash
+curl http://127.0.0.1:2567/updater/status
+# {"version":"v0.4.0","latest":"v0.5.0","updateAvailable":true,
+#  "selfUpdate":{"state":"idle|running|succeeded|failed","fromVersion":"...","toVersion":"...",
+#                "error":"...","startedAt":"...","finishedAt":"..."}}
+
+# POST /updater/update: only PayRam core (signed with the install key, like
+# /upgrade/fingerprints-rebuild) or root's `payram-updater self-update`.
+# 202 {"state":"running","toVersion":"v0.5.0"}
+# 401 {"error":"The call was not accepted.","code":"CALL_REFUSED"}
+# 405 {"error":"Method not allowed.","code":"METHOD_NOT_ALLOWED"}
+# 409 {"error":"<sentence for the merchant>","code":"UPDATE_RUNNING|SELF_UPDATE_RUNNING|UP_TO_DATE|SHUTTING_DOWN"}
+# 500 {"error":"...","code":"STATE_UNAVAILABLE"}   (the state could not be saved; nothing started)
+# 502 {"error":"...","code":"POLICY_UNAVAILABLE"}  (policy unreadable, or updater_latest is not vMAJOR.MINOR.PATCH)
+```
+Every answer of both routes is JSON; every refusal has `error` (a sentence to show) and `code`.
+`latest` is the policy's `updater_latest` ("" when the policy has none). The self-update's progress and result are in `selfUpdate`, saved in the state folder, so after the restart it reports `succeeded` or `failed` (never `idle`).
 
 **Get upgrade status**
 ```bash
@@ -438,6 +474,14 @@ curl -X POST http://127.0.0.1:2567/upgrade/run \
 
 Executes the upgrade. Returns job ID for status tracking.
 
+**3. Rebuild the fingerprints (after a pre-3.14 restore or a manual database fix)**
+```bash
+curl -X POST http://127.0.0.1:2567/upgrade/fingerprints-rebuild
+# {"ok":true,"output":"{\"command\":\"fingerprints rebuild\",...}","error":""}
+```
+
+Runs `payram fingerprints rebuild` in the PayRam container, then restarts the signing programs with `supervisorctl` (the container is never restarted). It answers 409 while an update, a rollback or a restore is running. PayRam calls it only after the owner confirmed with a fresh authenticator code. `payram-updater backup restore` runs it by itself when the restored data is from before v3.14 and PayRam is v3.14 or later, and returns the result as `fingerprintsRebuilt`.
+
 **Note:** API endpoints always use `DASHBOARD` mode (strict policy enforcement). Use CLI for `MANUAL` mode upgrades.
 
 For complete API documentation, see [API.md](API.md).
@@ -465,6 +509,28 @@ sudo rm -rf /etc/payram/updater.env /etc/payram/installer-backups /var/lib/payra
 ```
 
 Do not remove `/var/lib/payram`: it holds the database backups (`/var/lib/payram/backups`). Delete that folder only if you are sure you no longer need them.
+
+## Signed releases
+
+Every release's `SHA256SUMS` (the four binaries and `setup_payram_updater.sh`) is signed with an Ed25519 key, together with the release's tag: the signed message is the line `payram-updater release <tag>` followed by `SHA256SUMS` byte for byte, so a release published again under another tag does not verify. The release workflow writes the signature to `SHA256SUMS.sig` (`make sign-release VERSION=<tag>`). Only `vMAJOR.MINOR.PATCH` tags are signed or installed. An updater installs a release of itself only when that signature checks out for the tag it asked for, against the public key built into it (`internal/selfupdate/release_key.go`), before it runs anything from the release. The installer then also refuses a binary whose `version` is not that tag.
+
+The private key exists only as the `UPDATER_RELEASE_SIGNING_KEY` Actions secret. Setting it up, once, by the owner on their own machine:
+
+```bash
+# 1. Make the key (keep key.pem offline, e.g. in the team password manager).
+openssl genpkey -algorithm ed25519 -out key.pem
+
+# 2. Print the public half; put it in internal/selfupdate/release_key.go
+#    (const ReleasePublicKey = "<this>") and merge that before the release.
+openssl pkey -in key.pem -pubout -outform DER | tail -c 32 | openssl base64 -A; echo
+
+# 3. Store the private key as the repository secret.
+gh secret set UPDATER_RELEASE_SIGNING_KEY --repo PayRam/payram-updates < key.pem
+```
+
+Recommended (the owner's call, not set up here): keep the secret in a GitHub Environment (for example `release`) with required reviewers and a deployment rule that allows only `v*` tags, instead of a repository secret, so that write access to the repository alone cannot sign a release. The release job then names that environment (`environment: release`), and step 3 becomes `gh secret set UPDATER_RELEASE_SIGNING_KEY --env release --repo PayRam/payram-updates < key.pem`.
+
+The release workflow stops (and turns the release back into a draft) when the secret is missing or its public half is not the one in `release_key.go`. Changing the key means a release with the new public key, installed over SSH or signed with the old key, before releases are signed with the new one.
 
 ## Testing a release
 

@@ -190,6 +190,10 @@ func (s *Server) PlanUpgrade(ctx context.Context, mode jobs.JobMode, requestedTa
 				if err != nil {
 					continue
 				}
+				if sp.PassedBy(s.config.UpdaterVersion) {
+					// This updater is new enough for what the stop point guards.
+					continue
+				}
 				if cur.LessThan(spv) && tgt.GreaterThanOrEqual(spv) {
 					if firstGate == nil || spv.LessThan(firstGate.ver) {
 						firstGate = &gate{ver: spv, kind: gateStopPoint, reason: sp.Reason, docs: sp.Docs}

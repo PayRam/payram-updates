@@ -77,17 +77,25 @@ type CheckResult struct {
 
 // Inspector performs read-only system inspection.
 type Inspector struct {
-	jobStore      *jobs.Store
-	dockerBin     string
-	containerName string
-	coreBaseURL   string
-	policyURL     string
-	manifestURL   string
-	policyInitVer string
-	policyInitSet bool
-	debugMode     bool
-	releaseOrder  []string // For debug mode version ordering
-	now           func() time.Time
+	jobStore       *jobs.Store
+	dockerBin      string
+	containerName  string
+	coreBaseURL    string
+	policyURL      string
+	manifestURL    string
+	policyInitVer  string
+	policyInitSet  bool
+	debugMode      bool
+	updaterVersion string   // this updater's release, for stop points that name a minimum updater
+	releaseOrder   []string // For debug mode version ordering
+	now            func() time.Time
+}
+
+// WithUpdaterVersion tells the inspector which updater release it speaks for,
+// so a stop point this updater passes is not reported as one in the way.
+func (i *Inspector) WithUpdaterVersion(version string) *Inspector {
+	i.updaterVersion = version
+	return i
 }
 
 // containerFacts is what checkContainer learned, for the recommendations.
@@ -767,6 +775,9 @@ func (i *Inspector) checkUpdateAvailability(ctx context.Context, result *Inspect
 			}
 		}
 		for _, sp := range policyData.StopPoints {
+			if sp.PassedBy(i.updaterVersion) {
+				continue
+			}
 			spNorm := corecompat.NormalizeVersion(sp.Version)
 			cmpCurrent := i.compareVersions(spNorm, currentNorm)
 			cmpLatest := i.compareVersions(spNorm, latestNorm)
