@@ -173,6 +173,16 @@ func TestValidTag(t *testing.T) {
 	}
 }
 
+// An empty or mistyped key would let the release build, then refuse every
+// self-update. A signature it did not make must fail on the signature, not the key.
+func TestReleasePublicKey_IsUsable(t *testing.T) {
+	_, priv := newKey(t)
+	r := signedRelease("v0.4.0", []byte("true\n"), priv)
+	if err := VerifySums("v0.4.0", r.assets[SumsAsset], r.assets[SignatureAsset], ReleasePublicKey); !errors.Is(err, ErrBadSignature) {
+		t.Fatalf("VerifySums with the built-in key = %v, want ErrBadSignature", err)
+	}
+}
+
 func TestParseSums(t *testing.T) {
 	got, err := ParseSums([]byte(sumLine("a", []byte("1")) + "\n" + strings.Replace(sumLine("b", []byte("2")), "  b", " *b", 1)))
 	if err != nil || len(got) != 2 || got["b"] == "" {
@@ -255,7 +265,7 @@ func TestSelfUpdate_RefusesBeforeRunningAnything(t *testing.T) {
 			r.assets[SumsAsset] = append([]byte(sumLine("extra", nil)), r.assets[SumsAsset]...)
 		}, pub, "not signed"},
 		"wrong key":                  {func(*release) {}, otherPub, "not signed"},
-		"no key built in":            {func(*release) {}, "", "no release signing key"},
+		"unusable key built in":      {func(*release) {}, "not a key", "no release signing key"},
 		"script not what was signed": {func(r *release) { r.assets[ScriptAsset] = []byte("echo changed\n") }, pub, "does not match"},
 	}
 	for name, tc := range cases {

@@ -8,4 +8,4 @@ package selfupdate
 // repository's GitHub Actions; the release workflow refuses to sign when this
 // value does not match it. How to make the key: README.md, "Signed releases".
 // Empty: this build cannot update itself (the SSH command still works).
-const ReleasePublicKey = ""
+const ReleasePublicKey = "L+YsSJPNyjNIWc5tvbE8qKfMADvaW8u5AHObMGodupo="
