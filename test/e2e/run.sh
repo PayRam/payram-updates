@@ -91,21 +91,25 @@ make_certs() {
 #   https       like setup, with only 443 published (PayRam answers on HTTPS
 #               only, with a certificate that does not name 127.0.0.1)
 #   autoremove  started with --rm, as the DigitalOcean image's systemd unit does
+# and KEY says how the install key reaches it:
+#   env         -e AES_KEY, as installs before v3.14 do
+#   file        keys/install.key written into the data folder before the start
+#               and no AES_KEY, as setup_payram.sh installs v3.14 and later
 fresh_payram() {
-  local version="$1" layout="${2:-default}"
-  log "Fresh PayRam $version ($layout layout)"
+  local version="$1" layout="${2:-default}" key="${3:-env}"
+  log "Fresh PayRam $version ($layout layout, key in $key)"
   $REAL_DOCKER rm -f $NAME $NAME-next $NAME-previous $NAME-failed >/dev/null 2>&1
   $REAL_DOCKER ps -a --format '{{.Names}}' | grep "^$NAME-previous-" | xargs -r $REAL_DOCKER rm -f >/dev/null 2>&1
   $REAL_DOCKER volume rm payram-e2e-core payram-e2e-log payram-e2e-db >/dev/null 2>&1
   rm -rf "$E/state" "$E/backups" "$E/host"; mkdir -p "$E/state" "$E/backups"
-  local opts=() ssl=""
+  local opts=() ssl="" data=payram-e2e-core
   case "$layout" in
     default)
       opts=(--restart unless-stopped -p "127.0.0.1:$HPORT:80" -p 127.0.0.1:15432:5432
             -v payram-e2e-core:/root/payram -v payram-e2e-log:/var/log)
       HEALTH_URL="http://127.0.0.1:$HPORT" ;;
     setup|https)
-      make_certs; mkdir -p "$E/host/core" "$E/host/log"; ssl=/etc/letsencrypt
+      make_certs; mkdir -p "$E/host/core" "$E/host/log"; ssl=/etc/letsencrypt; data="$E/host/core"
       opts=(--restart unless-stopped -v "$E/host/core:/root/payram" -v "$E/host/log:/var/log" -v "$E/certs:/etc/letsencrypt:ro")
       if [ "$layout" = setup ]; then
         opts+=(-p "127.0.0.1:$HPORT:80" -p "127.0.0.1:$SPORT:443" -p 127.0.0.1:15432:5432)
@@ -117,8 +121,15 @@ fresh_payram() {
       opts=(--rm -p "127.0.0.1:$HPORT:80" -v payram-e2e-core:/root/payram -v payram-e2e-log:/var/log)
       HEALTH_URL="http://127.0.0.1:$HPORT" ;;
   esac
-  $REAL_DOCKER run -d --name $NAME "${opts[@]}" \
-    -e AES_KEY=$AES \
+  local key_env=(-e "AES_KEY=$AES")
+  if [ "$key" = file ]; then
+    # The key goes in on stdin, so it is on no command line.
+    printf '%s' "$AES" | $REAL_DOCKER run --rm -i --entrypoint sh -v "$data:/root/payram" payram-e2e/payram:$version \
+      -c 'mkdir -p /root/payram/keys && cat > /root/payram/keys/install.key && chmod 0400 /root/payram/keys/install.key' \
+      || { fail "could not write keys/install.key for PayRam $version"; return 1; }
+    key_env=()
+  fi
+  $REAL_DOCKER run -d --name $NAME "${opts[@]}" ${key_env[@]+"${key_env[@]}"} \
     -e BLOCKCHAIN_NETWORK_TYPE=testnet -e SERVER=DEVELOPMENT -e POSTGRES_SSLMODE=disable \
     -e POSTGRES_HOST=localhost -e POSTGRES_PORT=5432 -e POSTGRES_DATABASE=payram \
     -e POSTGRES_USERNAME=payram -e POSTGRES_PASSWORD=payram123 -e SSL_CERT_PATH=$ssl \
@@ -488,7 +499,7 @@ check_no_secrets_on_command_lines() {
   log "=== no secrets on docker command lines ==="
   local calls; calls=$(wc -l < "$E2E_ARGV_LOG" | tr -d ' ')
   local secrets=(-e "$AES" -e payram123)
-  # The install key a v3.14 container generated and keeps in its file.
+  # The install key a v3.14 container keeps in its file.
   [ -s "$E/install-key.seen" ] && secrets+=(-e "$(cat "$E/install-key.seen")")
   if grep -q "${secrets[@]}" "$E2E_ARGV_LOG"; then
     fail "a secret reached a docker command line: $(grep "${secrets[@]}" "$E2E_ARGV_LOG" | head -2 | cut -c1-200)"
@@ -551,7 +562,7 @@ scenario_full_recovery() {
 scenario_keys_in_file() {
   [ -n "$KEYS_VERSION" ] || { log "skipped: set E2E_KEYS_VERSION to a v3.14+ release"; return; }
   ensure_keys_images
-  fresh_payram ${KEYS_VERSION}${ARCH} || return
+  fresh_payram ${KEYS_VERSION}${ARCH} default file || return
   local keys=/root/payram/keys
   $REAL_DOCKER exec $NAME test -f $keys/.install-key-in-file && pass "the install key is in a file (marker present)" || { fail "no $keys/.install-key-in-file marker"; return; }
   $REAL_DOCKER exec $NAME cat $keys/install.key > "$E/install-key.seen" 2>/dev/null
