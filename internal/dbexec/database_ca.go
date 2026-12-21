@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
+	"syscall"
 
 	"github.com/payram/payram-updater/internal/container"
 )
@@ -37,6 +39,9 @@ func HostDatabaseCAFile(ctx context.Context, executor CommandExecutor, dockerBin
 	if err != nil {
 		return "", err
 	}
+	if container.EnvValue(env, "PGSSLROOTCERT") == "system" {
+		return "", nil // the system's CAs: HostClientEnv names this host's bundle
+	}
 	inContainer := container.DatabaseCAPath(env)
 	explicit := container.EnvValue(env, "PGSSLROOTCERT") != ""
 	hostPath, onMount := container.HostPath(mounts, inContainer)
@@ -46,6 +51,13 @@ func HostDatabaseCAFile(ctx context.Context, executor CommandExecutor, dockerBin
 		}
 		return "", nil
 	}
+	// PayRam ignores a linked tls folder, a link and a hard link (startup.sh
+	// refuses them), so the backup must not verify with what PayRam does not use.
+	if !explicit {
+		if dir, err := os.Lstat(filepath.Dir(hostPath)); err == nil && !dir.IsDir() {
+			return "", fmt.Errorf("the database CA certificate's folder %s is not a folder (a link?)", filepath.Dir(hostPath))
+		}
+	}
 	info, err := os.Lstat(hostPath)
 	switch {
 	case os.IsNotExist(err) && !explicit:
@@ -53,8 +65,10 @@ func HostDatabaseCAFile(ctx context.Context, executor CommandExecutor, dockerBin
 	case err != nil:
 		return "", fmt.Errorf("the database CA certificate %s: %w", hostPath, err)
 	case !info.Mode().IsRegular():
-		// PayRam does not use a link either (startup.sh refuses one).
 		return "", fmt.Errorf("the database CA certificate %s is not a regular file (a link?)", hostPath)
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Nlink > 1 {
+		return "", fmt.Errorf("the database CA certificate %s has more than one name (a hard link); copy the certificate itself there", hostPath)
 	}
 	return hostPath, nil
 }

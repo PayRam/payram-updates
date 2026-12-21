@@ -65,6 +65,24 @@ func TestHostDatabaseCAFile(t *testing.T) {
 		t.Fatalf("PGSSLROOTCERT outside every mount: %v", err)
 	}
 
+	// PGSSLROOTCERT=system: the host's own bundle, no error.
+	got, err = HostDatabaseCAFile(ctx, caInspect(`["PGSSLROOTCERT=system"]`, hostData), "docker", "payram")
+	if err != nil || got != "" {
+		t.Fatalf("PGSSLROOTCERT=system: got %q, %v", got, err)
+	}
+
+	// A hard link is refused, like PayRam's start-up does.
+	if err := os.Remove(caFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(other, caFile); err != nil {
+		t.Fatal(err)
+	}
+	_, err = HostDatabaseCAFile(ctx, caInspect(env, hostData), "docker", "payram")
+	if err == nil || !strings.Contains(err.Error(), "hard link") {
+		t.Fatalf("a hard-linked CA file: %v", err)
+	}
+
 	if err := os.Remove(caFile); err != nil {
 		t.Fatal(err)
 	}
@@ -74,6 +92,16 @@ func TestHostDatabaseCAFile(t *testing.T) {
 	_, err = HostDatabaseCAFile(ctx, caInspect(env, hostData), "docker", "payram")
 	if err == nil || !strings.Contains(err.Error(), "not a regular file") {
 		t.Fatalf("a linked CA file: %v", err)
+	}
+
+	// A linked tls folder is refused too.
+	linkedData := t.TempDir()
+	if err := os.Symlink(filepath.Dir(caFile), filepath.Join(linkedData, "tls")); err != nil {
+		t.Fatal(err)
+	}
+	_, err = HostDatabaseCAFile(ctx, caInspect(env, linkedData), "docker", "payram")
+	if err == nil || !strings.Contains(err.Error(), "not a folder") {
+		t.Fatalf("a linked tls folder: %v", err)
 	}
 }
 
@@ -114,8 +142,10 @@ func TestHostClientEnv(t *testing.T) {
 		}
 	}
 	if bundle != "" {
-		if v, _ := envValue(HostClientEnv(DBCreds{SSLMode: "verify-full"}), "PGSSLROOTCERT"); v != bundle {
-			t.Errorf("verify-full with no CA file: PGSSLROOTCERT = %q, want the system bundle %q", v, bundle)
+		for _, mode := range []string{"verify-full", "verify-ca"} {
+			if v, _ := envValue(HostClientEnv(DBCreds{SSLMode: mode}), "PGSSLROOTCERT"); v != bundle {
+				t.Errorf("%s with no CA file: PGSSLROOTCERT = %q, want the system bundle %q", mode, v, bundle)
+			}
 		}
 	}
 
