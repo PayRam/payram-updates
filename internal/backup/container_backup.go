@@ -156,6 +156,15 @@ func (e *ContainerBackupExecutor) resolveDatabase(ctx context.Context, container
 		docker.DockerBin = e.DockerBin
 		return db, docker, dbConfig, nil
 	}
+	caFile, err := dbexec.HostDatabaseCAFile(ctx, e.DockerInspector.Executor, e.DockerBin, containerName)
+	if err != nil {
+		return dbexec.DBContext{}, nil, nil, failedBackup(FailureInvalidDBConfig,
+			fmt.Sprintf("The database's CA certificate cannot be used: %v", err), false)
+	}
+	if caFile != "" {
+		e.Logger.Printf("Database TLS: %s, CA certificate %s", dbConfig.SSLMode, caFile)
+	}
+	db.Creds.SSLRootCert = caFile
 	host := dbexec.NewHostPGExecutor(e.runner(), e.Logger)
 	host.UseToolsNextTo(e.PGDumpBin)
 	return db, host, dbConfig, nil

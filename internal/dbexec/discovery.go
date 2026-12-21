@@ -113,6 +113,12 @@ func DiscoverDBContext(ctx context.Context, executor CommandExecutor, opts Disco
 		} else {
 			opts.Logger.Printf("Database is external: %s", dbConfig.Host)
 		}
+		caFile := ""
+		if mode == DBModeExternal {
+			if caFile, err = HostDatabaseCAFile(ctx, executor, "docker", discoveredName); err != nil {
+				return DBContext{}, &DBError{Code: "INVALID_DB_CONFIG", Message: "the database's CA certificate cannot be used", Err: err}
+			}
+		}
 
 		return DBContext{
 			Mode:          mode,
@@ -120,12 +126,13 @@ func DiscoverDBContext(ctx context.Context, executor CommandExecutor, opts Disco
 			ContainerName: containerName,
 			AppContainer:  discoveredName,
 			Creds: DBCreds{
-				Host:     dbConfig.Host,
-				Port:     dbConfig.Port,
-				Database: dbConfig.Database,
-				Username: dbConfig.Username,
-				Password: dbConfig.Password,
-				SSLMode:  dbConfig.SSLMode,
+				Host:        dbConfig.Host,
+				Port:        dbConfig.Port,
+				Database:    dbConfig.Database,
+				Username:    dbConfig.Username,
+				Password:    dbConfig.Password,
+				SSLMode:     dbConfig.SSLMode,
+				SSLRootCert: caFile,
 			},
 		}, nil
 	}
