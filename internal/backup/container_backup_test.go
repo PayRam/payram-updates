@@ -16,15 +16,15 @@ import (
 // dockerAnswers plays the docker CLI for DockerInspector: daemon up, the
 // container exists, its environment names dbHost, and it runs when running.
 func dockerAnswers(dbHost string, running bool, daemonUp bool) *mockExecutor {
-	return dockerAnswersWithMounts(dbHost, running, daemonUp, "[]")
+	return dockerAnswersWithMounts(dbHost, "", running, daemonUp, "[]")
 }
 
 // dockerAnswersWithMounts is dockerAnswers for a container with these mounts
 // (docker inspect's Mounts JSON).
-func dockerAnswersWithMounts(dbHost string, running bool, daemonUp bool, mountsJSON string) *mockExecutor {
+func dockerAnswersWithMounts(dbHost, sslMode string, running bool, daemonUp bool, mountsJSON string) *mockExecutor {
 	return &mockExecutor{executeFunc: func(ctx context.Context, name string, args []string, env []string) ([]byte, error) {
 		joined := strings.Join(args, " ")
-		envJSON := `["POSTGRES_HOST=` + dbHost + `","POSTGRES_PORT=5432","POSTGRES_DATABASE=payram","POSTGRES_USERNAME=payram","POSTGRES_PASSWORD=s3cret-pw","PAYRAM_DATA_DIR=/root/payram"]`
+		envJSON := `["POSTGRES_HOST=` + dbHost + `","POSTGRES_PORT=5432","POSTGRES_DATABASE=payram","POSTGRES_USERNAME=payram","POSTGRES_PASSWORD=s3cret-pw","POSTGRES_SSLMODE=` + sslMode + `","PAYRAM_DATA_DIR=/root/payram"]`
 		switch {
 		case args[0] == "info":
 			if !daemonUp {
@@ -484,7 +484,7 @@ func TestExecuteBackup_ExternalDBVerifiesWithTheDataFolderCA(t *testing.T) {
 	}
 	mounts := `[{"Type":"bind","Source":"` + hostData + `","Destination":"/root/payram","Mode":"","RW":true}]`
 	runner := &fakeRunner{handle: postgresTools(nil)}
-	e := newTestContainerBackupExecutor(t, dockerAnswersWithMounts("db.example.com", true, true, mounts), runner)
+	e := newTestContainerBackupExecutor(t, dockerAnswersWithMounts("db.example.com", "verify-full", true, true, mounts), runner)
 
 	result := e.ExecuteBackup(context.Background(), "payram", BackupMeta{FromVersion: "3.14.0", TargetVersion: "3.15.0"})
 	if !result.Success {
@@ -497,7 +497,7 @@ func TestExecuteBackup_ExternalDBVerifiesWithTheDataFolderCA(t *testing.T) {
 		}
 	}
 
-	// A linked CA file stops the backup with a reason; nothing is dumped.
+	// A linked CA file is ignored, as PayRam ignores it: the backup goes on.
 	if err := os.Remove(caFile); err != nil {
 		t.Fatal(err)
 	}
@@ -505,13 +505,13 @@ func TestExecuteBackup_ExternalDBVerifiesWithTheDataFolderCA(t *testing.T) {
 		t.Fatal(err)
 	}
 	runner = &fakeRunner{handle: postgresTools(nil)}
-	e = newTestContainerBackupExecutor(t, dockerAnswersWithMounts("db.example.com", true, true, mounts), runner)
+	e = newTestContainerBackupExecutor(t, dockerAnswersWithMounts("db.example.com", "verify-full", true, true, mounts), runner)
 	result = e.ExecuteBackup(context.Background(), "payram", BackupMeta{FromVersion: "3.14.0", TargetVersion: "3.15.0"})
-	if result.Success || !strings.Contains(result.ErrorMessage, "CA certificate") {
-		t.Fatalf("a linked CA file must stop the backup, got success=%v %q", result.Success, result.ErrorMessage)
+	if !result.Success {
+		t.Fatalf("a linked CA file (PayRam ignores it) must not stop the backup: %s", result.ErrorMessage)
 	}
-	if len(runner.callsOf("pg_dump")) != 0 {
-		t.Error("pg_dump ran")
+	if containsString(runner.callsOf("pg_dump")[0].Cmd.Env, "PGSSLROOTCERT="+caFile) {
+		t.Error("the linked file was used")
 	}
 }
 

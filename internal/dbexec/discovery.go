@@ -115,8 +115,10 @@ func DiscoverDBContext(ctx context.Context, executor CommandExecutor, opts Disco
 		}
 		caFile := ""
 		if mode == DBModeExternal {
-			if caFile, err = HostDatabaseCAFile(ctx, executor, "docker", discoveredName); err != nil {
-				return DBContext{}, &DBError{Code: "INVALID_DB_CONFIG", Message: "the database's CA certificate cannot be used", Err: err}
+			var note string
+			caFile, note = ResolveHostSSLRootCert(ctx, executor, "docker", discoveredName, dbConfig.SSLMode)
+			if note != "" {
+				opts.Logger.Printf("Warning: %s", note)
 			}
 		}
 
