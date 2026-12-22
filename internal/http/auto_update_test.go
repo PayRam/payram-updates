@@ -280,8 +280,8 @@ func TestAutoUpdateSettings_OnlyCoreOrRootMayChangeThem(t *testing.T) {
 		t.Fatalf("root turns it off: %d", w.Code)
 	}
 	// Off, the wait is forgotten but the policy's sequence is not.
-	state := autoupdate.LoadState(autoupdate.StatePath(rig.config.StateDir))
-	if !state.AllowedSince.IsZero() || state.Target != "" || state.Sequence != 5 {
+	state, err := autoupdate.LoadState(autoupdate.StatePath(rig.config.StateDir))
+	if err != nil || !state.AllowedSince.IsZero() || state.Target != "" || state.Sequence != 5 {
 		t.Fatalf("state after off: %+v", state)
 	}
 	var history HistoryResponse
@@ -344,7 +344,7 @@ func TestAutoUpdate_APauseOutlivesTheNextJob(t *testing.T) {
 		}
 	}
 	rig.noteUpdateEnded(&jobs.Job{State: jobs.JobStateReady, Source: jobs.SourceOwner, ResolvedTarget: "3.14.0"})
-	if state := autoupdate.LoadState(autoupdate.StatePath(rig.config.StateDir)); state.NeedsPerson {
+	if state, err := autoupdate.LoadState(autoupdate.StatePath(rig.config.StateDir)); err != nil || state.NeedsPerson {
 		t.Fatal("an update the owner started succeeded, and it is still blocked")
 	}
 }
@@ -373,5 +373,28 @@ func TestAutoUpdate_ACancelledLookIsNotRemembered(t *testing.T) {
 	rig.get(t, "/auto-update", &status)
 	if status.Status != autoupdate.StatusWaiting {
 		t.Fatalf("the next one sees %+v", status)
+	}
+}
+
+// A damaged state may have held a pause: it blocks, is not written over, and
+// the setting can still be turned off.
+func TestAutoUpdate_ADamagedStateBlocks(t *testing.T) {
+	rig := newAutoUpdateRig(t, true)
+	path := autoupdate.StatePath(rig.config.StateDir)
+	if err := os.WriteFile(path, []byte("{half"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		rig.clock = rig.clock.Add(72 * time.Hour)
+		if job := rig.check(t); job != nil {
+			t.Fatalf("started: %+v", job)
+		}
+	}
+	rig.noteUpdateEnded(&jobs.Job{State: jobs.JobStateReady, ResolvedTarget: "3.14.0"})
+	if err := rig.setAutoUpdateEnabled(false); err != nil || rig.autoUpdateEnabled() {
+		t.Fatalf("could not be turned off: %v", err)
+	}
+	if data, _ := os.ReadFile(path); string(data) != "{half" {
+		t.Fatalf("written over: %s", data)
 	}
 }

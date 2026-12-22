@@ -93,7 +93,6 @@ func (s *Server) decideAutoUpdate(ctx context.Context) (autoupdate.Decision, *po
 	in := autoupdate.Input{
 		Enabled:        s.autoUpdateEnabled(),
 		UpdaterVersion: s.config.UpdaterVersion,
-		State:          autoupdate.LoadState(statePath),
 		Now:            s.currentTime().UTC(),
 	}
 	remember := func(d autoupdate.Decision) autoupdate.Decision {
@@ -106,6 +105,12 @@ func (s *Server) decideAutoUpdate(ctx context.Context) (autoupdate.Decision, *po
 	if !in.Enabled {
 		return remember(autoupdate.Decide(in)), nil, ""
 	}
+	state, err := autoupdate.LoadState(statePath)
+	if err != nil {
+		logger.Error("Server", "decideAutoUpdate", err)
+		return remember(autoupdate.Decision{Status: autoupdate.StatusCheckFailed, Reason: fmt.Sprintf("The updater cannot read what it noted about earlier updates, so nothing is installed by itself. Start the update yourself, and delete %s to let automatic updates begin again.", statePath)}), nil, ""
+	}
+	in.State = state
 	job, err := s.jobStore.LoadLatest()
 	if err != nil {
 		// Without the last update's result nothing may start.
@@ -208,7 +213,11 @@ func (s *Server) noteUpdateEnded(job *jobs.Job) {
 	defer s.autoUpdate.mu.Unlock()
 	s.autoUpdate.decision = nil
 	path := autoupdate.StatePath(s.config.StateDir)
-	before := autoupdate.LoadState(path)
+	before, err := autoupdate.LoadState(path)
+	if err != nil {
+		logger.Error("Server", "noteUpdateEnded", err) // left as it is: it blocks automatic updates
+		return
+	}
 	after := before
 	switch {
 	case job.State == jobs.JobStateFailed:
@@ -339,7 +348,11 @@ func (s *Server) setAutoUpdateEnabled(enabled bool) error {
 	if !enabled {
 		// Turned on again later, a release waits its full time again.
 		statePath := autoupdate.StatePath(s.config.StateDir)
-		if err := autoupdate.SaveState(statePath, autoupdate.LoadState(statePath).WithoutWait()); err != nil {
+		state, err := autoupdate.LoadState(statePath)
+		if err == nil {
+			err = autoupdate.SaveState(statePath, state.WithoutWait())
+		}
+		if err != nil {
 			logger.Error("Server", "setAutoUpdateEnabled", err)
 		}
 	}

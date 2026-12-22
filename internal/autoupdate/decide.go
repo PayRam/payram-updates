@@ -88,6 +88,8 @@ func runsPreviousVersion(job *jobs.Job) bool {
 		job.FailureCode == jobs.FailureUpgradeRolledBackRestored
 }
 
+const needsPersonReason = "An update needs a person to look at it. Automatic updates start again after an update you start yourself succeeds."
+
 // Input is everything a decision depends on.
 type Input struct {
 	Enabled bool
@@ -148,6 +150,9 @@ func Decide(in Input) Decision {
 	if !current.LessThan(latest) {
 		d.Status = StatusUpToDate
 		d.State = d.State.WithoutWait()
+		if d.State.NeedsPerson {
+			d.Reason = needsPersonReason
+		}
 		return d
 	}
 	d.Target = target
@@ -166,9 +171,11 @@ func Decide(in Input) Decision {
 	}
 	switch {
 	case d.State.NeedsPerson:
-		return d.paused("The last update needs a person to look at it. Automatic updates start again after an update you start yourself succeeds.")
-	case d.State.isPaused(target), d.State.isPaused(next):
-		return d.paused(fmt.Sprintf("PayRam went back from %s, or could not switch to it, so it is not installed by itself again. You can start it yourself; the next release is automatic again.", next))
+		return d.paused(needsPersonReason)
+	case d.State.isPaused(next) && !sameVersion(next, target):
+		return d.paused(fmt.Sprintf("PayRam went back from %s, or could not switch to it, so it is not installed by itself again. Every newer version has to pass it, so start the update yourself.", next))
+	case d.State.isPaused(target):
+		return d.paused(fmt.Sprintf("PayRam went back from %s, or could not switch to it, so it is not installed by itself again. You can start it yourself; the next release is automatic again.", target))
 	}
 
 	if !sameVersion(d.State.Target, target) {

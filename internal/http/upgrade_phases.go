@@ -112,6 +112,13 @@ func (s *Server) runUpgrade(ctx context.Context, job *jobs.Job, plan *UpgradePla
 
 	for i, hop := range hops {
 		if i > 0 {
+			// The step before is finished. Until this one creates its container,
+			// a failure (a download) or a restart finds PayRam unchanged.
+			job.SwitchStage, job.SwitchedAt = jobs.SwitchStageNone, time.Time{}
+			if err := s.jobStore.Save(job); err != nil {
+				s.failBeforeChange(job, "STATE_SAVE_FAILED", fmt.Sprintf("Could not save the update's progress: %v", err))
+				return
+			}
 			if current, spec, tag, ok = s.prepareHop(ctx, job, containerName, manifestData, hop, plan.ArchSupport); !ok {
 				return
 			}

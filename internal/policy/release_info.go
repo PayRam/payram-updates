@@ -91,6 +91,12 @@ func (m *ReleaseInfoMap) UnmarshalJSON(data []byte) error {
 			NotesURL:     payramURL(entry.NotesURL),
 		}
 	}
+	for version, info := range out {
+		if info.AutoUpdate {
+			info.ManualReason = ""
+			out[version] = info
+		}
+	}
 	*m = out
 	return nil
 }

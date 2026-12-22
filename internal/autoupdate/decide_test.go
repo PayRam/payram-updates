@@ -257,24 +257,25 @@ func TestDecide_AfterAFailure(t *testing.T) {
 
 func TestStateFile(t *testing.T) {
 	path := StatePath(filepath.Join(t.TempDir(), "state"))
-	if got := LoadState(path); !reflect.DeepEqual(got, State{}) {
-		t.Fatalf("no file: %+v", got)
+	if got, err := LoadState(path); err != nil || !reflect.DeepEqual(got, State{}) {
+		t.Fatalf("no file: %+v, %v", got, err)
 	}
 	want := State{Target: "3.15.0", AllowedSince: start, DelayShare: 0.25, Attempts: 1, Sequence: 9, Paused: []string{"3.14.1"}, NeedsPerson: true, HighestRun: "3.14.0"}
 	if err := SaveState(path, want); err != nil {
 		t.Fatal(err)
 	}
-	if got := LoadState(path); !reflect.DeepEqual(got, want) {
-		t.Fatalf("got %+v, want %+v", got, want)
+	if got, err := LoadState(path); err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v, %v, want %+v", got, err, want)
 	}
 	if info, _ := os.Stat(path); info.Mode().Perm() != 0o600 {
 		t.Errorf("mode %v, want 0600", info.Mode().Perm())
 	}
+	// It may have held a pause: not the same as no file.
 	if err := os.WriteFile(path, []byte("{half"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := LoadState(path); !reflect.DeepEqual(got, State{}) {
-		t.Fatalf("a damaged file: %+v", got)
+	if _, err := LoadState(path); err == nil {
+		t.Fatal("a damaged file reads as an empty state")
 	}
 }
 
@@ -375,5 +376,55 @@ func TestSettingsFileIsSafeForOlderUpdaters(t *testing.T) {
 	}
 	if got, err := Load(path); err != nil || !got.AutoUpdateEnabled {
 		t.Fatalf("an older file: %+v, %v", got, err)
+	}
+}
+
+// Reaching a breakpoint is progress, not a used-up try.
+func TestDecide_BreakpointsDoNotUseUpTheTries(t *testing.T) {
+	info := map[string]string{"3.16.0": allowed, "3.15.1": allowed, "3.15.0": allowed}
+	in := input(readPolicy(t, "3.16.0", info, `,"breakpoints":[{"version":"3.15.0"},{"version":"3.15.1"}]`))
+	in.State = State{Target: "3.16.0", AllowedSince: start.Add(-99 * time.Hour)}
+	for _, reached := range []string{"3.15.0", "3.15.1"} {
+		in.State.Attempts++
+		job := &jobs.Job{Source: jobs.SourceAutomatic, State: jobs.JobStateReady, RequestedTarget: "3.16.0", ResolvedTarget: reached}
+		in.State, in.LastJob, in.CurrentVersion = in.State.AfterSuccess(job), job, reached
+		if d := Decide(in); d.Status != StatusDue {
+			t.Fatalf("after reaching %s: %+v", reached, d)
+		}
+	}
+}
+
+// The failed breakpoint is what stays paused, not the release behind it.
+func TestDecide_InstallingTheFailedBreakpointFreesTheRest(t *testing.T) {
+	info := map[string]string{"3.16.0": allowed, "3.15.1": allowed, "3.15.0": allowed}
+	in := input(readPolicy(t, "3.16.0", info, `,"breakpoints":[{"version":"3.15.0"}]`))
+	failed := failedJob("3.15.0", jobs.FailureUpgradeRolledBack, "HEALTHCHECK_FAILED", start)
+	failed.RequestedTarget = "3.16.0"
+	in.State = State{}.AfterUpdate(failed)
+	owner := &jobs.Job{Source: jobs.SourceOwner, State: jobs.JobStateReady, ResolvedTarget: "3.15.0"}
+	in.State, in.LastJob, in.CurrentVersion = in.State.AfterSuccess(owner), owner, "3.15.0"
+	if d := Decide(in); d.Status != StatusWaiting || d.Target != "3.16.0" {
+		t.Fatalf("%+v", d)
+	}
+}
+
+// Putting PayRam right with another version does not free the release that
+// broke it.
+func TestDecide_ReleaseThatNeededAPersonStaysPaused(t *testing.T) {
+	in := input(readPolicy(t, "3.15.0", map[string]string{"3.15.0": allowed}, ""))
+	in.State = State{Target: "3.15.0", AllowedSince: start.Add(-99 * time.Hour), Attempts: 1}.
+		AfterUpdate(failedJob("3.15.0", jobs.FailureRollbackFailed, "HEALTHCHECK_FAILED", start))
+	owner := &jobs.Job{Source: jobs.SourceOwner, State: jobs.JobStateReady, ResolvedTarget: "3.14.0"}
+	in.State, in.LastJob = in.State.AfterSuccess(owner), owner
+	if d := Decide(in); d.Status != StatusPaused || d.State.NeedsPerson {
+		t.Fatalf("%+v", d)
+	}
+}
+
+func TestDecide_UpToDateSaysThatAPersonIsNeeded(t *testing.T) {
+	in := input(readPolicy(t, "3.15.0", nil, ""))
+	in.CurrentVersion, in.State = "3.15.0", State{NeedsPerson: true}
+	if d := Decide(in); d.Status != StatusUpToDate || d.Reason == "" || !d.State.NeedsPerson {
+		t.Fatalf("%+v", d)
 	}
 }

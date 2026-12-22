@@ -618,14 +618,14 @@ ensure_keys_images() {
 }
 
 # auto_policy SEQUENCE LATEST MARK: a signed policy whose newest release is
-# LATEST, with every release after $OLD marked MARK.
-auto_policy() {
-  python3 - "$E/policy.json" "$1" "$2" "$3" "$OLD" "$NEW" <<'PY'
+# LATEST, with every release after $OLD marked MARK, and an optional breakpoint.
+auto_policy() { # SEQUENCE LATEST MARK [BREAKPOINT]
+  python3 - "$E/policy.json" "$1" "$2" "$3" "$OLD" "$NEW" "${4:-}" <<'PY'
 import json,sys
-path,sequence,latest,mark,old,new=sys.argv[1:]
+path,sequence,latest,mark,old,new,breakpoint=sys.argv[1:]
 info={v:{"auto_update":mark,"manual_reason":"Read this first.","summary":"What is new in "+v+"."} for v in (new,latest)}
 json.dump({"schema_version":1,"sequence":int(sequence),"latest":latest,"updater_api_init_version":"1.9.6","arch_support":{"arm64":"1.9.1"},
-  "breakpoints":[],"releases":list(dict.fromkeys([latest,new,old])),"release_info":info},open(path,"w"))
+  "breakpoints":[{"version":breakpoint,"reason":"test"}] if breakpoint else [],"releases":list(dict.fromkeys([latest,new,old])),"release_info":info},open(path,"w"))
 PY
   { printf 'payram-update-policy v1\n'; cat "$E/policy.json"; } > "$E/policy.message"
   openssl pkeyutl -sign -inkey "$E/policy-key.pem" -rawin -in "$E/policy.message" -out "$E/policy.signature"
@@ -709,12 +709,28 @@ scenario_automatic_update_switches_back() {
   expect_auto paused 99.0.1
 }
 
+# A stepping stone is reached ($NEW), then the version behind it cannot be
+# downloaded: PayRam stays on the stepping stone, unharmed, and that is what
+# the update says (it used to say the database could not be checked).
+scenario_automatic_update_second_download_fails() {
+  fresh_payram ${OLD}${ARCH} || return
+  auto_policy 1 99.0.9 allowed 99.0.9
+  HC=600 start_updater
+  cli auto-update on >/dev/null
+  stop_updater; two_days_pass
+  HC=600 start_updater
+  wait_job_done 1500
+  expect_job FAILED DOCKER_PULL_FAILED
+  expect_payram ${NEW}${ARCH}
+  expect_auto retry_scheduled 99.0.9
+}
+
 write_config
 ensure_test_images
 [ $# -eq 0 ] && set -- rollback_after_migrations container_exits pull_fails concurrent_click manual_mode_token backup_fails \
   happy_upgrade db_only_restore killed_mid_update sigterm_mid_update start_fails full_recovery \
   interrupted_old_updater_job setup_script_install https_only_install auto_remove_refused \
-  money_moved_not_restored keys_in_file automatic_update automatic_update_switches_back
+  money_moved_not_restored keys_in_file automatic_update automatic_update_switches_back automatic_update_second_download_fails
 for s in "$@"; do
   ensure_test_images
   write_config

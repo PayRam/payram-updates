@@ -2,6 +2,7 @@ package autoupdate
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -54,15 +55,14 @@ func (s State) AfterUpdate(job *jobs.Job) State {
 	if job == nil || job.State != jobs.JobStateFailed {
 		return s
 	}
-	switch {
-	case !runsPreviousVersion(job):
+	if !runsPreviousVersion(job) {
 		s.NeedsPerson = true
-	case !retryable[job.FailureCode]:
-		// An update to 3.16.0 that has to pass 3.15.0 first fails at 3.15.0:
-		// both are left alone, or the next check would try again.
-		s = s.pause(job.RequestedTarget).pause(job.ResolvedTarget)
+	} else if retryable[job.FailureCode] {
+		return s
 	}
-	return s
+	// Also when a person is needed: once they put PayRam right, the release
+	// that caused it must not install by itself again.
+	return s.pause(jobTarget(job))
 }
 
 // AfterSuccess is the state once an update has succeeded. Only one that a
@@ -71,6 +71,9 @@ func (s State) AfterSuccess(job *jobs.Job) State {
 	if job.Source != jobs.SourceAutomatic {
 		s.NeedsPerson = false
 		s.Paused = slices.DeleteFunc(slices.Clone(s.Paused), func(v string) bool { return sameVersion(v, job.ResolvedTarget) })
+	}
+	if !sameVersion(job.ResolvedTarget, s.Target) {
+		s.Attempts = 0 // a breakpoint on the way was reached; the rest is a new update
 	}
 	s.HighestRun = newer(s.HighestRun, job.ResolvedTarget)
 	return s
@@ -125,15 +128,21 @@ func StatePath(stateDir string) string {
 	return filepath.Join(stateDir, "auto-update-state.json")
 }
 
-// LoadState reads the state; a missing or unreadable file is an empty state,
-// with which the full wait starts again.
-func LoadState(path string) State {
+// LoadState reads the state; a missing file is an empty state. A file that
+// cannot be read is an error, not an empty state: it may hold a pause.
+func LoadState(path string) (State, error) {
 	var state State
 	data, err := os.ReadFile(path)
-	if err != nil || json.Unmarshal(data, &state) != nil {
-		return State{}
+	if errors.Is(err, os.ErrNotExist) {
+		return state, nil
 	}
-	return state
+	if err == nil {
+		err = json.Unmarshal(data, &state)
+	}
+	if err != nil {
+		return State{}, fmt.Errorf("could not read %s: %w", path, err)
+	}
+	return state, nil
 }
 
 // SaveState writes the state, readable by root only.
