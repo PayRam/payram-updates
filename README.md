@@ -187,6 +187,30 @@ is safe, as dashboard updates do.
 sudo payram-updater run --to 1.7.8
 ```
 
+## Automatic Updates
+
+Off unless you turn them on (in the PayRam dashboard, during a new install, or here):
+
+```bash
+sudo payram-updater auto-update on      # or off
+payram-updater auto-update status
+```
+
+When they are on, a new PayRam release installs by itself 24 to 30 hours after this server first sees it. The update is the same as one you start in the dashboard: backup, switch, health check, and back to the previous version if the new one does not start.
+
+It does not install, and says why, when:
+
+| Status | Meaning |
+|---|---|
+| `waiting` | the release installs at the time shown |
+| `manual_required` | PayRam marked this release, or one before it, as one you install yourself |
+| `retry_scheduled` | the last try failed before anything changed (a download, disk space); it is tried once more a day later |
+| `paused` | the new version was switched back, or a failure needs you; the next release starts fresh, and the dashboard's button always works |
+| `untrusted_policy` | the update policy is not signed by PayRam, or is older than one already seen |
+| `check_failed` | the policy could not be read, or PayRam is not answering |
+
+The checks run every hour. `internal/autoupdate/decide.go` is the one place that decides.
+
 ## Upgrade Modes
 
 **Manual Mode** (default)
@@ -450,6 +474,17 @@ curl http://127.0.0.1:2567/history
 **System diagnostics**
 ```bash
 curl http://127.0.0.1:2567/upgrade/inspect
+
+# Automatic updates and release notes
+curl http://127.0.0.1:2567/auto-update
+# {"enabled":true,"status":"waiting","target":"3.15.1","installAt":"...","reason":"...","checkedAt":"..."}
+# POST /auto-update/settings {"enabled":true|false}: only PayRam core (signed) or root's
+# `payram-updater auto-update on|off`. Answers like the GET; 400 INVALID_REQUEST, 401 CALL_REFUSED,
+# 500 STATE_UNAVAILABLE (nothing changed)
+curl http://127.0.0.1:2567/releases
+# {"currentVersion":"3.15.0","latest":"3.15.1","releases":[{"version":"3.15.1","publishedAt":"...",
+#   "autoUpdate":true,"manualReason":"...","summary":"...","notesUrl":"...","isNewer":true}]}
+# /history: an "upgrade" event's data has source (automatic or owner) and fromVersion
 ```
 
 ### Two-Phase Upgrade Flow (API)
@@ -531,6 +566,17 @@ gh secret set UPDATER_RELEASE_SIGNING_KEY --repo PayRam/payram-updates < key.pem
 Recommended (the owner's call, not set up here): keep the secret in a GitHub Environment (for example `release`) with required reviewers and a deployment rule that allows only `v*` tags, instead of a repository secret, so that write access to the repository alone cannot sign a release. The release job then names that environment (`environment: release`), and step 3 becomes `gh secret set UPDATER_RELEASE_SIGNING_KEY --env release --repo PayRam/payram-updates < key.pem`.
 
 The release workflow stops (and turns the release back into a draft) when the secret is missing or its public half is not the one in `release_key.go`. Changing the key means a release with the new public key, installed over SSH or signed with the old key, before releases are signed with the new one.
+
+## The update policy's signature
+
+Automatic updates run only on a policy signed with PayRam's **policy key**, a different key from the release key above: it can only choose among published PayRam versions. The policy and its key live in `payram-scripts` (`updater-configs/upgrade-policy.json`, `.sig` and `.pub`; `.github/workflows/update-policy.yml` signs it). The public half is also `SigningPublicKey` in `internal/policy/signature.go`; while that is empty, nothing installs by itself.
+
+```bash
+openssl genpkey -algorithm ed25519 -out policy-key.pem     # keep offline, in two places
+openssl pkey -in policy-key.pem -pubout -outform DER | tail -c 32 | openssl base64 -A
+```
+
+Put the printed value in both places, and the private key in the `UPDATE_POLICY_SIGNING_KEY` secret of the `update-policy` environment in `payram-scripts`.
 
 ## Testing a release
 

@@ -17,6 +17,8 @@ read a command line while it runs), and that the database was reached as the
 test/e2e/run.sh                      # every scenario, in order (about an hour)
 test/e2e/run.sh happy_upgrade        # one or more scenarios by name
 E2E_OLD=3.9.0 E2E_NEW=3.10.0 test/e2e/run.sh
+# side by side: each run with its own names, images, ports and folder
+E2E_NAME=payram-a E2E_IMAGE_REPO=payram-a/payram E2E_PORT_SHIFT=100 E2E_WORK_DIR=/tmp/a E2E_OLD=3.12.0 E2E_NEW=3.14.0 test/e2e/run.sh automatic_update
 E2E_KEYS_VERSION=3.14.0 E2E_KEYS_NEXT=3.14.1 test/e2e/run.sh keys_in_file
 ```
 
@@ -47,6 +49,8 @@ update flow (`internal/switchover`, `internal/http/upgrade_*.go`) changes.
 | `money_moved_not_restored` | fresh old | update to a build that migrates, then never answers; a sweep is started meanwhile | `UPGRADE_MONEY_MOVED_NOT_RESTORED`: not restored, not switched back; the new version runs as it was, the old one stays stopped |
 | `auto_remove_refused` | fresh old, started with `--rm` (as the DigitalOcean unit does) | update to `E2E_NEW` | `CONTAINER_NOT_REPLACEABLE`; the container is not touched and keeps running |
 | `keys_in_file` | fresh `E2E_KEYS_VERSION` (v3.14 or later; skipped without it) | `backup create`, delete the key, `backup restore --mode db-only`; then, with `E2E_KEYS_NEXT`, update to it | install-key marker present and no `AES_KEY` in the environment; the keys are a separate `.keys.tar` next to the dump, mode 600, not in the dump; restore puts them back; the updated container has no `AES_KEY` and the same key |
+| `automatic_update` | fresh `E2E_OLD`, a policy signed by this run's own key | turn automatic updates on; then a manual mark, a changed file, an older file, and at last a good one; restart the updater in between, with two days passed | nothing starts before its time or from a policy that is marked manual, changed or older; then one update to `E2E_NEW` runs by itself; history says `automatic` and from which version |
+| `automatic_update_switches_back` | fresh old | an automatic update to a build that never answers | restored and switched back; `paused`, also after a restart |
 
 `keys_in_file` needs a release image that keeps its keys in files; none was
 published when it was written, so it has not been run yet. Run it before the

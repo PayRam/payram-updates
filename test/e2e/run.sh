@@ -9,7 +9,7 @@
 # else able to start on its own, and the database's marker row intact.
 #
 # Test-only images (a version whose API never answers, one that exits) are
-# built locally under payram-e2e/payram; nothing touches payramapp/payram
+# built locally under $IMAGE_REPO; nothing touches payramapp/payram
 # tags or any other container. Needs Docker, Go, curl, python3, ~8 GB disk.
 #
 # Usage: test/e2e/run.sh [scenario ...]   (default: all, in order)
@@ -25,10 +25,15 @@ E="${E2E_WORK_DIR:-${TMPDIR:-/tmp}/payram-updater-e2e}"
 mkdir -p "$E"
 E="$(cd "$E" && pwd)"
 BIN="$E/payram-updater"
-NAME=payram-e2e
-UPORT=25670
-HPORT=18080
-SPORT=18443
+NAME="${E2E_NAME:-payram-e2e}"
+IMAGE_REPO="${E2E_IMAGE_REPO:-payram-e2e/payram}"
+# E2E_PORT_SHIFT moves every port, so runs with their own E2E_NAME,
+# E2E_IMAGE_REPO and E2E_WORK_DIR can go side by side.
+SHIFT="${E2E_PORT_SHIFT:-0}"
+UPORT=$((25670 + SHIFT))
+HPORT=$((18080 + SHIFT))
+SPORT=$((18443 + SHIFT))
+DPORT=$((15432 + SHIFT))
 AES=6b1f0e1d2c3b4a5968778695a4b3c2d1e0f1a2b3c4d5e6f708192a3b4c5d6e7f
 HEALTH_URL="http://127.0.0.1:$HPORT"
 REAL_DOCKER="${REAL_DOCKER:-$(command -v docker)}"
@@ -43,7 +48,10 @@ export E2E_ARGV_LOG="$E/docker-argv.log"
 : > "$E2E_ARGV_LOG"
 mkdir -p "$E2E_FAIL_DIR" "$E/state" "$E/backups"
 cp "$REPO/test/e2e/docker-shim.sh" "$E/docker" && chmod 755 "$E/docker"
-(cd "$REPO" && go build -o "$BIN" ./cmd/payram-updater) || { echo "build failed"; exit 1; }
+# A key pair of this run signs its policies; its public half is built in.
+[ -f "$E/policy-key.pem" ] || openssl genpkey -algorithm ed25519 -out "$E/policy-key.pem" 2>/dev/null
+POLICY_KEY="$(openssl pkey -in "$E/policy-key.pem" -pubout -outform DER | tail -c 32 | openssl base64 -A)"
+(cd "$REPO" && go build -ldflags "-X github.com/payram/payram-updater/internal/policy.SigningPublicKey=$POLICY_KEY" -o "$BIN" ./cmd/payram-updater) || { echo "build failed"; exit 1; }
 
 log() { printf '\n[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
 pass() { printf '  PASS %s\n' "$*"; }
@@ -100,31 +108,31 @@ fresh_payram() {
   log "Fresh PayRam $version ($layout layout, key in $key)"
   $REAL_DOCKER rm -f $NAME $NAME-next $NAME-previous $NAME-failed >/dev/null 2>&1
   $REAL_DOCKER ps -a --format '{{.Names}}' | grep "^$NAME-previous-" | xargs -r $REAL_DOCKER rm -f >/dev/null 2>&1
-  $REAL_DOCKER volume rm payram-e2e-core payram-e2e-log payram-e2e-db >/dev/null 2>&1
+  $REAL_DOCKER volume rm $NAME-core $NAME-log $NAME-db >/dev/null 2>&1
   rm -rf "$E/state" "$E/backups" "$E/host"; mkdir -p "$E/state" "$E/backups"
-  local opts=() ssl="" data=payram-e2e-core
+  local opts=() ssl="" data=$NAME-core
   case "$layout" in
     default)
-      opts=(--restart unless-stopped -p "127.0.0.1:$HPORT:80" -p 127.0.0.1:15432:5432
-            -v payram-e2e-core:/root/payram -v payram-e2e-log:/var/log)
+      opts=(--restart unless-stopped -p "127.0.0.1:$HPORT:80" -p "127.0.0.1:$DPORT:5432"
+            -v $NAME-core:/root/payram -v $NAME-log:/var/log)
       HEALTH_URL="http://127.0.0.1:$HPORT" ;;
     setup|https)
       make_certs; mkdir -p "$E/host/core" "$E/host/log"; ssl=/etc/letsencrypt; data="$E/host/core"
       opts=(--restart unless-stopped -v "$E/host/core:/root/payram" -v "$E/host/log:/var/log" -v "$E/certs:/etc/letsencrypt:ro")
       if [ "$layout" = setup ]; then
-        opts+=(-p "127.0.0.1:$HPORT:80" -p "127.0.0.1:$SPORT:443" -p 127.0.0.1:15432:5432)
+        opts+=(-p "127.0.0.1:$HPORT:80" -p "127.0.0.1:$SPORT:443" -p "127.0.0.1:$DPORT:5432")
       else
         opts+=(-p "127.0.0.1:$SPORT:443")
       fi
       HEALTH_URL="https://127.0.0.1:$SPORT" ;;
     autoremove)
-      opts=(--rm -p "127.0.0.1:$HPORT:80" -v payram-e2e-core:/root/payram -v payram-e2e-log:/var/log)
+      opts=(--rm -p "127.0.0.1:$HPORT:80" -v $NAME-core:/root/payram -v $NAME-log:/var/log)
       HEALTH_URL="http://127.0.0.1:$HPORT" ;;
   esac
   local key_env=(-e "AES_KEY=$AES")
   if [ "$key" = file ]; then
     # The key goes in on stdin, so it is on no command line.
-    printf '%s' "$AES" | $REAL_DOCKER run --rm -i --entrypoint sh -v "$data:/root/payram" payram-e2e/payram:$version \
+    printf '%s' "$AES" | $REAL_DOCKER run --rm -i --entrypoint sh -v "$data:/root/payram" $IMAGE_REPO:$version \
       -c 'mkdir -p /root/payram/keys && cat > /root/payram/keys/install.key && chmod 0400 /root/payram/keys/install.key' \
       || { fail "could not write keys/install.key for PayRam $version"; return 1; }
     key_env=()
@@ -134,8 +142,8 @@ fresh_payram() {
     -e POSTGRES_HOST=localhost -e POSTGRES_PORT=5432 -e POSTGRES_DATABASE=payram \
     -e POSTGRES_USERNAME=payram -e POSTGRES_PASSWORD=payram123 -e SSL_CERT_PATH=$ssl \
     -e PAYMENTS_APP_SERVER_URL=https://x.payram.com -e PAYRAM_E2E_EMPTY= \
-    -v payram-e2e-db:/var/lib/payram/db/postgres \
-    payram-e2e/payram:$version >/dev/null || { fail "could not start PayRam $version"; return 1; }
+    -v $NAME-db:/var/lib/payram/db/postgres \
+    $IMAGE_REPO:$version >/dev/null || { fail "could not start PayRam $version"; return 1; }
   if wait_payram_healthy 600; then pass "PayRam $version healthy"; else fail "PayRam $version never healthy"; return 1; fi
   sql "create table if not exists e2e_marker(id int); insert into e2e_marker values (42);" >/dev/null
 }
@@ -154,7 +162,7 @@ updater_env() {
       DOCKER_BIN="$E/docker" REAL_DOCKER="$REAL_DOCKER" E2E_FAIL_DIR="$E2E_FAIL_DIR" E2E_ARGV_LOG="$E2E_ARGV_LOG" \
       STATE_DIR="$E/state" BACKUP_DIR="$E/backups" \
       POLICY_URL="$E/policy.json" RUNTIME_MANIFEST_URL="$E/manifest.json" \
-      IMAGE_REPO_OVERRIDE=payram-e2e/payram UPDATER_PORT=$UPORT \
+      IMAGE_REPO_OVERRIDE=$IMAGE_REPO UPDATER_PORT=$UPORT \
       EXECUTION_MODE=execute HEALTH_CHECK_TIMEOUT_SECONDS="${HC:-600}" FETCH_TIMEOUT_SECONDS=10 "$@"
 }
 
@@ -234,7 +242,7 @@ expect_job() {
 # restart policy unless-stopped; no other payram-e2e* container running or able
 # to restart on its own; the marker row survives.
 expect_payram() {
-  local image="payram-e2e/payram:$1"
+  local image="$IMAGE_REPO:$1"
   local got
   got=$($REAL_DOCKER inspect -f '{{.Config.Image}}|{{.State.Running}}|{{.HostConfig.RestartPolicy.Name}}' $NAME 2>/dev/null)
   [ "$got" = "$image|true|unless-stopped" ] && pass "$NAME runs $1 (restart unless-stopped)" || fail "$NAME is '$got', want $image|true|unless-stopped"
@@ -321,8 +329,8 @@ scenario_happy_upgrade() {
   echo "$ports" | grep -q "80/tcp -> 127.0.0.1:$HPORT" && pass "loopback-only host port kept" || fail "ports: $ports"
   echo "$ports" | grep -q "5432" && fail "database port still published: $ports" || pass "database port no longer published"
   mounts=$($REAL_DOCKER inspect -f '{{range .Mounts}}{{.Type}}:{{.Name}}->{{.Destination}} {{end}}' $NAME)
-  echo "$mounts" | grep -q "volume:payram-e2e-db->/var/lib/payram/db/postgres" && pass "data volume mounted by name" || fail "mounts: $mounts"
-  $REAL_DOCKER image inspect payram-e2e/payram:${OLD}${ARCH} >/dev/null 2>&1 && pass "previous image kept for a manual rollback" || fail "previous image pruned"
+  echo "$mounts" | grep -q "volume:$NAME-db->/var/lib/payram/db/postgres" && pass "data volume mounted by name" || fail "mounts: $mounts"
+  $REAL_DOCKER image inspect $IMAGE_REPO:${OLD}${ARCH} >/dev/null 2>&1 && pass "previous image kept for a manual rollback" || fail "previous image pruned"
   ls "$E/backups" | head -3
   perms=$(python3 -c 'import os,sys; print(" ".join(sorted({oct(os.stat(f).st_mode & 0o777)[2:] for f in sys.argv[1:]})))' "$E/backups"/*)
   [ "$perms" = 600 ] && pass "backups are readable by their owner only (mode 600)" || fail "backup modes: $perms"
@@ -481,7 +489,7 @@ scenario_money_moved_not_restored() {
     && pass "a sweep was started by the new version (simulated)" || fail "could not insert the sweep lock: $(sql 'select 1')"
   wait_job_done 1500
   expect_job FAILED UPGRADE_MONEY_MOVED_NOT_RESTORED HEALTHCHECK_FAILED
-  [ "$($REAL_DOCKER inspect -f '{{.Config.Image}}|{{.State.Running}}' $NAME)" = "payram-e2e/payram:99.0.1${ARCH}|true" ] \
+  [ "$($REAL_DOCKER inspect -f '{{.Config.Image}}|{{.State.Running}}' $NAME)" = "$IMAGE_REPO:99.0.1${ARCH}|true" ] \
     && pass "$NAME was left on the new version, running" || fail "$NAME: $($REAL_DOCKER inspect -f '{{.Config.Image}}|{{.State.Status}}' $NAME)"
   [ "$($REAL_DOCKER inspect -f '{{.State.Running}}|{{.HostConfig.RestartPolicy.Name}}' $NAME-previous)" = "false|no" ] \
     && pass "$NAME-previous kept stopped with restart=no" || fail "$NAME-previous: $($REAL_DOCKER inspect -f '{{.State.Status}}|{{.HostConfig.RestartPolicy.Name}}' $NAME-previous)"
@@ -519,12 +527,12 @@ ensure_test_images() {
   for v in "$OLD" "$NEW"; do
     $REAL_DOCKER image inspect "payramapp/payram:${v}${ARCH}" >/dev/null 2>&1 || $REAL_DOCKER pull -q "payramapp/payram:${v}${ARCH}" >/dev/null
   done
-  $REAL_DOCKER image inspect payram-e2e/payram:${OLD}${ARCH} >/dev/null 2>&1 || $REAL_DOCKER tag payramapp/payram:${OLD}${ARCH} payram-e2e/payram:${OLD}${ARCH}
-  $REAL_DOCKER image inspect payram-e2e/payram:${NEW}${ARCH} >/dev/null 2>&1 || $REAL_DOCKER tag payramapp/payram:${NEW}${ARCH} payram-e2e/payram:${NEW}${ARCH}
+  $REAL_DOCKER image inspect $IMAGE_REPO:${OLD}${ARCH} >/dev/null 2>&1 || $REAL_DOCKER tag payramapp/payram:${OLD}${ARCH} $IMAGE_REPO:${OLD}${ARCH}
+  $REAL_DOCKER image inspect $IMAGE_REPO:${NEW}${ARCH} >/dev/null 2>&1 || $REAL_DOCKER tag payramapp/payram:${NEW}${ARCH} $IMAGE_REPO:${NEW}${ARCH}
   # Built from the new release: 99.0.1 runs its migrations but the API is
   # unreachable through nginx; 99.0.2 exits as soon as it starts.
-  $REAL_DOCKER image inspect payram-e2e/payram:99.0.1${ARCH} >/dev/null 2>&1 || printf '%s\n' "FROM payramapp/payram:${NEW}${ARCH}" 'RUN sed -i "s#location /api/v1/ {#location /api/v1-disabled/ {#" /etc/nginx/payram-locations.conf' | $REAL_DOCKER build -q -t payram-e2e/payram:99.0.1${ARCH} - >/dev/null
-  $REAL_DOCKER image inspect payram-e2e/payram:99.0.2${ARCH} >/dev/null 2>&1 || printf '%s\n' "FROM payramapp/payram:${NEW}${ARCH}" 'ENTRYPOINT ["sh", "-c", "echo broken build; exit 3"]' | $REAL_DOCKER build -q -t payram-e2e/payram:99.0.2${ARCH} - >/dev/null
+  $REAL_DOCKER image inspect $IMAGE_REPO:99.0.1${ARCH} >/dev/null 2>&1 || printf '%s\n' "FROM payramapp/payram:${NEW}${ARCH}" 'RUN sed -i "s#location /api/v1/ {#location /api/v1-disabled/ {#" /etc/nginx/payram-locations.conf' | $REAL_DOCKER build -q -t $IMAGE_REPO:99.0.1${ARCH} - >/dev/null
+  $REAL_DOCKER image inspect $IMAGE_REPO:99.0.2${ARCH} >/dev/null 2>&1 || printf '%s\n' "FROM payramapp/payram:${NEW}${ARCH}" 'ENTRYPOINT ["sh", "-c", "echo broken build; exit 3"]' | $REAL_DOCKER build -q -t $IMAGE_REPO:99.0.2${ARCH} - >/dev/null
 }
 
 cli() { ( cd "$E" && updater_env "$BIN" "$@" ); }
@@ -605,8 +613,100 @@ ensure_keys_images() {
   for v in "$KEYS_VERSION" "$KEYS_NEXT"; do
     [ -n "$v" ] || continue
     $REAL_DOCKER image inspect "payramapp/payram:${v}${ARCH}" >/dev/null 2>&1 || $REAL_DOCKER pull -q "payramapp/payram:${v}${ARCH}" >/dev/null
-    $REAL_DOCKER image inspect payram-e2e/payram:${v}${ARCH} >/dev/null 2>&1 || $REAL_DOCKER tag payramapp/payram:${v}${ARCH} payram-e2e/payram:${v}${ARCH}
+    $REAL_DOCKER image inspect $IMAGE_REPO:${v}${ARCH} >/dev/null 2>&1 || $REAL_DOCKER tag payramapp/payram:${v}${ARCH} $IMAGE_REPO:${v}${ARCH}
   done
+}
+
+# auto_policy SEQUENCE LATEST MARK: a signed policy whose newest release is
+# LATEST, with every release after $OLD marked MARK.
+auto_policy() {
+  python3 - "$E/policy.json" "$1" "$2" "$3" "$OLD" "$NEW" <<'PY'
+import json,sys
+path,sequence,latest,mark,old,new=sys.argv[1:]
+info={v:{"auto_update":mark,"manual_reason":"Read this first.","summary":"What is new in "+v+"."} for v in (new,latest)}
+json.dump({"schema_version":1,"sequence":int(sequence),"latest":latest,"updater_api_init_version":"1.9.6","arch_support":{"arm64":"1.9.1"},
+  "breakpoints":[],"releases":list(dict.fromkeys([latest,new,old])),"release_info":info},open(path,"w"))
+PY
+  { printf 'payram-update-policy v1\n'; cat "$E/policy.json"; } > "$E/policy.message"
+  openssl pkeyutl -sign -inkey "$E/policy-key.pem" -rawin -in "$E/policy.message" -out "$E/policy.signature"
+  openssl base64 -A -in "$E/policy.signature" > "$E/policy.json.sig"
+}
+
+auto_status() { curl -s -m 60 "http://127.0.0.1:$UPORT/auto-update"; }
+
+expect_auto() { # STATUS [TARGET]
+  local answer; answer=$(auto_status)
+  [ "$(field status <<<"$answer")" = "$1" ] && [ "$(field target <<<"$answer")" = "${2:-}" ] \
+    && pass "automatic updates: $1 ${2:-}" || fail "automatic updates: $answer, want $1 ${2:-}"
+}
+
+# two_days_pass moves what the updater remembers back: the wait is over.
+two_days_pass() {
+  python3 - "$E/state" <<'PY'
+import datetime,json,os,sys
+def back(path,key):
+    if not os.path.exists(path): return
+    d=json.load(open(path)); at=datetime.datetime.fromisoformat(d[key][:19])-datetime.timedelta(days=2)
+    d[key]=at.strftime("%Y-%m-%dT%H:%M:%SZ"); json.dump(d,open(path,"w"))
+back(sys.argv[1]+"/auto-update-state.json","allowedSince")
+PY
+}
+
+# From $OLD to $NEW with nobody clicking: it waits, a restart does not hurry
+# it, a manual mark or an unsigned policy stops it, and then it installs once.
+scenario_automatic_update() {
+  fresh_payram ${OLD}${ARCH} || return
+  auto_policy 1 "$NEW" allowed
+  HC=600 start_updater
+  expect_auto off
+  local answer; answer=$(cli auto-update on)
+  grep -q "Automatic updates: on" <<<"$answer" && pass "payram-updater auto-update on" || fail "auto-update on: $answer"
+  expect_auto waiting "$NEW"
+  local id; id=$($REAL_DOCKER inspect -f '{{.Id}}' $NAME)
+
+  stop_updater; two_days_pass; auto_policy 2 "$NEW" manual
+  HC=600 start_updater; sleep 5
+  expect_auto manual_required "$NEW"
+  stop_updater; auto_policy 3 "$NEW" allowed; echo >> "$E/policy.json"
+  HC=600 start_updater; sleep 5
+  expect_auto untrusted_policy
+  stop_updater; auto_policy 1 "$NEW" allowed
+  HC=600 start_updater; sleep 5
+  expect_auto untrusted_policy
+  stop_updater; auto_policy 4 "$NEW" allowed
+  HC=600 start_updater; sleep 5
+  expect_auto waiting "$NEW"
+  [ "$($REAL_DOCKER inspect -f '{{.Id}}' $NAME)" = "$id" ] && pass "PayRam's container was not touched so far" || fail "container changed"
+
+  stop_updater; two_days_pass
+  HC=600 start_updater
+  wait_job_state READY 5 || wait_job_done 1500
+  status > "$E/last-status.json"
+  expect_job READY
+  expect_payram ${NEW}${ARCH}
+  local last; last=$(curl -s "http://127.0.0.1:$UPORT/history?type=upgrade&limit=1" | python3 -c 'import json,sys; e=json.load(sys.stdin)["events"][0]; print(e["status"],e["data"].get("source"),e["data"].get("fromVersion"),e["data"].get("resolvedTarget"))')
+  [ "$last" = "succeeded automatic $OLD $NEW" ] && pass "history: $last" || fail "history: $last"
+  expect_auto up_to_date
+  curl -s "http://127.0.0.1:$UPORT/releases" | grep -q "What is new in $NEW." && pass "release notes are served" || fail "no release notes"
+}
+
+# A release that never answers: switched back, and left alone after that.
+scenario_automatic_update_switches_back() {
+  fresh_payram ${OLD}${ARCH} || return
+  auto_policy 1 99.0.1 allowed
+  HC=120 start_updater
+  cli auto-update on >/dev/null
+  stop_updater; two_days_pass
+  HC=120 start_updater
+  wait_job_done 1500
+  expect_job FAILED UPGRADE_ROLLED_BACK_RESTORED HEALTHCHECK_FAILED
+  expect_payram ${OLD}${ARCH}
+  expect_auto paused 99.0.1
+  local job; job=$(status | field jobId)
+  stop_updater; two_days_pass
+  HC=120 start_updater; sleep 8
+  [ "$(status | field jobId)" = "$job" ] && pass "not tried again after a restart" || fail "started again: $(status)"
+  expect_auto paused 99.0.1
 }
 
 write_config
@@ -614,9 +714,10 @@ ensure_test_images
 [ $# -eq 0 ] && set -- rollback_after_migrations container_exits pull_fails concurrent_click manual_mode_token backup_fails \
   happy_upgrade db_only_restore killed_mid_update sigterm_mid_update start_fails full_recovery \
   interrupted_old_updater_job setup_script_install https_only_install auto_remove_refused \
-  money_moved_not_restored keys_in_file
+  money_moved_not_restored keys_in_file automatic_update automatic_update_switches_back
 for s in "$@"; do
   ensure_test_images
+  write_config
   log "=== $s ==="
   "scenario_$s"
 done

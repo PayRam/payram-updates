@@ -91,7 +91,7 @@ func (s *Server) runUpgrade(ctx context.Context, job *jobs.Job, plan *UpgradePla
 	}
 	// The release this update started from (job.FromVersion moves with each hop).
 	startedFrom := container.ReleaseVersion(current.Labels, current.ImageTag, job.FromVersion)
-	job.StartedFrom = startedFrom
+	job.StartedFrom = baseVersionTag(startedFrom)
 
 	if isDryRun {
 		s.executeDryRun(job, imageRepo, tag, containerName, spec)
