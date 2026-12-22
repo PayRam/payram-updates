@@ -69,7 +69,7 @@ as_before 3.14.0
 check "the history says it was automatic" bash -c "curl -s '$api/history?type=upgrade' | grep -q '\"source\":\"automatic\"'"
 
 step "broken releases, from a registry of this server"
-docker run -d --name registry -p 127.0.0.1:5000:5000 registry:2 >/dev/null; sleep 3
+docker run -d --name registry --restart always -p 127.0.0.1:5000:5000 registry:2 >/dev/null; sleep 3
 printf '%s\n' "FROM payramapp/payram:3.14.0" 'RUN sed -i "s#location /api/v1/ {#location /api/v1-disabled/ {#" /etc/nginx/payram-locations.conf' | docker build -q -t localhost:5000/payram:99.0.1 - >/dev/null
 docker push -q localhost:5000/payram:99.0.1 >/dev/null; docker rmi localhost:5000/payram:99.0.1 >/dev/null
 sign_policy 2 99.0.1; payram-updater auto-update off >/dev/null; set_env IMAGE_REPO_OVERRIDE localhost:5000/payram; set_env TARGET_CONTAINER_NAME payram; set_env HEALTH_CHECK_TIMEOUT_SECONDS 90; systemctl restart payram-updater; updater_up
@@ -82,15 +82,20 @@ systemctl kill -s KILL payram-updater; sleep 15; check "systemd started it again
 as_before 3.14.0
 
 step "the updater is stopped in the middle (a server shutting down)"
-update_to 99.0.1; wait_verifying; systemctl stop payram-updater; systemctl start payram-updater; updater_up; wait_job; ended UPGRADE_ROLLED_BACK
+update_to 99.0.1; check "it was checking the new version" wait_verifying; systemctl stop payram-updater; systemctl start payram-updater; updater_up; wait_job; ended UPGRADE_ROLLED_BACK
 as_before 3.14.0
 
 step "Docker restarts in the middle"
-update_to 99.0.1; wait_verifying; systemctl restart docker; sleep 5; wait_job; echo "     $(job state) $(job failureCode) $(job causeCode)"; job message | cut -c1-400
+update_to 99.0.1; check "it was checking the new version" wait_verifying; systemctl restart docker; sleep 5; wait_job; ended UPGRADE_ROLLED_BACK
 as_before 3.14.0
 
 step "Docker is away for a minute in the middle"
-update_to 99.0.1; wait_verifying; systemctl stop docker.socket docker; sleep 60; systemctl start docker; wait_job; echo "     $(job state) $(job failureCode) $(job causeCode)"; job message | cut -c1-400
+sleep 10; update_to 99.0.1; check "it was checking the new version" wait_verifying; systemctl stop docker.socket docker; sleep 60; systemctl start docker; wait_job; ended UPGRADE_ROLLED_BACK; job message | cut -c1-500 | sed "s/^/     /"
+as_before 3.14.0
+
+step "Docker is away while the updater puts PayRam back"
+sleep 10; update_to 99.0.1; check "it was checking the new version" wait_verifying; for _ in $(seq 200); do journalctl -u payram-updater -n 40 --no-pager -o cat | grep -q "Checking whether the new version\|starting only its database\|Reading the database" && break; sleep 1; done
+systemctl stop docker.socket docker; sleep 60; systemctl start docker; wait_job 180; echo "     $(job state) $(job failureCode) $(job causeCode)"; job message | cut -c1-500 | sed "s/^/     /"
 as_before 3.14.0
 
 step "today's installer updates PayRam on a server with this updater"
