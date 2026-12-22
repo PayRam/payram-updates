@@ -27,6 +27,8 @@ type fakeContainer struct {
 	status   string
 	restart  string
 	restarts int
+	// startedAt changes when Docker itself restarts and starts it again.
+	startedAt string
 	// locked models core's rollback marker (/run/payram-rollback-prepared)
 	// in the container's own filesystem: written by `payram prepare-rollback`,
 	// it makes the container exit at once on every start and restart until
@@ -213,7 +215,7 @@ func (d *fakeDocker) State(_ context.Context, name string) (dockerexec.Container
 	if !ok {
 		return dockerexec.ContainerState{}, nil
 	}
-	return dockerexec.ContainerState{Exists: true, Running: c.running, Status: c.status, RestartCount: c.restarts, Image: c.image, HasStarted: c.status != "created"}, nil
+	return dockerexec.ContainerState{Exists: true, Running: c.running, Status: c.status, RestartCount: c.restarts, StartedAt: c.startedAt, Image: c.image, HasStarted: c.status != "created"}, nil
 }
 
 // fakeProbe answers like the PayRam that currently runs as "payram" would:

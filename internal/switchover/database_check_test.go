@@ -468,6 +468,40 @@ func TestPrepareSwitchBack_ItIsSavedThatTheVersionRanBeforeAnythingChanges(t *te
 	}
 }
 
+// A Docker that restarted starts the failed version again: its start-up, with
+// its migrations, may run right over the check and the restore (seen on a real
+// server). It is stopped, and its database is judged on its own.
+func TestPrepareSwitchBack_AVersionDockerStartedAgainIsStoppedFirst(t *testing.T) {
+	for _, when := range []string{"before the check", "just before its restart policy went off"} {
+		t.Run(when, func(t *testing.T) {
+			w, d, db, programs, job := failedUpdate(t, migrated)
+			job.NewVersionStartedAt, d.containers["payram"].startedAt = "10:00", "10:00"
+			if when == "before the check" {
+				d.containers["payram"].startedAt = "10:05"
+			} else {
+				w.Docker = startsAgain{d}
+			}
+			outcome, _, _ := w.PrepareSwitchBack(context.Background(), job, func(DatabaseVerdict) bool { return true })
+			if outcome != SwitchBackAfterRestore || !strings.HasPrefix(strings.Join(db.restores, ""), "payram-updater-dbcheck:") {
+				t.Errorf("got %d, restored through %v, want the database on its own", outcome, db.restores)
+			}
+			if c := d.containers["payram"]; c.running || c.restart != "no" || len(programs.running["payram"]) == 0 {
+				t.Errorf("payram = %+v, programs %v: want it stopped, not worked in", c, programs.running)
+			}
+		})
+	}
+}
+
+// startsAgain is a Docker that restarted right before a policy was changed.
+type startsAgain struct{ *fakeDocker }
+
+func (s startsAgain) UpdateRestartPolicy(ctx context.Context, name, policy string) error {
+	if name == "payram" {
+		s.containers[name].startedAt = "10:05"
+	}
+	return s.fakeDocker.UpdateRestartPolicy(ctx, name, policy)
+}
+
 func TestPrepareSwitchBack_StartsAVersionAgainThatHadRestartedAndRan(t *testing.T) {
 	for restarts, wantRunning := range map[int]bool{1: true, 3: false} {
 		w, d, db, _, job := failedUpdate(t, nil)

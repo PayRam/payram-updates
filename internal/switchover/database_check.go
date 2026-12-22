@@ -348,8 +348,10 @@ func (w *Switch) CheckDatabase(ctx context.Context, job *jobs.Job) DatabaseVerdi
 		return unreadable(name, "the updater has no access to the database")
 	}
 	// One that has restarted even once can die again at any moment, and Docker
-	// would start it on the database just restored: it counts as not running.
-	running := state.Running && state.Status != "restarting" && state.RestartCount == 0
+	// would start it on the database just restored; and one started again by a
+	// Docker that itself restarted may be in the middle of its start-up, whose
+	// migrations would run over the restore. Both count as not running.
+	running := state.Running && state.Status != "restarting" && state.RestartCount == 0 && state.StartedAt == job.NewVersionStartedAt
 	if running {
 		// Nor may one that dies during the check come back by itself
 		// (LeaveFailedVersion undoes this). Saved first: after a power cut
@@ -361,6 +363,14 @@ func (w *Switch) CheckDatabase(ctx context.Context, job *jobs.Job) DatabaseVerdi
 		if err := w.Docker.UpdateRestartPolicy(ctx, name, "no"); err != nil {
 			return unreadable(name, "the new version's container could not be kept from restarting (%s)", shortError(err))
 		}
+		// From here Docker does not start it again; it may have just before.
+		if now, err := w.Docker.State(ctx, name); err != nil {
+			return unreadable(name, "the new version's container could not be read (%s)", shortError(err))
+		} else if now.StartedAt != state.StartedAt || !now.Running {
+			running, state = false, now
+		}
+	}
+	if running {
 		if err := w.stopFailedVersionPrograms(ctx, job, name); err != nil {
 			// A container in a restart loop answers "is restarting".
 			now, stateErr := w.Docker.State(ctx, name)
