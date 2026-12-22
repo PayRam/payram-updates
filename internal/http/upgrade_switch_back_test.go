@@ -29,6 +29,8 @@ type switchDocker struct {
 	calls       []string        // "start payram", "restart payram", ...
 	failStart   map[string]bool // containers whose start fails
 	failRestart bool            // every restart fails
+	// awayAfterStart: once payram was started, reading a container's state fails.
+	awayAfterStart, away bool
 }
 
 type dockerContainer struct {
@@ -71,6 +73,7 @@ func (d *switchDocker) Start(_ context.Context, name string) error {
 	if c.locked {
 		c.status = "exited"
 	}
+	d.away = d.awayAfterStart && name == "payram"
 	return nil
 }
 
@@ -147,6 +150,9 @@ func (d *switchDocker) UpdateRestartPolicy(_ context.Context, name, policy strin
 func (d *switchDocker) State(_ context.Context, name string) (dockerexec.ContainerState, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.away {
+		return dockerexec.ContainerState{}, errors.New("Cannot connect to the Docker daemon")
+	}
 	c, ok := d.containers[name]
 	if !ok {
 		return dockerexec.ContainerState{}, nil
@@ -179,6 +185,7 @@ type switchBackDatabase struct {
 	restores   int
 	// fittedFor are the containers a restored database was made to fit.
 	fittedFor []string
+	fitErr    error
 }
 
 func (f *switchBackDatabase) StartAlone(context.Context, string, string) error  { return nil }
@@ -190,7 +197,7 @@ func (f *switchBackDatabase) FitForOlderData(_ context.Context, _, previous stri
 		previous += " (login kept)"
 	}
 	f.fittedFor = append(f.fittedFor, previous)
-	return nil
+	return f.fitErr
 }
 func (f *switchBackDatabase) ReadState(context.Context, string) (*jobs.DatabaseState, error) {
 	f.mu.Lock()
@@ -266,6 +273,76 @@ func failedUpdateServer(t *testing.T, db *switchBackDatabase, newStatus string) 
 
 func runFailedSwitchBack(srv *Server, job *jobs.Job) {
 	srv.putPayramBack(context.Background(), srv.newSwitch(), job, "HEALTHCHECK_FAILED", "PayRam did not answer its health check within 10m0s", true)
+}
+
+// Docker goes away in the last steps: each is repeated once it is back.
+func TestPutPayramBack_TriesTheLastStepsAgainOnceDockerIsBack(t *testing.T) {
+	for name, tc := range map[string]struct {
+		db      *switchBackDatabase
+		breakIt func(*switchDocker, *switchBackDatabase)
+		fixIt   func(*switchDocker, *switchBackDatabase)
+	}{
+		"while the old container is started": {
+			&switchBackDatabase{now: stateAtBackup()},
+			func(d *switchDocker, _ *switchBackDatabase) { d.failStart = map[string]bool{"payram": true} },
+			func(d *switchDocker, _ *switchBackDatabase) { d.failStart = nil },
+		},
+		"right after it was started": {
+			&switchBackDatabase{now: stateAtBackup()},
+			func(d *switchDocker, _ *switchBackDatabase) { d.awayAfterStart = true },
+			func(d *switchDocker, _ *switchBackDatabase) { d.awayAfterStart, d.away = false, false },
+		},
+		"while the restored database is made to fit": {
+			&switchBackDatabase{now: stateMigrated("w1")},
+			func(_ *switchDocker, db *switchBackDatabase) { db.fitErr = errors.New("no container") },
+			func(_ *switchDocker, db *switchBackDatabase) { db.fitErr = nil },
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv, docker, job, _ := failedV314UpdateOn(t, tc.db, "running", &prepareExec{result: dockerexec.ExecResult{Stdout: []byte(`{"ok":true,"changed":true}` + "\n")}})
+			waits := 0
+			wire := srv.switchWiring
+			srv.switchWiring = func(sw *switchover.Switch) {
+				wire(sw)
+				sw.WaitForDocker = func(context.Context) bool {
+					waits++
+					docker.mu.Lock()
+					defer docker.mu.Unlock()
+					tc.fixIt(docker, tc.db)
+					return true
+				}
+			}
+			tc.breakIt(docker, tc.db)
+			runFailedSwitchBack(srv, job)
+
+			saved, _ := srv.jobStore.LoadLatest()
+			if saved.FailureCode != jobs.FailureUpgradeRolledBack && saved.FailureCode != jobs.FailureUpgradeRolledBackRestored {
+				t.Errorf("job %s: %s", saved.FailureCode, saved.Message)
+			}
+			if c := docker.get("payram"); waits != 1 || c.image != "payramapp/payram:3.12.0" || c.status != "running" {
+				t.Errorf("after %d waits payram = %+v, want 3.12.0 running after one (%v)", waits, c, docker.calls)
+			}
+		})
+	}
+}
+
+// Going back to a v3.14 that prepare-rollback locked means replacing its
+// container. When that fails, half of it cannot be told from all of it, so the
+// switch back is not repeated.
+func TestPutPayramBack_AFailedReplacementOfALockedContainerIsNotRepeated(t *testing.T) {
+	srv, docker, job := failedUpdateBetween(t, &prepareExec{}, "3.14.0", "3.13.0")
+	docker.containers["payram-previous"].locked = true
+	waits := 0
+	wire := srv.switchWiring
+	srv.switchWiring = func(sw *switchover.Switch) {
+		wire(sw)
+		sw.RecreateSpec = nil // its settings cannot be read
+		sw.WaitForDocker = func(context.Context) bool { waits++; return true }
+	}
+	runFailedSwitchBack(srv, job)
+	if saved, _ := srv.jobStore.LoadLatest(); saved.FailureCode != jobs.FailureRollbackFailed || waits != 0 {
+		t.Errorf("job %s after %d waits (%v)", saved.FailureCode, waits, docker.calls)
+	}
 }
 
 func TestPutPayramBack_TellsWhatHappenedToTheDatabase(t *testing.T) {

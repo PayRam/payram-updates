@@ -251,6 +251,13 @@ func (s *Server) failStep(ctx context.Context, sw *switchover.Switch, job *jobs.
 	s.putPayramBack(ctx, sw, job, code, reason, changed)
 }
 
+// isDockerError reports whether a step failed because of what Docker said about
+// a container, not because of PayRam's answer.
+func isDockerError(err error) bool {
+	var stepErr *switchover.StepError
+	return errors.As(err, &stepErr) && stepErr.Code == "DOCKER_ERROR"
+}
+
 // stageReachedCutover reports whether the switch may have stopped PayRam.
 func stageReachedCutover(stage jobs.SwitchStage) bool {
 	switch stage {
@@ -309,7 +316,13 @@ func (s *Server) putPayramBack(ctx context.Context, sw *switchover.Switch, job *
 			return
 		}
 		probe := s.newProbe(job.CoreBaseURL, job.ContainerName, s.shouldUseLegacyForTarget(s.currentPolicyInit, job.FromVersion))
-		if _, err := sw.WaitHealthy(ctx, job.ContainerName, probe, ""); err != nil {
+		_, err = sw.WaitHealthy(ctx, job.ContainerName, probe, "")
+		// Docker going away now takes PayRam with it, and starts it again when it
+		// is back. No answer within the whole window is final.
+		for try := 1; isDockerError(err) && sw.TryAgain(ctx, try, err.Error()); try++ {
+			_, err = sw.WaitHealthy(ctx, job.ContainerName, probe, "")
+		}
+		if err != nil {
 			name := recovery.ShellQuote(job.ContainerName)
 			switch {
 			case restored:
