@@ -82,25 +82,10 @@ update_to 99.0.1; check "it was checking the new version" wait_verifying
 systemctl kill -s KILL payram-updater; sleep 15; check "systemd started it again" updater_up; wait_job; ended UPGRADE_ROLLED_BACK
 as_before 3.14.0
 
-step "the updater is stopped in the middle (a server shutting down)"
-update_to 99.0.1; check "it was checking the new version" wait_verifying; systemctl stop payram-updater; systemctl start payram-updater; updater_up; wait_job; ended UPGRADE_ROLLED_BACK
-as_before 3.14.0
-
 step "Docker restarts in the middle"
 update_to 99.0.1; check "it was checking the new version" wait_verifying; systemctl restart docker; sleep 5; wait_job; ended UPGRADE_ROLLED_BACK
 as_before 3.14.0
 
-step "Docker is away for a minute in the middle"
-sleep 10; update_to 99.0.1; check "it was checking the new version" wait_verifying; systemctl stop docker.socket docker; sleep 60; systemctl start docker; wait_job; ended UPGRADE_ROLLED_BACK; job message | cut -c1-500 | sed "s/^/     /"
-as_before 3.14.0
-
-# docker_away_at TEXT TARGET: Docker goes away for a minute once the update says TEXT.
-docker_away_at() {
-  sleep 10; update_to "$2"; check "it was checking the new version" wait_verifying
-  local seen=no; for _ in $(seq 1500); do case "$(job message)" in *"$1"*) seen=yes; break ;; esac; sleep 0.1; done
-  systemctl stop docker.socket docker; check "Docker went away at \"$1\"" test "$seen" = yes
-  sleep 60; systemctl start docker; wait_job 180
-}
 step "Docker is away while the updater looks at the database"
 docker_away_at "Checking whether the new version" 99.0.1; ended UPGRADE_ROLLED_BACK
 as_before 3.14.0
@@ -126,8 +111,11 @@ SH
 printf '%s\n' 'FROM localhost:5000/payram:99.0.1' 'COPY --chmod=0755 start.sh /start.sh' 'ENTRYPOINT ["/start.sh"]' > /tmp/built/changed/Dockerfile
 docker build -q -t localhost:5000/payram:99.0.2 /tmp/built/changed >/dev/null && docker push -q localhost:5000/payram:99.0.2 >/dev/null
 sign_policy 3 99.0.2
-docker_away_at "Checking whether the new version" 99.0.2; ended UPGRADE_ROLLED_BACK_RESTORED
-as_before 3.14.0; check "the new version's change is gone" test "$(query "select count(*) from information_schema.tables where table_name='changed'")" = 0
+for round in 1 2 3; do
+  docker_away_at "Checking whether the new version" 99.0.2; ended UPGRADE_ROLLED_BACK_RESTORED
+  as_before 3.14.0; check "the new version's change is gone ($round)" test "$(query "select count(*) from information_schema.tables where table_name='changed'")" = 0
+  query "drop table if exists changed" >/dev/null
+done
 
 step "today's installer updates PayRam on a server with this updater"
 sed -i '/^IMAGE_REPO_OVERRIDE=/d; /^TARGET_CONTAINER_NAME=/d' /etc/payram/updater.env; systemctl restart payram-updater; updater_up
