@@ -128,7 +128,7 @@ func (s *Server) decideAutoUpdate(ctx context.Context) (autoupdate.Decision, *po
 		in.Policy, err = policy.NewClient(timeout).FetchSigned(fetchCtx, s.config.PolicyURL, s.policyKey())
 		if errors.Is(err, policy.ErrUntrusted) {
 			logger.Warnf("Server", "decideAutoUpdate", "%v", err)
-			return remember(autoupdate.Decision{Status: autoupdate.StatusUntrusted, Reason: "The updater could not confirm that the list of versions comes from PayRam, so nothing is installed by itself. You can still start an update yourself."}), nil, ""
+			return remember(autoupdate.Decision{Status: autoupdate.StatusUntrusted, Reason: "The updater could not confirm that the list of versions comes from PayRam, so nothing is installed by itself."}), nil, ""
 		}
 		if err != nil {
 			logger.Error("Server", "decideAutoUpdate", err)
