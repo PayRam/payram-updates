@@ -36,10 +36,11 @@ type Database interface {
 	// RestoreKeys puts the keys folder of the backup at backupPath back; doing
 	// it twice changes nothing.
 	RestoreKeys(ctx context.Context, container, backupPath string) error
-	// FitForOlderRelease makes what is around a database restored from before
-	// v3.14 fit the previous container too, through container: the bundled
-	// database's login, and the marks saying the database was converted.
-	FitForOlderRelease(ctx context.Context, container, previous string) error
+	// FitForOlderData makes what is around a database restored from before
+	// v3.14 fit its data, through container: the marks saying the database was
+	// converted go, and with resetLogin the bundled database gets the login the
+	// previous container was started with.
+	FitForOlderData(ctx context.Context, container, previous string, resetLogin bool) error
 }
 
 // AloneName is the container StartAlone makes while the database of a stopped
@@ -78,7 +79,11 @@ func (w *Switch) removeAlone(ctx context.Context, name string) error {
 // update to v3.14 would refuse the older secrets and not start. The new
 // version's container is stopped for good first, whether it ran or not, so that
 // nothing of it writes again; this goes through one of StartAlone.
-func (w *Switch) FitRestoredDatabase(ctx context.Context, name string) error {
+//
+// resetLogin is false when the previous version is v3.14 or later itself (the
+// second step of an update that began before it): that one keeps its login, and
+// converts the data at its start, as it did the first time.
+func (w *Switch) FitRestoredDatabase(ctx context.Context, name string, resetLogin bool) error {
 	if w.Database == nil {
 		return fmt.Errorf("the updater has no access to the database")
 	}
@@ -89,7 +94,7 @@ func (w *Switch) FitRestoredDatabase(ctx context.Context, name string) error {
 	}
 	if err == nil {
 		if err = w.Database.StartAlone(ctx, name, alone); err == nil {
-			err = w.Database.FitForOlderRelease(ctx, alone, PreviousName(name))
+			err = w.Database.FitForOlderData(ctx, alone, PreviousName(name), resetLogin)
 		}
 	}
 	return errors.Join(err, w.removeAlone(ctx, name))

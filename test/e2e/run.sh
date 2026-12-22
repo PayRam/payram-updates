@@ -174,10 +174,12 @@ seed_secrets() {
   [ -n "$API_KEY" ] && [ "$(sql "select count(*) from wallets where private_key <> ''")" = 1 ] && pass "a hot wallet and an API key exist" || fail "could not make the secrets"
   API_KEY_ANSWER=$(api -o /dev/null -w '%{http_code}' "$base/currency" -H "API-Key: $API_KEY")
 }
-check_secrets() {
+check_secrets() { # [converted]: another version may have stored them again
   local base="$HEALTH_URL/api/v1" answer
-  [ "$(sql "$SECRETS_SQL")" = "$SECRETS" ] && pass "the hot wallet key, API key and settings are stored as $OLD wrote them" \
-    || fail "stored secrets changed: $(sql "select 'wallet '||left(private_key,4) from wallets union all select 'API key '||left(key,4) from api_keys" | tr '\n' ' ')"
+  if [ "${1:-}" != converted ]; then
+    [ "$(sql "$SECRETS_SQL")" = "$SECRETS" ] && pass "the hot wallet key, API key and settings are stored as $OLD wrote them" \
+      || fail "stored secrets changed: $(sql "select 'wallet '||left(private_key,4) from wallets union all select 'API key '||left(key,4) from api_keys" | tr '\n' ' ')"
+  fi
   answer=$(api -o /dev/null -w '%{http_code}' "$base/currency" -H "API-Key: $API_KEY")
   [ "$answer" = "$API_KEY_ANSWER" ] && pass "PayRam accepts the API key as before ($answer)" || fail "the API key gets $answer, before the update $API_KEY_ANSWER"
   [ -n "$(api -X POST "$base/signin" -d "$OWNER" | field accessToken)" ] && pass "the owner signs in" || fail "the owner cannot sign in"
@@ -358,6 +360,21 @@ scenario_power_cut_after_restore() {
   expect_container $NAME-updater-dbcheck no
   expect_payram ${OLD}${ARCH}
   check_secrets
+}
+
+# An update of two steps whose second fails goes back to the step in between
+# (NEW), with the backup taken before the first: NEW converts OLD's data again.
+scenario_second_step_fails() {
+  fresh_payram ${OLD}${ARCH} || return
+  seed_secrets
+  auto_policy 1 99.0.1 allowed 99.0.1
+  HC=90 start_updater
+  run_update latest
+  wait_job_done 1500
+  expect_job FAILED UPGRADE_ROLLED_BACK_RESTORED HEALTHCHECK_FAILED
+  expect_container $NAME-updater-dbcheck no
+  expect_payram ${NEW}${ARCH}
+  check_secrets converted
 }
 
 # The same across v3.14 (OLD before it, NEW not): a version that stopped without

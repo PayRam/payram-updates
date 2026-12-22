@@ -58,7 +58,7 @@ func (f *fakeDatabase) RestoreKeys(_ context.Context, container, _ string) error
 	f.keys = append(f.keys, container)
 	return f.keysErr
 }
-func (f *fakeDatabase) FitForOlderRelease(context.Context, string, string) error { return nil }
+func (f *fakeDatabase) FitForOlderData(context.Context, string, string, bool) error { return nil }
 
 func (f *fakeDatabase) ReadState(_ context.Context, container string) (*jobs.DatabaseState, error) {
 	f.reads++

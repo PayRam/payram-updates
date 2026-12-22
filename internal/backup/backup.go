@@ -482,6 +482,12 @@ func (m *Manager) ListBackups() ([]BackupListItem, error) {
 	return backups, nil
 }
 
+// VersionOfBackup is the PayRam version that wrote the data in a pre-update
+// backup, from the file's name; "" when the name does not say.
+func VersionOfBackup(backupPath string) string {
+	return parseBackupFilename(filepath.Base(backupPath)).FromVersion
+}
+
 // parseBackupFilename extracts metadata from backup filename.
 // Expected format: payram-backup-YYYYMMDD-HHMMSS-fromVer-to-toVer.{sql|dump}
 // Returns "unknown" for fields that cannot be parsed.

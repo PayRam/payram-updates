@@ -183,9 +183,12 @@ type switchBackDatabase struct {
 
 func (f *switchBackDatabase) StartAlone(context.Context, string, string) error  { return nil }
 func (f *switchBackDatabase) RestoreKeys(context.Context, string, string) error { return nil }
-func (f *switchBackDatabase) FitForOlderRelease(_ context.Context, _, previous string) error {
+func (f *switchBackDatabase) FitForOlderData(_ context.Context, _, previous string, resetLogin bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if !resetLogin {
+		previous += " (login kept)"
+	}
 	f.fittedFor = append(f.fittedFor, previous)
 	return nil
 }

@@ -169,6 +169,12 @@ type Question struct {
 	Deadline time.Time `json:"deadline"`
 }
 
+// The values of Job.RollbackPrepare.
+const (
+	RollbackPrepareStarted = "started"
+	RollbackPrepareDone    = "done"
+)
+
 // Job represents an update job with its current state.
 type Job struct {
 	JobID           string   `json:"jobId"`
@@ -232,6 +238,10 @@ type Job struct {
 	// from restarting by itself or stopped it. It is started again if PayRam
 	// stays on it and it does not run (a power cut stops it as well).
 	StoppedForCheck bool `json:"stoppedForCheck,omitempty"`
+	// RollbackPrepare is how far `payram prepare-rollback` got in the new
+	// version's container, which it locks: "", RollbackPrepareStarted or
+	// RollbackPrepareDone.
+	RollbackPrepare string `json:"rollbackPrepare,omitempty"`
 	// SafetyBackupPath is the database as the new version left it, dumped
 	// right before the pre-update backup was restored.
 	SafetyBackupPath string `json:"safetyBackupPath,omitempty"`

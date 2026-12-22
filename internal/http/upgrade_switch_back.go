@@ -112,24 +112,31 @@ func (s *Server) prepareOlderVersion(ctx context.Context, sw *switchover.Switch,
 	from, target := versionNames(job)
 	name := job.ContainerName
 	state, err := sw.Docker.State(ctx, name)
-	if err != nil || !state.Exists {
+	pause := s.switchTiming.PollInterval
+	if pause <= 0 {
+		pause = switchover.DefaultTiming.PollInterval
+	}
+	for try := 1; err != nil && try < 5; try++ {
+		time.Sleep(pause)
+		state, err = sw.Docker.State(ctx, name)
+	}
+	if err != nil {
+		s.finishFailed(job, jobs.FailureRollbackPrepareRefused, causeCode, fmt.Sprintf(
+			"The update to %s did not complete (%s), and Docker does not answer (%v), so the updater could not make PayRam ready to go back to %s and changed nothing more. The backup is kept at %s. Contact PayRam support with the updater log; do not start the older version or restore the backup on your own.",
+			target, reason, err, from, backupPathOrUnknown(job.BackupPath)))
+		return false
+	}
+	if !state.Exists {
 		return true
 	}
 	_, currentTag := container.SplitImage(state.Image)
 	_, olderTag := container.SplitImage(job.PreviousImage)
 	currentVersion := s.releaseVersion(ctx, name, currentTag)
 	olderVersion := s.releaseVersion(ctx, switchover.PreviousName(name), olderTag, job.FromVersion)
-	if !container.MustPrepareRollback(currentVersion, olderVersion) {
-		return true
-	}
-	if !state.HasStarted {
-		s.jobStore.AppendLog(fmt.Sprintf("The new version's container never started, so it changed nothing `payram prepare-rollback` would undo; switching back to %s without it", from))
-		return true
-	}
-
-	if job.DatabaseCheck == jobs.DatabaseCheckRestored {
-		s.jobStore.AppendLog(fmt.Sprintf("The restored database holds %s's own data and secrets; its login is set back, and the marks that the database was converted are removed", from))
-		if err := sw.FitRestoredDatabase(ctx, name); err != nil {
+	crossing := container.MustPrepareRollback(currentVersion, olderVersion)
+	if job.DatabaseCheck == jobs.DatabaseCheckRestored && (crossing || container.RollsBackPastKeysInFile(currentVersion, backup.VersionOfBackup(job.BackupPath))) {
+		s.jobStore.AppendLog("The restored database holds data and secrets from before v3.14; the marks that it was converted are removed, and an older version gets its database login back")
+		if err := sw.FitRestoredDatabase(ctx, name, crossing); err != nil {
 			s.finishFailed(job, jobs.FailureRollbackPrepareRefused, causeCode, fmt.Sprintf(
 				"The update to %s did not complete (%s). The backup taken at %s was restored, but the database could not be made ready for %s (%v), so PayRam was left stopped. Nothing is lost. Contact PayRam support with the updater log; do not start the new version, which would change the restored database.",
 				target, reason, formatBackupTime(job.BackupTakenAt), from, err))
@@ -137,12 +144,25 @@ func (s *Server) prepareOlderVersion(ctx context.Context, sw *switchover.Switch,
 		}
 		return true
 	}
+	if !crossing || job.RollbackPrepare == jobs.RollbackPrepareDone {
+		return true
+	}
+	if !state.HasStarted {
+		s.jobStore.AppendLog(fmt.Sprintf("The new version's container never started, so it changed nothing `payram prepare-rollback` would undo; switching back to %s without it", from))
+		return true
+	}
+
 	if !state.Running {
 		// A start runs its whole start-up, migrations included, on a database just
 		// judged unchanged; and what it changed before it stopped (the login, the
 		// secrets) cannot be told from outside. So a person looks.
 		left := "stopped"
-		if sw.StartAgainAfterCheck(ctx, job, name) {
+		if job.RollbackPrepare == jobs.RollbackPrepareStarted {
+			// The power failed while the command ran: the container may be locked.
+			if undone := sw.UndoPrepare(ctx, name, job.PreviousRestartPolicy); undone.Outcome != switchover.PreparedStopped {
+				left = "running again"
+			}
+		} else if sw.StartAgainAfterCheck(ctx, job, name) {
 			left = "running again"
 		}
 		s.finishFailed(job, jobs.FailureRollbackPrepareRefused, causeCode, fmt.Sprintf(
@@ -151,10 +171,25 @@ func (s *Server) prepareOlderVersion(ctx context.Context, sw *switchover.Switch,
 		return false
 	}
 
-	prepErr := sw.PrepareRollback(ctx, name)
+	// Saved around it: the command locks the container, which only the job can
+	// tell an updater that starts again after a power cut.
+	savePrepare := func(state string) error {
+		job.RollbackPrepare = state
+		return s.jobStore.Save(job)
+	}
+	prepErr := savePrepare(jobs.RollbackPrepareStarted)
 	if prepErr == nil {
+		prepErr = sw.PrepareRollback(ctx, name)
+	} else {
+		prepErr = &switchover.PrepareRollbackError{Reason: fmt.Sprintf("the updater could not save its progress (%v)", prepErr)}
+	}
+	if prepErr == nil {
+		if err := savePrepare(jobs.RollbackPrepareDone); err != nil {
+			s.jobStore.AppendLog(fmt.Sprintf("Warning: %v", err))
+		}
 		return true
 	}
+	job.RollbackPrepare = "" // undone below, or never locked; saved with the outcome
 	var failure *switchover.PrepareRollbackError
 	changed := !errors.As(prepErr, &failure) || failure.Changed
 
@@ -423,7 +458,7 @@ func (d switchDatabase) RestoreKeys(ctx context.Context, name, backupPath string
 	return d.restorer.RestoreKeys(ctx, target, backupPath)
 }
 
-func (d switchDatabase) FitForOlderRelease(ctx context.Context, name, previous string) error {
+func (d switchDatabase) FitForOlderData(ctx context.Context, name, previous string, resetLogin bool) error {
 	state, err := container.NewInspector(d.docker.DockerBin, logger.StdLogger()).ExtractRuntimeState(ctx, previous)
 	if err != nil {
 		return err
@@ -437,7 +472,7 @@ func (d switchDatabase) FitForOlderRelease(ctx context.Context, name, previous s
 	} else if result.ExitCode != 0 {
 		return fmt.Errorf("the marks of the conversion could not be removed (exit code %d)", result.ExitCode)
 	}
-	if !container.BundledDatabase(container.EnvValue(state.Env, "POSTGRES_HOST")) {
+	if !resetLogin || !container.BundledDatabase(container.EnvValue(state.Env, "POSTGRES_HOST")) {
 		return nil
 	}
 	user, password := container.EnvValue(state.Env, "POSTGRES_USERNAME"), container.EnvValue(state.Env, "POSTGRES_PASSWORD")

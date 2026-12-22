@@ -310,6 +310,50 @@ func TestPutPayramBack_ARestoredDatabaseIsOnlyMadeToFit(t *testing.T) {
 	}
 }
 
+// The second step of an update that began before v3.14 goes back to v3.14, on
+// data from before it: v3.14 converts it again, so only the marks go.
+func TestPutPayramBack_SecondStepGoesBackToAConvertingVersion(t *testing.T) {
+	for backupFrom, want := range map[string]string{"3.12.0": "payram-previous (login kept)", "3.14.0": "", "develop": ""} {
+		t.Run(backupFrom, func(t *testing.T) {
+			db := &switchBackDatabase{now: stateMigrated("w1")}
+			exec := &prepareExec{}
+			srv, _, job, _ := failedV314UpdateOn(t, db, "running", exec)
+			srv.versionLabel = func(_ context.Context, name string) (string, error) {
+				return map[string]string{"payram": "3.15.0", "payram-previous": "3.14.0"}[name], nil
+			}
+			job.BackupPath = "/backups/payram-backup-20261222-100000-" + backupFrom + "-to-3.14.0.dump"
+			srv.jobStore.Save(job)
+			runFailedSwitchBack(srv, job)
+			if got := strings.Join(db.fittedFor, ","); got != want || db.restores != 1 || len(exec.prepareCalls()) != 0 {
+				t.Errorf("made to fit %q, want %q (restores %d, %v)", got, want, db.restores, exec.calls)
+			}
+		})
+	}
+}
+
+// prepare-rollback locks the container, and only the job can tell an updater
+// that starts again after a power cut.
+func TestPutPayramBack_APowerCutAroundPrepareRollback(t *testing.T) {
+	for state, wantImage := range map[string]string{jobs.RollbackPrepareDone: "payramapp/payram:3.12.0", jobs.RollbackPrepareStarted: "payramapp/payram:3.14.0"} {
+		t.Run(state, func(t *testing.T) {
+			exec := &prepareExec{}
+			srv, docker, job, _ := failedV314UpdateOn(t, &switchBackDatabase{now: stateAtBackup()}, "exited", exec)
+			job.RollbackPrepare, job.StoppedForCheck = state, true
+			srv.jobStore.Save(job)
+			runFailedSwitchBack(srv, job)
+			if docker.did("start payram") && state == jobs.RollbackPrepareStarted && docker.get("payram-prepared").image == "" {
+				t.Errorf("a container that may be locked was started: %v", docker.calls)
+			}
+			if c := docker.get("payram"); c.image != wantImage || c.status != "running" {
+				t.Errorf("payram = %+v, want %s running (%v)", c, wantImage, docker.calls)
+			}
+			if len(exec.prepareCalls()) != 0 {
+				t.Errorf("the command ran again: %v", exec.calls)
+			}
+		})
+	}
+}
+
 // failedUpdateBetween is a failed update whose new container runs newImage and
 // whose older one runs oldImage, both recorded in the job as well.
 func failedUpdateBetween(t *testing.T, exec *prepareExec, oldVersion, newVersion string) (*Server, *switchDocker, *jobs.Job) {
