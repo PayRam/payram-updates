@@ -1,0 +1,239 @@
+package autoupdate
+
+import (
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/payram/payram-updater/internal/jobs"
+	"github.com/payram/payram-updater/internal/policy"
+)
+
+// Status says where automatic updates stand. The API, PayRam and its
+// dashboard use these same words.
+type Status string
+
+const (
+	// StatusOff: the merchant has not turned automatic updates on.
+	StatusOff Status = "off"
+	// StatusUpToDate: PayRam runs the newest release.
+	StatusUpToDate Status = "up_to_date"
+	// StatusWaiting: Target installs by itself at InstallAt.
+	StatusWaiting Status = "waiting"
+	// StatusDue: Target installs now.
+	StatusDue Status = "due"
+	// StatusRunning: an update is running, whoever started it.
+	StatusRunning Status = "running"
+	// StatusManualRequired: Target must be installed by a person (Reason).
+	StatusManualRequired Status = "manual_required"
+	// StatusRetryScheduled: the update to Target failed without changing
+	// PayRam; it is tried once more at InstallAt.
+	StatusRetryScheduled Status = "retry_scheduled"
+	// StatusPaused: an update failed in a way a person should look at.
+	StatusPaused Status = "paused"
+	// StatusUntrusted: the update policy is not signed by PayRam, or is older
+	// than one seen before.
+	StatusUntrusted Status = "untrusted_policy"
+	// StatusCheckFailed: the policy or PayRam's version could not be read.
+	StatusCheckFailed Status = "check_failed"
+)
+
+const (
+	// CheckEvery is how often the updater decides again.
+	CheckEvery = time.Hour
+	// RetryAfter is the wait before the one retry.
+	RetryAfter = 24 * time.Hour
+	// maxAttempts is how many automatic updates to one release are started.
+	maxAttempts = 2
+	// maxExtraDelay bounds the random extra delay; it is also never more than
+	// a quarter of the release's wait, so an urgent fix stays quick.
+	maxExtraDelay = 6 * time.Hour
+)
+
+// retryable are the failures that end before PayRam changes and can pass on
+// their own. Every other failure, one this list does not know included, waits
+// for a person.
+var retryable = map[string]bool{
+	"DOCKER_PULL_FAILED":         true,
+	"DOCKER_DAEMON_DOWN":         true,
+	"DISK_SPACE_LOW":             true,
+	"POLICY_FETCH_FAILED":        true,
+	"MANIFEST_FETCH_FAILED":      true,
+	"CONCURRENCY_BLOCKED":        true,
+	"PAYRAM_CORE_PORT_NOT_FOUND": true,
+}
+
+// needsPerson are the failures after which PayRam may be down, half updated or
+// waiting for support. Nothing is installed by itself, whatever the release,
+// until an update a person starts succeeds.
+var needsPerson = map[string]bool{
+	jobs.FailureUpgradeMoneyMoved:        true,
+	jobs.FailureUpgradeRestoreFailed:     true,
+	jobs.FailureUpgradeRestoreDeclined:   true,
+	jobs.FailureUpgradeDatabaseUnchecked: true,
+	jobs.FailureRollbackFailed:           true,
+	jobs.FailureRollbackPrepareRefused:   true,
+}
+
+// runsPreviousVersion reports whether a failed update left PayRam on the
+// version it had. A failure before the switch has no CauseCode; one after it
+// says so with its own code. Anything else counts as needing a person.
+func runsPreviousVersion(job *jobs.Job) bool {
+	if needsPerson[job.FailureCode] {
+		return false
+	}
+	return job.CauseCode == "" ||
+		job.FailureCode == jobs.FailureUpgradeRolledBack ||
+		job.FailureCode == jobs.FailureUpgradeRolledBackRestored
+}
+
+// Input is everything a decision depends on.
+type Input struct {
+	Enabled bool
+	// Policy is the signed policy.
+	Policy *policy.Policy
+	// CurrentVersion is the version PayRam answers that it runs.
+	CurrentVersion string
+	UpdaterVersion string
+	LastJob        *jobs.Job
+	State          State
+	Now            time.Time
+}
+
+// Decision is what to do now, and the state to keep for the next one.
+type Decision struct {
+	Status Status `json:"status"`
+	// Target is the release it is about ("" when there is none).
+	Target string `json:"target,omitempty"`
+	// InstallAt is set for StatusWaiting and StatusRetryScheduled.
+	InstallAt time.Time `json:"installAt,omitzero"`
+	// Reason is a sentence for the merchant.
+	Reason string `json:"reason,omitempty"`
+
+	State State `json:"-"`
+}
+
+// Decide is the one place that says whether an update installs by itself.
+// It starts nothing and reads nothing. Whatever is missing or unclear means
+// no: the merchant's setting, the policy's mark on every release the update
+// passes, the wait and the last update must all agree.
+func Decide(in Input) Decision {
+	d := Decision{Status: StatusOff, State: in.State}
+	if !in.Enabled {
+		return d
+	}
+	if in.LastJob != nil && in.LastJob.IsActive() {
+		d.Status, d.Target = StatusRunning, jobTarget(in.LastJob)
+		return d
+	}
+	if in.Policy == nil {
+		d.Status, d.Reason = StatusCheckFailed, "The update policy could not be read."
+		return d
+	}
+	if int64(in.Policy.Sequence) < in.State.Sequence {
+		d.Status, d.Reason = StatusUntrusted, "The update policy is older than the one this server has already seen, so nothing is installed from it."
+		return d
+	}
+	d.State.Sequence = int64(in.Policy.Sequence)
+
+	target := strings.TrimSpace(in.Policy.Latest)
+	current, err := policy.ParseVersion(in.CurrentVersion)
+	latest, latestErr := policy.ParseVersion(target)
+	if err != nil || latestErr != nil {
+		d.Status, d.Reason = StatusCheckFailed, "The updater could not tell which version PayRam runs, or which one is newest."
+		return d
+	}
+	if !current.LessThan(latest) {
+		d.Status = StatusUpToDate
+		d.State = State{Sequence: d.State.Sequence}
+		return d
+	}
+	d.Target = target
+
+	if reason := manualReason(in, target); reason != "" {
+		// Forgetting when it was first allowed means that a release pulled
+		// back and allowed again waits its full time again.
+		d.Status, d.Reason = StatusManualRequired, reason
+		d.State = State{Sequence: d.State.Sequence}
+		return d
+	}
+
+	if !sameVersion(d.State.Target, target) {
+		d.State = State{Target: target, AllowedSince: in.Now, DelayShare: randomShare(), Sequence: d.State.Sequence}
+	}
+	if d.State.AllowedSince.IsZero() || d.State.AllowedSince.After(in.Now) {
+		d.State.AllowedSince = in.Now // the clock was set back
+	}
+	wait := in.Policy.Info(target).Wait
+	d.InstallAt = d.State.AllowedSince.Add(wait + time.Duration(d.State.DelayShare*float64(min(wait/4, maxExtraDelay))))
+	d.Status = StatusWaiting
+
+	if last := in.LastJob; last != nil {
+		same := sameVersion(jobTarget(last), target)
+		failed := last.State == jobs.JobStateFailed
+		switch {
+		case failed && !runsPreviousVersion(last):
+			return d.paused("The last update needs a person to look at it. Automatic updates start again after an update you start yourself succeeds.")
+		case !same:
+			// Another release's result says nothing about this one.
+		case d.State.Attempts >= maxAttempts:
+			return d.paused(fmt.Sprintf("The update to %s was tried twice and PayRam still runs %s, so it is not tried again by itself. You can start it yourself once the cause is fixed.", target, in.CurrentVersion))
+		case failed && retryable[last.FailureCode]:
+			if retryAt := last.UpdatedAt.Add(RetryAfter); retryAt.After(d.InstallAt) {
+				d.InstallAt = retryAt
+			}
+			d.Status = StatusRetryScheduled
+			d.Reason = fmt.Sprintf("The update to %s failed and PayRam was not changed. It is tried once more.", target)
+		case failed:
+			return d.paused(fmt.Sprintf("The update to %s failed and PayRam runs its previous version. It is not tried again by itself; the next release is.", target))
+		}
+	}
+
+	if !in.Now.Before(d.InstallAt) {
+		d.Status, d.InstallAt = StatusDue, time.Time{}
+	}
+	return d
+}
+
+func (d Decision) paused(reason string) Decision {
+	d.Status, d.Reason, d.InstallAt = StatusPaused, reason, time.Time{}
+	return d
+}
+
+// manualReason says why the update to target needs a person, or "".
+func manualReason(in Input, target string) string {
+	releases, published := in.Policy.ReleasesBetween(in.CurrentVersion, target)
+	if !published {
+		return fmt.Sprintf("Version %s is not in the list of published releases.", target)
+	}
+	// Oldest first: the reason shown is for the first release in the way.
+	for i := len(releases) - 1; i >= 0; i-- {
+		info := in.Policy.Info(releases[i])
+		if info.AutoUpdate {
+			continue
+		}
+		if info.ManualReason != "" {
+			return fmt.Sprintf("Version %s has to be installed by you: %s", releases[i], info.ManualReason)
+		}
+		return fmt.Sprintf("Version %s has to be installed by you.", releases[i])
+	}
+	if stop := in.Policy.StopPointBetween(in.CurrentVersion, target, in.UpdaterVersion); stop != nil {
+		return strings.TrimSpace(fmt.Sprintf("Version %s has to be installed by you: %s", stop.Version, stop.Reason))
+	}
+	return ""
+}
+
+// jobTarget is the version a job installs: what it resolved to, else what
+// was asked for.
+func jobTarget(job *jobs.Job) string {
+	if job.ResolvedTarget != "" {
+		return job.ResolvedTarget
+	}
+	return job.RequestedTarget
+}
+
+func sameVersion(a, b string) bool {
+	va, err1 := policy.ParseVersion(a)
+	vb, err2 := policy.ParseVersion(b)
+	return err1 == nil && err2 == nil && va.Equal(vb)
+}

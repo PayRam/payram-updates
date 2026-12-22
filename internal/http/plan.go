@@ -74,9 +74,17 @@ func (s *Server) PlanUpgrade(ctx context.Context, mode jobs.JobMode, requestedTa
 			return plan
 		}
 		// MANUAL mode: continue without policy
-	} else {
-		plan.policyData = policyData
+		policyData = nil
 	}
+	return s.planWithPolicy(ctx, plan, policyData, currentVersion)
+}
+
+// planWithPolicy finishes PlanUpgrade with a policy that was already read
+// (nil: manual mode without one). An automatic update calls it with the
+// policy whose signature it checked, so nothing is planned from another copy.
+func (s *Server) planWithPolicy(ctx context.Context, plan *UpgradePlan, policyData *policy.Policy, currentVersion string) *UpgradePlan {
+	mode, requestedTarget := plan.Mode, plan.RequestedTarget
+	plan.policyData = policyData
 
 	// Step 2: Fetch manifest
 	plan.State = jobs.JobStateManifestFetching

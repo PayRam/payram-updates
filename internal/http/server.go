@@ -111,6 +111,11 @@ type Server struct {
 	selfUpdate *selfupdate.Manager
 	// updaterLatest caches the policy's updater_latest for GET /updater/status.
 	updaterLatest updaterLatestCache
+
+	// autoUpdate is what the last check for an automatic update found.
+	autoUpdate autoUpdateCache
+	// policySigningKey replaces policy.SigningPublicKey in tests.
+	policySigningKey string
 }
 
 // New creates a new HTTP server instance. It does not look for PayRam yet:
@@ -188,6 +193,9 @@ func New(cfg *config.Config, jobStore *jobs.Store) *Server {
 	mux.HandleFunc("/upgrade/fingerprints-rebuild", s.HandleUpgradeFingerprintsRebuild())
 	mux.HandleFunc("/history", s.HandleHistory())
 	mux.HandleFunc("/upgrade/history", s.HandleHistory())
+	mux.HandleFunc("/releases", s.HandleReleases())
+	mux.HandleFunc("/auto-update", s.HandleAutoUpdate())
+	mux.HandleFunc("/auto-update/settings", s.HandleAutoUpdateSettings())
 	mux.HandleFunc("/updater/status", s.HandleUpdaterStatus())
 	mux.HandleFunc("/updater/update", s.HandleUpdaterUpdate())
 
@@ -250,9 +258,7 @@ func (s *Server) Start() error {
 	// repair, so it can never start an update on top of the interrupted one.
 	go func() {
 		s.repairInterruptedUpgrade(backgroundCtx)
-		if s.config.AutoUpdateEnabled {
-			s.startAutoUpdateLoop(backgroundCtx)
-		}
+		s.runAutoUpdateLoop(backgroundCtx)
 	}()
 
 	select {
@@ -368,32 +374,6 @@ func (s *Server) startUpgrade(job *jobs.Job, plan *UpgradePlan) {
 	go s.executeUpgrade(job, plan)
 }
 
-func (s *Server) startAutoUpdateLoop(ctx context.Context) {
-	interval := time.Duration(s.config.AutoUpdateInterval) * time.Hour
-	if interval <= 0 {
-		logger.Warnf("Server", "startAutoUpdateLoop", "Auto update disabled due to invalid interval: %d hours", s.config.AutoUpdateInterval)
-		return
-	}
-
-	logger.Infof("Server", "startAutoUpdateLoop", "Auto update enabled. Checking every %d hours", s.config.AutoUpdateInterval)
-
-	// Run once at startup
-	s.runAutoUpdateOnce(ctx)
-
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			logger.Infof("Server", "startAutoUpdateLoop", "Auto update loop stopped")
-			return
-		case <-ticker.C:
-			s.runAutoUpdateOnce(ctx)
-		}
-	}
-}
-
 func (s *Server) recordHistory(event history.Event) {
 	if s.historyStore == nil {
 		return
@@ -404,90 +384,6 @@ func (s *Server) recordHistory(event history.Event) {
 			s.jobStore.AppendLog(fmt.Sprintf("Warning: failed to record history: %v", err))
 		}
 	}
-}
-
-func (s *Server) runAutoUpdateOnce(ctx context.Context) {
-	if ctx.Err() != nil {
-		return
-	}
-	if err := s.claimUpgradeSlot(); err != nil {
-		logger.Infof("Server", "runAutoUpdateOnce", "Auto update: skipping (%v)", err)
-		return
-	}
-	started := false
-	defer func() {
-		if !started {
-			s.releaseUpgradeSlot()
-		}
-	}()
-
-	existingJob, err := s.jobStore.LoadLatest()
-	if err != nil {
-		logger.Error("Server", "runAutoUpdateOnce", err)
-		return
-	}
-	if existingJob != nil && existingJob.IsActive() {
-		logger.Warnf("Server", "runAutoUpdateOnce", "Auto update: update %s is still marked %s, skipping", existingJob.JobID, existingJob.State)
-		return
-	}
-	if existingJob != nil && existingJob.State == jobs.JobStateFailed {
-		logger.Warnf("Server", "runAutoUpdateOnce", "Auto update: last job failed (%s), skipping", existingJob.FailureCode)
-		return
-	}
-
-	// Fetch policy to get latest version
-	policyClient := policy.NewClient(time.Duration(s.config.FetchTimeoutSeconds) * time.Second)
-	policyCtx, cancel2 := context.WithTimeout(ctx, time.Duration(s.config.FetchTimeoutSeconds)*time.Second)
-	defer cancel2()
-	policyData, err := policyClient.Fetch(policyCtx, s.config.PolicyURL)
-	if err != nil {
-		logger.Error("Server", "runAutoUpdateOnce", err)
-		return
-	}
-	latest := strings.TrimSpace(policyData.Latest)
-	if latest == "" {
-		logger.Warnf("Server", "runAutoUpdateOnce", "Auto update: policy latest is empty, skipping")
-		return
-	}
-	initVersion := strings.TrimSpace(policyData.UpdaterAPIInitVersion)
-
-	// Unlike a dashboard request, auto-update does not go ahead without
-	// knowing what runs.
-	currentVersion, err := s.runningVersion(ctx, initVersion)
-	if err != nil {
-		logger.Error("Server", "runAutoUpdateOnce", err)
-		return
-	}
-
-	if currentVersion == latest {
-		logger.Infof("Server", "runAutoUpdateOnce", "Auto update: already on latest version %s", latest)
-		return
-	}
-
-	// Plan upgrade using DASHBOARD mode
-	planCtx, cancel3 := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel3()
-	plan := s.PlanUpgrade(planCtx, jobs.JobModeDashboard, latest, currentVersion)
-	if plan.State == jobs.JobStateFailed {
-		logger.Warnf("Server", "runAutoUpdateOnce", "Auto update: planning failed (%s): %s", plan.FailureCode, plan.Message)
-		return
-	}
-
-	jobID := fmt.Sprintf("job-%d", time.Now().UnixNano())
-	job := jobs.NewJob(jobID, jobs.JobModeDashboard, plan.RequestedTarget)
-	job.ResolvedTarget = plan.ResolvedTarget
-	job.State = jobs.JobStateExecuting
-	job.Message = "Preparing the update"
-	job.UpdatedAt = time.Now().UTC()
-
-	if err := s.jobStore.Save(job); err != nil {
-		logger.Error("Server", "runAutoUpdateOnce", err)
-		return
-	}
-
-	s.jobStore.AppendLog(fmt.Sprintf("Starting auto update job %s: mode=%s target=%s source=AUTO", jobID, "DASHBOARD", plan.RequestedTarget))
-	started = true
-	s.startUpgrade(job, plan)
 }
 
 // executeUpgrade runs an update job in the background. It ends with the new
@@ -515,59 +411,15 @@ func (s *Server) executeUpgrade(job *jobs.Job, plan *UpgradePlan) {
 
 	isDryRun := s.config.ExecutionMode == "dry-run"
 
-	// Record upgrade start
-	upgradeData := map[string]string{
-		"jobId":           job.JobID,
-		"mode":            string(job.Mode),
-		"requestedTarget": job.RequestedTarget,
-		"resolvedTarget":  job.ResolvedTarget,
-		"executionMode":   s.config.ExecutionMode,
-	}
-	if isDryRun {
-		upgradeData["dryRun"] = "true"
-	}
 	s.recordHistory(history.Event{
 		Type:    "upgrade",
 		Status:  "started",
 		Message: "Upgrade started",
-		Data:    upgradeData,
+		Data:    s.upgradeHistoryData(job),
 	})
-
-	// Defer history recording for final state
 	defer func() {
-		status := ""
-		message := job.Message
-		data := map[string]string{
-			"jobId":           job.JobID,
-			"mode":            string(job.Mode),
-			"requestedTarget": job.RequestedTarget,
-			"resolvedTarget":  job.ResolvedTarget,
-			"executionMode":   s.config.ExecutionMode,
-		}
-		if job.State == jobs.JobStateFailed {
-			status = "failed"
-			if job.FailureCode != "" {
-				data["failureCode"] = job.FailureCode
-			}
-			if job.CauseCode != "" {
-				data["causeCode"] = job.CauseCode
-			}
-		} else if job.State == jobs.JobStateReady {
-			if isDryRun {
-				status = "validated"
-			} else {
-				status = "succeeded"
-			}
-		}
-		if status == "" {
-			return
-		}
-		s.recordHistory(history.Event{
-			Type:    "upgrade",
-			Status:  status,
-			Message: message,
-			Data:    data,
-		})
+		s.recordOutcome(job)
+		s.forgetAutoUpdateDecision()
 	}()
 
 	// A bug must not leave PayRam half-switched.
@@ -581,6 +433,52 @@ func (s *Server) executeUpgrade(job *jobs.Job, plan *UpgradePlan) {
 	}()
 
 	s.runUpgrade(ctx, job, plan, isDryRun)
+}
+
+// upgradeHistoryData is what a history event says about an update.
+func (s *Server) upgradeHistoryData(job *jobs.Job) map[string]string {
+	data := map[string]string{
+		"jobId":           job.JobID,
+		"mode":            string(job.Mode),
+		"requestedTarget": job.RequestedTarget,
+		"resolvedTarget":  job.ResolvedTarget,
+		"executionMode":   s.config.ExecutionMode,
+	}
+	if job.Source != "" {
+		data["source"] = string(job.Source)
+	}
+	if job.StartedFrom != "" {
+		data["fromVersion"] = job.StartedFrom
+	}
+	if s.config.ExecutionMode == "dry-run" {
+		data["dryRun"] = "true"
+	}
+	return data
+}
+
+// recordOutcome writes how an update ended to the history; nothing for a job
+// that has not ended.
+func (s *Server) recordOutcome(job *jobs.Job) {
+	data := s.upgradeHistoryData(job)
+	status := ""
+	switch job.State {
+	case jobs.JobStateFailed:
+		status = "failed"
+		if job.FailureCode != "" {
+			data["failureCode"] = job.FailureCode
+		}
+		if job.CauseCode != "" {
+			data["causeCode"] = job.CauseCode
+		}
+	case jobs.JobStateReady:
+		status = "succeeded"
+		if s.config.ExecutionMode == "dry-run" {
+			status = "validated"
+		}
+	default:
+		return
+	}
+	s.recordHistory(history.Event{Type: "upgrade", Status: status, Message: job.Message, Data: data})
 }
 
 // startHeartbeat refreshes the saved job's UpdatedAt while a job runs, so an

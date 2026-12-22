@@ -12,6 +12,16 @@ const (
 	JobModeManual    JobMode = "MANUAL"
 )
 
+// Source says who started a job. Jobs saved by older updaters have none.
+type Source string
+
+const (
+	// SourceOwner: a person, in the dashboard or at the command line.
+	SourceOwner Source = "owner"
+	// SourceAutomatic: the updater itself (see package autoupdate).
+	SourceAutomatic Source = "automatic"
+)
+
 // UpgradeCompletedMessage opens the message of every update that finished. A
 // line may follow it (what the backup holds), so it is matched as a prefix.
 const UpgradeCompletedMessage = "Upgrade completed successfully"
@@ -163,6 +173,7 @@ type Question struct {
 type Job struct {
 	JobID           string   `json:"jobId"`
 	Mode            JobMode  `json:"mode"`
+	Source          Source   `json:"source,omitempty"`
 	RequestedTarget string   `json:"requestedTarget"`
 	ResolvedTarget  string   `json:"resolvedTarget"`
 	State           JobState `json:"state"`
@@ -184,9 +195,12 @@ type Job struct {
 
 	// Switch bookkeeping, saved before every step that changes a container
 	// so an interrupted update can be put back (see SwitchStage).
-	ContainerName         string      `json:"containerName,omitempty"`
-	CoreBaseURL           string      `json:"coreBaseUrl,omitempty"`
-	FromVersion           string      `json:"fromVersion,omitempty"`
+	ContainerName string `json:"containerName,omitempty"`
+	CoreBaseURL   string `json:"coreBaseUrl,omitempty"`
+	FromVersion   string `json:"fromVersion,omitempty"`
+	// StartedFrom is the release the whole update began on; FromVersion moves
+	// with each step of an update that passes through another release.
+	StartedFrom           string      `json:"startedFrom,omitempty"`
 	SwitchStage           SwitchStage `json:"switchStage,omitempty"`
 	NextContainer         string      `json:"nextContainer,omitempty"`
 	PreviousContainer     string      `json:"previousContainer,omitempty"`

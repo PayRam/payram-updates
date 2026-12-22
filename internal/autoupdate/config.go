@@ -5,17 +5,27 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/payram/payram-updater/internal/atomicfile"
 )
 
 // Settings stores auto update configuration.
 type Settings struct {
-	AutoUpdateEnabled       bool `json:"autoUpdateEnabled"`
+	AutoUpdateEnabled bool `json:"autoUpdateEnabled"`
+	// AutoUpdateIntervalHours is read by updaters up to v0.4.1, which refuse
+	// to start without it. Newer ones check every hour (see Decide).
 	AutoUpdateIntervalHours int  `json:"autoUpdateIntervalHours"`
 	Initialized             bool `json:"initialized"`
 }
 
+// legacyIntervalHours is what AutoUpdateIntervalHours says when nobody set it.
+const legacyIntervalHours = 24
+
 // DefaultStateDir is the default location for updater state.
 const DefaultStateDir = "/var/lib/payram-updater"
+
+// SettingsFile is the settings' file name in the state directory.
+const SettingsFile = "updater-config.json"
 
 // DefaultPath returns the default path for auto update configuration.
 // Uses STATE_DIR env var if set, otherwise falls back to /var/lib/payram.
@@ -24,7 +34,7 @@ func DefaultPath() (string, error) {
 	if stateDir == "" {
 		stateDir = DefaultStateDir
 	}
-	return filepath.Join(stateDir, "updater-config.json"), nil
+	return filepath.Join(stateDir, SettingsFile), nil
 }
 
 // Load reads settings from the provided path.
@@ -45,8 +55,8 @@ func Load(path string) (*Settings, error) {
 // Save writes settings to the provided path.
 // Creates parent directories if they don't exist.
 func Save(path string, settings *Settings) error {
-	if settings.AutoUpdateEnabled && settings.AutoUpdateIntervalHours < 1 {
-		return fmt.Errorf("auto_update_interval_hours must be at least 1 when auto updates are enabled")
+	if settings.AutoUpdateIntervalHours < 1 {
+		settings.AutoUpdateIntervalHours = legacyIntervalHours
 	}
 
 	// Ensure parent directory exists (the state directory: root only)
@@ -61,7 +71,7 @@ func Save(path string, settings *Settings) error {
 	}
 	data = append(data, '\n')
 
-	if err := os.WriteFile(path, data, 0600); err != nil {
+	if err := atomicfile.Write(path, data, 0600); err != nil {
 		return fmt.Errorf("failed to write auto update config: %w", err)
 	}
 
