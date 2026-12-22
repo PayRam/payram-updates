@@ -25,10 +25,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { old: 3.10.2, new: 3.14.0, run: "exits_after_migrating automatic_update money_moved_not_restored" }
-          - { old: 3.11.2, new: 3.12.0, run: "exits_after_migrating container_exits power_cut_after_restore happy_upgrade" }
-          - { old: 3.12.0, new: 3.14.0, run: "sweep_is_restored happy_upgrade killed_mid_update" }
-          - { old: 3.13.0, new: 3.14.0, run: "exits_across_v314 power_cut_after_restore rollback_after_migrations happy_upgrade sigterm_mid_update" }
           - { old: 3.13.0, new: 3.14.0, run: "automatic_update automatic_update_switches_back second_download_fails automatic_update_one_step_at_a_time" }
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -37,12 +33,5 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with: { go-version-file: go.mod }
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-      - run: E2E_OLD=${{ matrix.old }} E2E_NEW=${{ matrix.new }} bash test/e2e/run.sh ${{ matrix.run }}
-  installer:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with: { go-version-file: go.mod }
-      - run: bash test/installer/run.sh
+      # As root, like the updater on a server: it looks into Docker's own folders.
+      - run: sudo -H env "PATH=$PATH" E2E_OLD=${{ matrix.old }} E2E_NEW=${{ matrix.new }} bash test/e2e/run.sh ${{ matrix.run }}

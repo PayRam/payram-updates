@@ -12,9 +12,9 @@ updater_up() { for _ in $(seq 60); do curl -fsS -m 3 $api/health 2>/dev/null | g
 version_is() { [ "$(curl -s http://127.0.0.1/api/v1/version)" = "{\"version\":\"$1\"}" ]; }
 query() { docker exec -u postgres payram psql -d payram -Atc "$1" 2>/dev/null || docker exec -e PGPASSWORD=payram123 payram psql -h 127.0.0.1 -U payram -d payram -Atc "$1"; }
 job() { curl -s $api/upgrade/status | python3 -c 'import json,sys; print(json.load(sys.stdin).get(sys.argv[1]) or "")' "$1"; }
-wait_job() { for _ in $(seq "${1:-240}"); do case "$(job state)" in READY|FAILED) return 0 ;; esac; sleep 5; done; return 1; }
-wait_verifying() { for _ in $(seq 300); do [ "$(job state)" = VERIFYING ] && { sleep 15; return 0; }; sleep 1; done; return 1; }
-update_to() { curl -s -m 30 -X POST $api/upgrade/run -H 'Content-Type: application/json' -d "{\"requestedTarget\":\"$1\"}" >/dev/null; }
+wait_job() { for _ in $(seq "${1:-90}"); do case "$(job state)" in READY|FAILED) return 0 ;; esac; sleep 5; done; return 1; }
+wait_verifying() { for _ in $(seq 180); do case "$(job state)" in VERIFYING) sleep 15; return 0 ;; FAILED|READY) job message; return 1 ;; esac; sleep 1; done; return 1; }
+update_to() { curl -s -m 30 -X POST $api/upgrade/run -H 'Content-Type: application/json' -d "{\"requestedTarget\":\"$1\"}" >/dev/null; sleep 2; }
 one_payram() { [ "$(docker ps --filter publish=80 --format '{{.Names}}')" = payram ]; }
 # as_before VERSION: PayRam runs that version, alone, with its data.
 as_before() { check "PayRam is healthy" healthy; check "on $1" version_is "$1"; check "with its data" test "$(query 'select id from marker')" = 42
@@ -72,7 +72,7 @@ step "broken releases, from a registry of this server"
 docker run -d --name registry -p 127.0.0.1:5000:5000 registry:2 >/dev/null; sleep 3
 printf '%s\n' "FROM payramapp/payram:3.14.0" 'RUN sed -i "s#location /api/v1/ {#location /api/v1-disabled/ {#" /etc/nginx/payram-locations.conf' | docker build -q -t localhost:5000/payram:99.0.1 - >/dev/null
 docker push -q localhost:5000/payram:99.0.1 >/dev/null; docker rmi localhost:5000/payram:99.0.1 >/dev/null
-sign_policy 2 99.0.1; payram-updater auto-update off >/dev/null; set_env IMAGE_REPO_OVERRIDE localhost:5000/payram; set_env HEALTH_CHECK_TIMEOUT_SECONDS 90; systemctl restart payram-updater; updater_up
+sign_policy 2 99.0.1; payram-updater auto-update off >/dev/null; set_env IMAGE_REPO_OVERRIDE localhost:5000/payram; set_env TARGET_CONTAINER_NAME payram; set_env HEALTH_CHECK_TIMEOUT_SECONDS 90; systemctl restart payram-updater; updater_up
 update_to 99.0.1; wait_job; ended UPGRADE_ROLLED_BACK
 as_before 3.14.0
 
@@ -94,7 +94,7 @@ update_to 99.0.1; wait_verifying; systemctl stop docker.socket docker; sleep 60;
 as_before 3.14.0
 
 step "today's installer updates PayRam on a server with this updater"
-sed -i '/^IMAGE_REPO_OVERRIDE=/d' /etc/payram/updater.env; systemctl restart payram-updater; updater_up
+sed -i '/^IMAGE_REPO_OVERRIDE=/d; /^TARGET_CONTAINER_NAME=/d' /etc/payram/updater.env; systemctl restart payram-updater; updater_up
 bash scripts-main/setup_payram.sh --update --yes --tag=3.14.0 </dev/null > update.log 2>&1; code=$?
 check "it succeeds" test "$code" = 0; [ "$code" = 0 ] || tail -25 update.log
 as_before 3.14.0
