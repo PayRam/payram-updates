@@ -115,6 +115,7 @@ INSERT INTO sweep_transactions (status) VALUES ('pending');`)
 		{"a payout request accepted", "withdrawals", `INSERT INTO withdrawals (status, amount) VALUES ('pending', 3)`},
 		{"a payout re-issued under a new hash", "withdrawals", `UPDATE withdrawals SET tx_hash = '0xbbb', tx_hash_history = '["0xaaa","0xbbb"]' WHERE tx_hash = '0xaaa'`},
 		{"a pending payout signed (on the wire, hash not saved yet)", "withdrawals", `UPDATE withdrawals SET signed_tx = 'f86c...', status = 'initiated' WHERE status = 'pending'`},
+		{"a Bitcoin sweep started, nothing reported yet", "sweep_transactions", `UPDATE sweep_transactions SET status = 'sweep_initiated'`},
 		{"a Bitcoin sweep signed", "sweep_transactions", `UPDATE sweep_transactions SET signed_payload = '0200...'`},
 		{"a Bitcoin sweep sent", "sweep_transactions", `UPDATE sweep_transactions SET tx_hash = 'btc1', status = 'sweep_initiated'`},
 		{"gas sent to a deposit address", "internal_blockchain_transactions", `INSERT INTO internal_blockchain_transactions (tx_hash, status) VALUES ('0xgas', 'pending')`},

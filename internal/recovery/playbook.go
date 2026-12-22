@@ -264,7 +264,7 @@ var playbooks = map[string]Playbook{
 		Code:        jobs.FailureUpgradeMoneyMoved,
 		Severity:    SeverityManual,
 		Title:       "Update Failed After Money Moved",
-		UserMessage: "PayRam was left on the new version, which failed its checks, so it may not work fully. Your payments have not been deleted. Before it failed, the new version had changed the database and moved money: it requested, signed or sent a payout, signed a Bitcoin sweep, sent gas, deployed a deposit wallet, or gave a customer a payment address. Restoring the backup would make PayRam forget that (a payout could be sent twice, or a customer's payment go unseen), and the previous version cannot run on the changed database, so the updater did neither. Do not restore the backup and do not start the previous version. Contact PayRam support now.",
+		UserMessage: "PayRam was left on the new version, which failed its checks, so it may not work fully. Your payments have not been deleted. Before it failed, the new version had changed the database and moved money: it requested, signed or sent a payout, started a Bitcoin sweep, sent gas, deployed a deposit wallet, or gave a customer a payment address. Restoring the backup would make PayRam forget that (a payout could be sent twice, or a customer's payment go unseen), and the previous version cannot run on the changed database, so the updater did neither. Do not restore the backup and do not start the previous version. Contact PayRam support now.",
 		SSHSteps: numbered(
 			stepCheckHealth,
 			stepListContainers+". <container_name> is the new version; <previous_container> is the version that ran before, stopped.",

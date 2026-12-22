@@ -61,8 +61,8 @@ const payoutStatusExpr = `CASE WHEN status IN ('initiated', 'sent', 'processed')
 //   - internal_blockchain_transactions: gas sent to deposit addresses and
 //     approval broadcasts, written (with the hash) before the broadcast.
 //   - address_deployments: deposit wallets deployed by the hot wallet.
-//   - sweep_transactions: Bitcoin sweeps once the merchant's app has signed
-//     them. PayRam 3.10 does not find such a sweep on chain by itself (3.11 and
+//   - sweep_transactions: Bitcoin sweeps once the merchant's app has started
+//     one (it reports the hash after the broadcast). PayRam 3.10 does not find such a sweep on chain by itself (3.11 and
 //     later do); one only prepared is made again.
 //   - payment_attempts and signing_requests: payments by AI agents (x402) that
 //     PayRam puts on chain; the hash is saved before the broadcast. Without the
@@ -97,13 +97,13 @@ var moneyRecords = []moneyRecord{
 	},
 	{
 		Table: "sweep_transactions",
-		What:  "signed or sent a Bitcoin sweep",
+		What:  "started or sent a Bitcoin sweep",
 		Columns: []recordColumn{
 			{Name: "tx_hash"},
 			{Name: "signed_payload", Expr: "md5(signed_payload)"},
 			{Name: "previous_tx_hashes", Expr: "md5(previous_tx_hashes::text)"},
 		},
-		Where:       "coalesce(tx_hash, '') <> '' OR coalesce(signed_payload, '') <> ''",
+		Where:       "coalesce(tx_hash, '') <> '' OR coalesce(signed_payload, '') <> '' OR status = 'sweep_initiated'",
 		WhereColumn: "signed_payload",
 	},
 	{

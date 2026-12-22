@@ -240,8 +240,8 @@ updater first looks at what the new version did to the database:
 - it did not change the database's structure (no migration), or never
   started: PayRam is switched back to the previous version, and every payment
   recorded during the update is kept;
-- it migrated the database and moved no money since the pre-update backup
-  (no payout requested, signed or sent, no Bitcoin sweep signed, no gas sent,
+- it migrated the database and did nothing a restore would forget since the backup
+  (no payout requested, signed or sent, no Bitcoin sweep started, no gas sent,
   no deposit wallet deployed, no payment address handed out; other sweeps go
   to your own wallet and are found again on the blockchain): the backup is
   restored, then PayRam is switched back. What PayRam recorded while the
@@ -301,7 +301,7 @@ deposit and payout recorded after the backup was taken.
 | Code | Is PayRam running? | What to do |
 |------|--------------------|------------|
 | `UPGRADE_ROLLED_BACK` | Yes, on the version it had before. The new version failed (the cause is shown) without changing the database's structure, and the updater switched back. The database was not restored, so payments recorded during the update are kept. | Nothing to recover. Send the updater logs to PayRam support, then retry later. |
-| `UPGRADE_ROLLED_BACK_RESTORED` | Yes, on the version it had before. The new version failed after migrating the database and had moved no money, so the updater restored the pre-update backup and switched back. | Nothing to restore. Check that recent deposits show up again over the next minutes; send the updater logs to PayRam support, then retry later. |
+| `UPGRADE_ROLLED_BACK_RESTORED` | Yes, on the version it had before. The new version failed after migrating the database and had sent no payout, so the updater restored the pre-update backup and switched back. | Nothing to restore. Check that recent deposits show up again over the next minutes; send the updater logs to PayRam support, then retry later. |
 | `UPGRADE_MONEY_MOVED_NOT_RESTORED` | On the new version, which failed its checks. It migrated the database and moved money, so the updater did not restore or switch back. | Do not restore the backup or start `<name>-previous`. Contact PayRam support. |
 | `UPGRADE_DATABASE_UNCHECKED` | On the new version (maybe stopped). The database could not be read to check it, so the updater did not restore or switch back. | Do not restore the backup or start `<name>-previous`. Contact PayRam support. |
 | `ROLLBACK_PREPARE_REFUSED` | No: the older version was not started. The new version (v3.14 or later) failed its checks, and going back to an older release first needs `payram prepare-rollback` (secrets back in the older format, the database login the older version expects). It was refused, failed or could not run. The job's message says which of four things became of the new version's container: unchanged and running; unchanged and stopped, as it was; changed by the step, which locks the container (it exits at once on every start until `payram cancel-rollback`), so the updater removed the lock and restarted it, or recreated it from the same image and settings (the locked one is kept, stopped, as `<name>-prepared`), and it runs again; or stopped, because neither worked (the message gives the commands to recreate it). | Do not start `<name>-previous` or `<name>-prepared`, and do not restore a backup: the older version could not open its secrets, and a restore can send a payout twice. Contact PayRam support. |

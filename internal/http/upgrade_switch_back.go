@@ -54,7 +54,7 @@ func (s *Server) makeDatabaseFitForSwitchBack(ctx context.Context, sw *switchove
 	s.setProgress(job, jobs.JobStateVerifying, "Checking whether the new version changed the database before switching back")
 	outcome, verdict, err := sw.PrepareSwitchBack(ctx, job, func(verdict switchover.DatabaseVerdict) bool {
 		return s.askToRestore(job, fmt.Sprintf(
-			"PayRam %s failed its checks (%s) after it had changed the database (%s). To switch back to %s, the updater restores the backup taken at %s first. %s It moved no money after the backup (no payout or new payment address), so nothing can be paid twice and every deposit is found again. An invoice created since then has to be created again. Restore the backup and switch back to %s? Answer no to leave both versions stopped and get the recovery steps.",
+			"PayRam %s failed its checks (%s) after it had changed the database (%s). To switch back to %s, the updater restores the backup taken at %s first. %s It sent no payout and gave out no new payment address after the backup, so nothing can be paid twice, and every deposit, and any sweep to your own wallet, is found again on the blockchain. An invoice created since then has to be created again. Restore the backup and switch back to %s? Answer no to leave both versions stopped and get the recovery steps.",
 			target, reason, verdict.Changes, from, takenAt, dataRemovedByRestore, from))
 	})
 	left := describeContainer(ctx, sw, verdict.Container)

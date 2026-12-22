@@ -193,7 +193,7 @@ func JudgeDatabase(beforeSwitch, atBackup, now *jobs.DatabaseState) DatabaseVerd
 		return DatabaseVerdict{Kind: DatabaseMoneyMoved, Changes: changes, MoneyTables: moved,
 			Reason: "the new version changed the database (" + changes + "), and after the backup was taken it " + strings.Join(backup.DescribeMoneyRecords(moved), ", ")}
 	}
-	return DatabaseVerdict{Kind: DatabaseNeedsRestore, Changes: changes, Reason: "the new version changed the database (" + changes + "); it moved no money after the backup was taken (no payout, gas transfer, agent payment, deposit wallet or payment address)"}
+	return DatabaseVerdict{Kind: DatabaseNeedsRestore, Changes: changes, Reason: "the new version changed the database (" + changes + "); after the backup was taken it did nothing that a restore would forget (no payout, gas transfer, agent payment, deposit wallet or payment address)"}
 }
 
 // ChangedMoneyRecords lists, sorted, the money tables whose records differ

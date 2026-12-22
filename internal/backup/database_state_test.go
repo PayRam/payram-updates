@@ -43,7 +43,7 @@ func TestMoneyRecordDigestSQL_OnlySignedBitcoinSweeps(t *testing.T) {
 	}
 	columns := map[string]bool{"sweep_transactions.id": true, "sweep_transactions.tx_hash": true, "sweep_transactions.signed_payload": true}
 	statement := moneyRecordDigestSQL(sweeps, columns)
-	if !strings.Contains(statement, "WHERE coalesce(tx_hash, '') <> '' OR coalesce(signed_payload, '') <> ''") {
+	if !strings.Contains(statement, "WHERE coalesce(tx_hash, '') <> '' OR coalesce(signed_payload, '') <> '' OR status = 'sweep_initiated'") {
 		t.Fatalf("statement: %s", statement)
 	}
 	delete(columns, "sweep_transactions.signed_payload")

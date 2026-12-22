@@ -137,7 +137,7 @@ func TestJudgeDatabase(t *testing.T) {
 		{"migrations, no money moved", atBackup, migrated, DatabaseNeedsRestore, "1 migration(s) added (202606131200)"},
 		{"migrations and a payout", atBackup, migratedAndPaid, DatabaseMoneyMoved, "requested, signed or sent a payout"},
 		{"migrations and a payment address handed out", atBackup, addressGiven, DatabaseMoneyMoved, "handed a payment address to a customer"},
-		{"a new money table with no rows is no money", atBackup, newEmptyTable, DatabaseNeedsRestore, "moved no money"},
+		{"a new money table with no rows is no money", atBackup, newEmptyTable, DatabaseNeedsRestore, "nothing that a restore would forget"},
 		{"seed data only", atBackup, seeded, DatabaseNeedsRestore, "seed data added (usdt-on-base)"},
 		{"a migration that failed half way", atBackup, halfMigrated, DatabaseNeedsRestore, "failed half way"},
 		{"money records not readable", atBackup, noMoney, DatabaseUnreadable, "could not be told"},

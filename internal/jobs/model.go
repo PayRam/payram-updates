@@ -58,7 +58,7 @@ const (
 	FailureUpgradeRolledBackRestored = "UPGRADE_ROLLED_BACK_RESTORED"
 	// FailureUpgradeMoneyMoved: the new version failed after it had changed
 	// the database AND, since the backup, requested, signed or sent a payout,
-	// signed a Bitcoin sweep, sent gas, deployed a deposit wallet or handed out a
+	// started a Bitcoin sweep, sent gas, deployed a deposit wallet or handed out a
 	// payment address. Restoring the backup would forget that (a payout could
 	// be sent twice, a customer's payment go unseen), and the previous version
 	// cannot run on the changed database, so neither was done: PayRam was
