@@ -235,6 +235,11 @@ func (w *Switch) undoPrepare(ctx context.Context, name, restartPolicy string) Un
 			w.logf("Restarting %s so it puts its own database login and secrets back", name)
 			if err := w.Docker.Restart(ctx, name); err == nil {
 				w.preparedName = ""
+				if restartPolicy != "" {
+					if err := w.Docker.UpdateRestartPolicy(ctx, name, restartPolicy); err != nil {
+						w.logf("Warning: %s does not start again by itself after a reboot (%s)", name, shortError(err))
+					}
+				}
 				return UndoResult{PreparedRestarted, fmt.Sprintf("The container %s had been prepared for the older version; the updater removed that lock (`payram cancel-rollback`) and restarted it, and it is running.", recovery.ShellQuote(name))}
 			} else {
 				w.logf("Could not restart %s after unlocking it (%s); recreating it instead", name, shortError(err))

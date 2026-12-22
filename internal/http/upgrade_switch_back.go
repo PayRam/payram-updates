@@ -53,7 +53,7 @@ func (s *Server) makeDatabaseFitForSwitchBack(ctx context.Context, sw *switchove
 	s.setProgress(job, jobs.JobStateVerifying, "Checking whether the new version changed the database before switching back")
 	outcome, verdict, err := sw.PrepareSwitchBack(ctx, job, func(verdict switchover.DatabaseVerdict) bool {
 		return s.askToRestore(job, fmt.Sprintf(
-			"PayRam %s failed its checks (%s) after it had changed the database (%s). To switch back to %s, the updater restores the backup taken at %s first. %s It moved no money after the backup (no payout, sweep or new payment address), so nothing can be paid twice or missed. Restore the backup and switch back to %s? Answer no to leave both versions stopped and get the recovery steps.",
+			"PayRam %s failed its checks (%s) after it had changed the database (%s). To switch back to %s, the updater restores the backup taken at %s first. %s It moved no money after the backup (no payout, sweep or new payment address), so nothing can be paid twice and every deposit is found again. An invoice created since then has to be created again. Restore the backup and switch back to %s? Answer no to leave both versions stopped and get the recovery steps.",
 			target, reason, verdict.Changes, from, takenAt, dataRemovedByRestore, from))
 	})
 	left := describeContainer(ctx, sw, verdict.Container)
@@ -162,7 +162,7 @@ func (s *Server) prepareOlderVersion(ctx context.Context, sw *switchover.Switch,
 		// start until `payram cancel-rollback`), so it is unlocked and
 		// restarted, or replaced by a new one made from its own settings, and
 		// the message says which.
-		result := sw.UndoPrepare(ctx, name, "")
+		result := sw.UndoPrepare(ctx, name, job.PreviousRestartPolicy)
 		s.jobStore.AppendLog(result.Message)
 		switch result.Outcome {
 		case switchover.PreparedStopped:

@@ -31,6 +31,7 @@ type fakeDatabase struct {
 	docker     *fakeDocker
 	aloneErr   error
 	keys       []string
+	keysErr    error
 	now        *jobs.DatabaseState
 	readErr    error
 	restoreErr error
@@ -55,7 +56,7 @@ func (f *fakeDatabase) StartAlone(_ context.Context, failed, alone string) error
 
 func (f *fakeDatabase) RestoreKeys(_ context.Context, container, _ string) error {
 	f.keys = append(f.keys, container)
-	return nil
+	return f.keysErr
 }
 func (f *fakeDatabase) ResetLogin(context.Context, string, string) error { return nil }
 
@@ -435,6 +436,24 @@ func TestPrepareSwitchBack_RestartLoopIsStopped(t *testing.T) {
 	}
 }
 
+// One that restarted while it started and then ran is stopped for the check,
+// and must run again when PayRam stays on it; a restart loop stays stopped.
+func TestPrepareSwitchBack_StartsAVersionAgainThatHadRestartedAndRan(t *testing.T) {
+	for restarts, wantRunning := range map[int]bool{1: true, 3: false} {
+		w, d, db, _, job := failedUpdate(t, nil)
+		d.containers["payram"].restarts = restarts
+		db.readErr = errors.New("psql: connection refused")
+		outcome, _, _ := w.PrepareSwitchBack(context.Background(), job, neverAsked(t))
+		c := d.containers["payram"]
+		if outcome != StayUnchecked || c.running != wantRunning || (c.restart == "unless-stopped") != wantRunning {
+			t.Errorf("%d restarts: got %d, payram %+v, want running %v", restarts, outcome, c, wantRunning)
+		}
+		if _, still := d.containers["payram-updater-dbcheck"]; still {
+			t.Errorf("%d restarts: two databases on the same files", restarts)
+		}
+	}
+}
+
 func TestPrepareSwitchBack_UncheckedWhenTheNewVersionCannotBeStopped(t *testing.T) {
 	w, _, db, programs, job := failedUpdate(t, migrated)
 	programs.failOn = "stop"
@@ -478,6 +497,15 @@ func TestPrepareSwitchBack_CarriesOnAfterAnUpdaterRestart(t *testing.T) {
 		}
 		if len(db.keys) != 1 {
 			t.Fatalf("keys folder put back %d times, want once: the updater may have stopped before it", len(db.keys))
+		}
+	})
+	t.Run("the keys folder cannot be put back", func(t *testing.T) {
+		w, d, db, _, job := failedUpdate(t, atBackup)
+		job.DatabaseCheck = jobs.DatabaseCheckRestoring
+		db.keysErr = errors.New("no space left on device")
+		outcome, _, err := w.PrepareSwitchBack(context.Background(), job, neverAsked(t))
+		if outcome != StopRestoreUncertain || err == nil || d.containers["payram"].running {
+			t.Fatalf("got %d %v, payram %+v: neither version may run on a half-done restore", outcome, err, d.containers["payram"])
 		}
 	})
 	t.Run("restore cut off before it committed", func(t *testing.T) {

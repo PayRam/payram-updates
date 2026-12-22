@@ -360,7 +360,15 @@ func (w *Switch) CheckDatabase(ctx context.Context, job *jobs.Job) DatabaseVerdi
 	readThrough := name
 	if !running {
 		// A container that is not running, or keeps restarting, is kept
-		// from starting again mid-check, and stays stopped afterwards.
+		// from starting again mid-check, and stays stopped afterwards. One
+		// that only restarted while it started is started again afterwards
+		// if PayRam stays on it.
+		if state.Running && state.Status == "running" && state.RestartCount < w.timing().MaxRestarts {
+			job.StoppedForCheck = true
+			if err := w.save(job); err != nil {
+				w.logf("Warning: %v", err)
+			}
+		}
 		if err := w.StopFailedVersion(ctx, name); err != nil {
 			return unreadable(name, "%s", shortError(err))
 		}
@@ -526,6 +534,22 @@ func (w *Switch) PrepareSwitchBack(ctx context.Context, job *jobs.Job, ask func(
 			verdict.Reason = shortError(removeErr)
 			return StayUnchecked, verdict, nil
 		}
+		return outcome, verdict, err
+	}
+	switch outcome {
+	case StayMoneyMoved, StayUnchecked, StayRestoreFailed:
+		if job.StoppedForCheck && verdict.Container != "" {
+			w.logf("Starting the new version again: it was running before the check")
+			if startErr := w.Docker.Start(ctx, verdict.Container); startErr != nil {
+				w.logf("Warning: the new version could not be started again (%s)", shortError(startErr))
+				break
+			}
+			if job.PreviousRestartPolicy != "" {
+				if policyErr := w.Docker.UpdateRestartPolicy(ctx, verdict.Container, job.PreviousRestartPolicy); policyErr != nil {
+					w.logf("Warning: %s does not start again by itself after a reboot (%s)", verdict.Container, shortError(policyErr))
+				}
+			}
+		}
 	}
 	return outcome, verdict, err
 }
@@ -542,6 +566,16 @@ func (w *Switch) prepareSwitchBack(ctx context.Context, job *jobs.Job, ask func(
 		w.LeaveFailedVersion(ctx, job, verdict.Container)
 		return StayMoneyMoved, verdict, nil
 	case DatabaseUnreadable:
+		if job.DatabaseCheck == jobs.DatabaseCheckRestoring {
+			// The updater stopped during a restore, and how far it got cannot
+			// be told: neither version may run on that.
+			if verdict.Container != "" {
+				if err := w.StopFailedVersion(ctx, verdict.Container); err != nil {
+					w.logf("Warning: %v", err)
+				}
+			}
+			return StopRestoreUncertain, verdict, errors.New(verdict.Reason)
+		}
 		w.LeaveFailedVersion(ctx, job, verdict.Container)
 		return StayUnchecked, verdict, nil
 	}
