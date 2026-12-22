@@ -1,0 +1,399 @@
+package http
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"reflect"
+	"sync"
+	"time"
+
+	"github.com/payram/payram-updater/internal/autoupdate"
+	"github.com/payram/payram-updater/internal/container"
+	"github.com/payram/payram-updater/internal/coreclient"
+	"github.com/payram/payram-updater/internal/history"
+	"github.com/payram/payram-updater/internal/jobs"
+	"github.com/payram/payram-updater/internal/logger"
+	"github.com/payram/payram-updater/internal/manifest"
+	"github.com/payram/payram-updater/internal/policy"
+)
+
+const (
+	// autoUpdateDecisionFor is how long GET /auto-update reuses the last
+	// decision, so a dashboard left open does not fetch the policy each time.
+	autoUpdateDecisionFor = 10 * time.Minute
+	// historyTypeSettings marks a change of the updater's own settings.
+	historyTypeSettings = "settings"
+)
+
+// autoUpdateCache keeps the last decision. mu also makes one check at a time
+// read and write the state file.
+type autoUpdateCache struct {
+	mu        sync.Mutex
+	decision  *autoupdate.Decision
+	checkedAt time.Time
+}
+
+// AutoUpdateResponse is the body of GET /auto-update and of a settings change.
+type AutoUpdateResponse struct {
+	Enabled bool `json:"enabled"`
+	autoupdate.Decision
+	// CheckedAt is when the policy was last read for this answer.
+	CheckedAt time.Time `json:"checkedAt,omitzero"`
+}
+
+// runAutoUpdateLoop checks every hour whether an update should install by
+// itself, until ctx ends. It always runs: the merchant's setting is read at
+// each check, so turning it on or off needs no restart, and while it is off
+// nothing is fetched.
+func (s *Server) runAutoUpdateLoop(ctx context.Context) {
+	ticker := time.NewTicker(autoupdate.CheckEvery)
+	defer ticker.Stop()
+	for {
+		s.runAutoUpdateCheck(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+// runAutoUpdateCheck decides once and starts the update when it is due.
+func (s *Server) runAutoUpdateCheck(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	s.autoUpdate.mu.Lock()
+	defer s.autoUpdate.mu.Unlock()
+
+	decision, signed, current := s.decideAutoUpdate(ctx)
+	if decision.Status != autoupdate.StatusOff {
+		logger.Infof("Server", "runAutoUpdateCheck", "Automatic updates: %s %s %s", decision.Status, decision.Target, decision.Reason)
+	}
+	if decision.Status != autoupdate.StatusDue {
+		return
+	}
+	if err := s.startAutomaticUpdate(ctx, decision, signed, current); err != nil {
+		s.autoUpdate.decision = &autoupdate.Decision{
+			Status: autoupdate.StatusCheckFailed,
+			Target: decision.Target,
+			Reason: fmt.Sprintf("The update to %s could not be prepared, so nothing was changed. It is tried again within an hour.", decision.Target),
+		}
+		logger.Warnf("Server", "runAutoUpdateCheck", "The automatic update to %s was not started: %v; it is checked again in %s", decision.Target, err, autoupdate.CheckEvery)
+	}
+}
+
+// decideAutoUpdate gathers what the decision depends on, decides, and saves
+// the new state. The caller holds autoUpdate.mu. It also returns the signed
+// policy and the running version the decision was made on.
+func (s *Server) decideAutoUpdate(ctx context.Context) (autoupdate.Decision, *policy.Policy, string) {
+	statePath := autoupdate.StatePath(s.config.StateDir)
+	in := autoupdate.Input{
+		Enabled:        s.autoUpdateEnabled(),
+		UpdaterVersion: s.config.UpdaterVersion,
+		Now:            s.currentTime().UTC(),
+	}
+	remember := func(d autoupdate.Decision) autoupdate.Decision {
+		if ctx.Err() != nil {
+			return d // the asker went away in the middle: not what the next one should see
+		}
+		s.autoUpdate.decision, s.autoUpdate.checkedAt = &d, in.Now
+		return d
+	}
+	if !in.Enabled {
+		return remember(autoupdate.Decide(in)), nil, ""
+	}
+	state, err := autoupdate.LoadState(statePath)
+	if err != nil {
+		logger.Error("Server", "decideAutoUpdate", err)
+		return remember(autoupdate.Decision{Status: autoupdate.StatusCheckFailed, Reason: fmt.Sprintf("The updater cannot read what it noted about earlier updates, so nothing is installed by itself. Start the update yourself, and delete %s to let automatic updates begin again.", statePath)}), nil, ""
+	}
+	in.State = state
+	job, err := s.jobStore.LoadLatest()
+	if err != nil {
+		// Without the last update's result nothing may start.
+		logger.Error("Server", "decideAutoUpdate", err)
+		return remember(autoupdate.Decision{Status: autoupdate.StatusCheckFailed, Reason: "The result of the last update could not be read."}), nil, ""
+	}
+	in.LastJob = job
+
+	if job == nil || !job.IsActive() {
+		timeout := time.Duration(s.config.FetchTimeoutSeconds) * time.Second
+		fetchCtx, cancel := context.WithTimeout(ctx, 2*timeout) // the policy and its signature
+		defer cancel()
+		in.Policy, err = policy.NewClient(timeout).FetchSigned(fetchCtx, s.config.PolicyURL, s.policyKey())
+		if errors.Is(err, policy.ErrUntrusted) {
+			logger.Warnf("Server", "decideAutoUpdate", "%v", err)
+			return remember(autoupdate.Decision{Status: autoupdate.StatusUntrusted, Reason: "The updater could not confirm that the list of versions comes from PayRam, so nothing is installed by itself."}), nil, ""
+		}
+		if err != nil {
+			logger.Error("Server", "decideAutoUpdate", err)
+		} else if in.CurrentVersion, err = s.answeringVersion(ctx); errors.Is(err, errDataBeingPutBack) {
+			logger.Error("Server", "decideAutoUpdate", err)
+			return remember(autoupdate.Decision{Status: autoupdate.StatusCheckFailed, Reason: sentence(err.Error()) + ", so no update is started by itself. Nothing is lost; please contact PayRam support."}), nil, ""
+		} else if err != nil {
+			// Never on top of a PayRam that is stopped or not answering.
+			return remember(autoupdate.Decision{Status: autoupdate.StatusCheckFailed, Reason: "PayRam is not answering, so no update is started by itself."}), nil, ""
+		}
+	}
+
+	decision := autoupdate.Decide(in)
+	if !reflect.DeepEqual(decision.State, in.State) {
+		if err := autoupdate.SaveState(statePath, decision.State); err != nil {
+			// Without it the wait could not survive a restart.
+			logger.Error("Server", "decideAutoUpdate", err)
+			return remember(autoupdate.Decision{Status: autoupdate.StatusCheckFailed, Target: decision.Target, Reason: "The updater could not save its state, so no update is started by itself."}), nil, ""
+		}
+	}
+	return remember(decision), in.Policy, in.CurrentVersion
+}
+
+// startAutomaticUpdate plans the update as the dashboard's button does, on
+// the policy whose signature was checked, and starts it.
+func (s *Server) startAutomaticUpdate(ctx context.Context, decision autoupdate.Decision, signed *policy.Policy, current string) error {
+	if err := s.claimUpgradeSlot(); err != nil {
+		return err
+	}
+	started := false
+	defer func() {
+		if !started {
+			s.releaseUpgradeSlot()
+		}
+	}()
+	// The decision was made before the slot was held.
+	if last, err := s.jobStore.LoadLatest(); err != nil {
+		return err
+	} else if last != nil && last.IsActive() {
+		return errUpgradeBusy
+	}
+	if !s.autoUpdateEnabled() {
+		return errors.New("automatic updates were turned off")
+	}
+
+	planCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	plan := s.planWithPolicy(planCtx, &UpgradePlan{
+		Mode:            jobs.JobModeDashboard,
+		RequestedTarget: decision.Next,
+	}, signed, current)
+	if plan.State == jobs.JobStateFailed {
+		return fmt.Errorf("%s: %s", plan.FailureCode, plan.Message)
+	}
+	// The manifest is not signed: of it only the image's name counts here, and
+	// planning accepts PayRam's alone. Ports or folders in it are left out.
+	plan.Manifest = &manifest.Manifest{Image: plan.Manifest.Image}
+
+	// Counted before it starts: an updater that dies on the way must not try
+	// again without end.
+	state := decision.State
+	state.Attempts++
+	if err := autoupdate.SaveState(autoupdate.StatePath(s.config.StateDir), state); err != nil {
+		return err
+	}
+	job := newUpgradeJob(plan, jobs.SourceAutomatic)
+	if err := s.jobStore.Save(job); err != nil {
+		return err
+	}
+	s.jobStore.AppendLog(fmt.Sprintf("Starting automatic update %s: %s to %s", job.JobID, current, plan.ResolvedTarget))
+	started = true
+	s.startUpgrade(job, plan)
+	return nil
+}
+
+// newUpgradeJob is the job for a plan that is ready to run.
+func newUpgradeJob(plan *UpgradePlan, source jobs.Source) *jobs.Job {
+	job := jobs.NewJob(fmt.Sprintf("job-%d", time.Now().UnixNano()), plan.Mode, plan.RequestedTarget)
+	job.Source = source
+	job.ResolvedTarget = plan.ResolvedTarget
+	job.State = jobs.JobStateExecuting
+	job.Message = "Preparing the update"
+	return job
+}
+
+// noteUpdateEnded keeps what an ended update means for the automatic ones,
+// whoever started it, and makes the next GET /auto-update decide again.
+func (s *Server) noteUpdateEnded(job *jobs.Job) {
+	s.autoUpdate.mu.Lock()
+	defer s.autoUpdate.mu.Unlock()
+	s.autoUpdate.decision = nil
+	path := autoupdate.StatePath(s.config.StateDir)
+	before, err := autoupdate.LoadState(path)
+	if err != nil {
+		logger.Error("Server", "noteUpdateEnded", err) // left as it is: it blocks automatic updates
+		return
+	}
+	after := before
+	switch {
+	case job.State == jobs.JobStateFailed:
+		after = before.AfterUpdate(job)
+	case job.State == jobs.JobStateReady && s.config.ExecutionMode != "dry-run":
+		after = before.AfterSuccess(job)
+	}
+	if reflect.DeepEqual(before, after) {
+		return
+	}
+	if err := autoupdate.SaveState(path, after); err != nil {
+		logger.Error("Server", "noteUpdateEnded", err)
+	}
+}
+
+func (s *Server) autoUpdateSettingsPath() string {
+	return filepath.Join(s.config.StateDir, autoupdate.SettingsFile)
+}
+
+// autoUpdateEnabled reads the merchant's setting; unreadable means off.
+func (s *Server) autoUpdateEnabled() bool {
+	settings, err := autoupdate.Load(s.autoUpdateSettingsPath())
+	return err == nil && settings.AutoUpdateEnabled
+}
+
+func (s *Server) policyKey() string {
+	if s.policySigningKey != "" {
+		return s.policySigningKey
+	}
+	return policy.SigningPublicKey
+}
+
+// answeringVersion is the version PayRam runs, only when its API answers.
+func (s *Server) answeringVersion(ctx context.Context) (string, error) {
+	if s.versionLookup != nil {
+		if version := s.versionLookup(ctx); version != "" {
+			return version, nil
+		}
+		return "", errors.New("PayRam is not answering")
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, time.Duration(s.config.FetchTimeoutSeconds)*time.Second)
+	defer cancel()
+	name, err := s.discoverContainerName(lookupCtx)
+	if err != nil {
+		return "", err
+	}
+	if _, err := coreclient.NewClient(s.currentCoreBaseURL(lookupCtx, name)).Version(lookupCtx); err != nil {
+		return "", err
+	}
+	state, err := container.NewInspector(s.config.DockerBin, logger.StdLogger()).ExtractRuntimeState(lookupCtx, name)
+	if err != nil {
+		return "", err
+	}
+	if installerIsPuttingDataBack(state) {
+		return "", errDataBeingPutBack
+	}
+	version, _, err := s.resolveCoreVersion(lookupCtx, name, "")
+	return version, err
+}
+
+// installerPuttingBackMarker is left by setup_payram.sh (PUTTING_BACK_MARKER,
+// in the .payraminfo folder next to the data folder) while it moves PayRam's
+// data back after a failed update. If it stays, the data is in two places.
+const installerPuttingBackMarker = ".payraminfo/.putting-data-back"
+
+var errDataBeingPutBack = errors.New("an earlier update stopped while it was putting PayRam's data back")
+
+func installerIsPuttingDataBack(state *container.RuntimeState) bool {
+	data, ok := container.HostPath(state.Mounts, container.DataDir(state.Env))
+	if !ok {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(filepath.Dir(data), installerPuttingBackMarker))
+	return !errors.Is(err, os.ErrNotExist) // a marker that cannot be looked at counts as one
+}
+
+// HandleAutoUpdate answers GET /auto-update: the setting and where automatic
+// updates stand. It never starts one.
+func (s *Server) HandleAutoUpdate() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeMethodNotAllowed(w)
+			return
+		}
+		writeJSON(w, http.StatusOK, s.autoUpdateStatus(r.Context()))
+	}
+}
+
+func (s *Server) autoUpdateStatus(ctx context.Context) AutoUpdateResponse {
+	enabled := s.autoUpdateEnabled()
+	s.autoUpdate.mu.Lock()
+	defer s.autoUpdate.mu.Unlock()
+	last := s.autoUpdate.decision
+	fresh := last != nil && s.currentTime().Sub(s.autoUpdate.checkedAt) < autoUpdateDecisionFor &&
+		enabled == (last.Status != autoupdate.StatusOff)
+	// An update that started since then is what the merchant wants to see.
+	if fresh && !s.upgradeRunning.Load() {
+		return AutoUpdateResponse{Enabled: enabled, Decision: *last, CheckedAt: s.autoUpdate.checkedAt}
+	}
+	decision, _, _ := s.decideAutoUpdate(ctx)
+	return AutoUpdateResponse{Enabled: enabled, Decision: decision, CheckedAt: s.autoUpdate.checkedAt}
+}
+
+// HandleAutoUpdateSettings answers POST /auto-update/settings
+// {"enabled": true|false}. It decides whether software installs itself on
+// this server, so only PayRam core (a signed call) or root's payram-updater
+// command may ask, as for POST /updater/update.
+func (s *Server) HandleAutoUpdateSettings() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeMethodNotAllowed(w)
+			return
+		}
+		body, err := s.readTrustedCall(w, r)
+		if err != nil {
+			logger.Warnf("Server", "HandleAutoUpdateSettings", "Refused a settings call: %v", err)
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": callRefused, "code": "CALL_REFUSED"})
+			return
+		}
+		var req struct {
+			Enabled *bool `json:"enabled"`
+		}
+		if json.Unmarshal(body, &req) != nil || req.Enabled == nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Say whether automatic updates are on: {\"enabled\": true} or {\"enabled\": false}.", "code": "INVALID_REQUEST"})
+			return
+		}
+		if err := s.setAutoUpdateEnabled(*req.Enabled); err != nil {
+			logger.Error("Server", "HandleAutoUpdateSettings", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "The updater could not save the setting. Nothing was changed.", "code": "STATE_UNAVAILABLE"})
+			return
+		}
+		writeJSON(w, http.StatusOK, s.autoUpdateStatus(r.Context()))
+	}
+}
+
+func (s *Server) setAutoUpdateEnabled(enabled bool) error {
+	s.autoUpdate.mu.Lock()
+	defer s.autoUpdate.mu.Unlock()
+	path := s.autoUpdateSettingsPath()
+	settings, err := autoupdate.Load(path)
+	if err != nil {
+		return err
+	}
+	if settings.AutoUpdateEnabled == enabled {
+		return nil
+	}
+	settings.AutoUpdateEnabled = enabled
+	if err := autoupdate.Save(path, settings); err != nil {
+		return err
+	}
+	if !enabled {
+		// Turned on again later, a release waits its full time again.
+		statePath := autoupdate.StatePath(s.config.StateDir)
+		state, err := autoupdate.LoadState(statePath)
+		if err == nil {
+			err = autoupdate.SaveState(statePath, state.WithoutWait())
+		}
+		if err != nil {
+			logger.Error("Server", "setAutoUpdateEnabled", err)
+		}
+	}
+	s.autoUpdate.decision = nil
+	message := "Automatic updates turned off"
+	if enabled {
+		message = "Automatic updates turned on"
+	}
+	logger.Infof("Server", "setAutoUpdateEnabled", "%s", message)
+	s.recordHistory(history.Event{Type: historyTypeSettings, Status: "succeeded", Message: message})
+	return nil
+}

@@ -37,6 +37,17 @@ type recordColumn struct {
 	Expr string // SQL using Name; "" means the column itself
 }
 
+// payoutStatusExpr is what of a payout's status counts: whether it is on its
+// way or sent, and whether it was ended. The merchant is told when a payout
+// fails, is cancelled or is rejected, and pays another way; a restore would
+// bring it back to life and PayRam would send it as well. Payouts the update to
+// v3.14 ended itself do not count (cmd/payram, payoutNotCarriedOver): going back
+// is meant to bring those back, and nobody is told until the update stays.
+// (to_jsonb: an old database without the column reads as no reason.)
+const payoutStatusExpr = `CASE WHEN status IN ('initiated', 'sent', 'processed') THEN 'true'
+ WHEN status IN ('failed', 'cancelled', 'rejected') AND coalesce(to_jsonb(withdrawals) ->> 'failure_reason', '') NOT LIKE 'Not sent. This payout was still waiting when PayRam was updated%' THEN 'ended'
+ ELSE 'false' END`
+
 // moneyRecords are, in payram-core (checked at origin/main 230ca041), every
 // place PayRam records an on-chain transaction it signs or broadcasts, and the
 // records whose loss would let money go astray after a restore. Each digest
@@ -45,23 +56,24 @@ type recordColumn struct {
 //   - withdrawals: every payout. A row is written before it is signed and
 //     marked "initiated" before it is broadcast (tx_hash, signed_tx); a
 //     replacement (replace-by-fee, re-issue) changes tx_hash and adds to
-//     tx_hash_history. All rows count, so a payout request accepted since the
+//     tx_hash_history. Its end counts too (payoutStatusExpr). All rows count, so a payout request accepted since the
 //     backup also counts: a restore would drop it silently.
-//   - generic_data_stores, type sweep_initiated: the lock written before an
-//     EVM or Tron sweep is broadcast; the hash is merged into data after the
-//     broadcast, and an unclear broadcast only extends valid_till.
 //   - internal_blockchain_transactions: gas sent to deposit addresses and
 //     approval broadcasts, written (with the hash) before the broadcast.
 //   - address_deployments: deposit wallets deployed by the hot wallet.
-//   - sweep_transactions: Bitcoin sweeps (signed and broadcast by the
-//     merchant's app, which reports the hash back).
+//   - sweep_transactions: Bitcoin sweeps once the merchant's app has started
+//     one (it reports the hash after the broadcast). PayRam 3.10 does not find such a sweep on chain by itself (3.11 and
+//     later do); one only prepared is made again.
+//   - payment_attempts and signing_requests: payments by AI agents (x402) that
+//     PayRam puts on chain; the hash is saved before the broadcast. Without the
+//     attempt the payment would come back as money from nobody.
 //   - deposit_addresses: payment addresses handed out to customers. After a
 //     restore PayRam would not watch an address handed out since the backup,
 //     and could hand it to another customer.
 //
-// The sweeps table is not here: its rows are sweeps the listener detected on
-// chain, found again by the re-read of the blockchain after a restore; the
-// broadcasts behind them are in the tables above.
+// Sweeps on EVM chains and Tron are not here (owner, 2026-12-22): they only move
+// coins to the merchant's own wallet, and the listener records them from the
+// blocks, so the re-read of the blockchain after a restore finds them again.
 var moneyRecords = []moneyRecord{
 	{
 		Table: "withdrawals",
@@ -70,15 +82,8 @@ var moneyRecords = []moneyRecord{
 			{Name: "tx_hash"},
 			{Name: "signed_tx", Expr: "md5(signed_tx)"},
 			{Name: "tx_hash_history"},
-			{Name: "status", Expr: "(status IN ('initiated', 'sent', 'processed'))::text"},
+			{Name: "status", Expr: payoutStatusExpr},
 		},
-	},
-	{
-		Table:       "generic_data_stores",
-		What:        "started a sweep",
-		Columns:     []recordColumn{{Name: "status"}, {Name: "data", Expr: "md5(data)"}, {Name: "valid_till", Expr: "extract(epoch FROM valid_till)"}},
-		Where:       "type LIKE '%sweep%'",
-		WhereColumn: "type",
 	},
 	{
 		Table:   "internal_blockchain_transactions",
@@ -92,12 +97,28 @@ var moneyRecords = []moneyRecord{
 	},
 	{
 		Table: "sweep_transactions",
-		What:  "recorded a Bitcoin sweep",
+		What:  "started or sent a Bitcoin sweep",
 		Columns: []recordColumn{
 			{Name: "tx_hash"},
 			{Name: "signed_payload", Expr: "md5(signed_payload)"},
 			{Name: "previous_tx_hashes", Expr: "md5(previous_tx_hashes::text)"},
 		},
+		Where:       "coalesce(tx_hash, '') <> '' OR coalesce(signed_payload, '') <> '' OR status = 'sweep_initiated'",
+		WhereColumn: "signed_payload",
+	},
+	{
+		Table:       "payment_attempts",
+		What:        "sent an agent's payment (x402)",
+		Columns:     []recordColumn{{Name: "tx_hash"}},
+		Where:       "tx_hash <> ''",
+		WhereColumn: "tx_hash",
+	},
+	{
+		Table:       "signing_requests",
+		What:        "signed a transaction for an agent's payment",
+		Columns:     []recordColumn{{Name: "tx_hash"}},
+		Where:       "tx_hash <> ''",
+		WhereColumn: "tx_hash",
 	},
 	{
 		Table:   "deposit_addresses",

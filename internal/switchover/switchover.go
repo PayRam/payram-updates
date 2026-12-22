@@ -67,9 +67,8 @@ type Timing struct {
 	// MaxRestarts is how many times the container may restart while
 	// starting before it is judged broken.
 	MaxRestarts int
-	// ReadyTimeout is how long a container started only to run a command in
-	// it (StartForPrepare) gets for its database to accept connections.
-	ReadyTimeout time.Duration
+	// AloneRetry is the pause between tries to remove StartAlone's container.
+	AloneRetry time.Duration
 }
 
 // DefaultTiming is used for every zero field of Switch.Timing.
@@ -78,7 +77,6 @@ var DefaultTiming = Timing{
 	StableFor:     30 * time.Second,
 	PollInterval:  2 * time.Second,
 	MaxRestarts:   3,
-	ReadyTimeout:  3 * time.Minute,
 }
 
 // Programs runs PayRam's own programs (everything supervisord runs except
@@ -172,9 +170,6 @@ func (w *Switch) timing() Timing {
 	if t.MaxRestarts <= 0 {
 		t.MaxRestarts = DefaultTiming.MaxRestarts
 	}
-	if t.ReadyTimeout <= 0 {
-		t.ReadyTimeout = DefaultTiming.ReadyTimeout
-	}
 	return t
 }
 
@@ -199,6 +194,9 @@ func (w *Switch) save(job *jobs.Job) error {
 // not running is removed (all PayRam data lives in volumes, not containers).
 // A leftover that is running is unexpected; the update is refused.
 func (w *Switch) ClearLeftovers(ctx context.Context, name string) error {
+	if err := w.removeAlone(ctx, name); err != nil {
+		return &StepError{Code: "DOCKER_ERROR", Message: fmt.Sprintf("A container an earlier update left behind is in the way: %v", err)}
+	}
 	for _, leftover := range []string{NextName(name), FailedName(name), PreparedName(name), PreviousName(name)} {
 		state, err := w.Docker.State(ctx, leftover)
 		if err != nil {
@@ -478,6 +476,9 @@ func (w *Switch) Restore(ctx context.Context, job *jobs.Job) error {
 	job.SwitchStage = jobs.SwitchStageReverting
 	if err := w.save(job); err != nil {
 		w.logf("Warning: %v", err)
+	}
+	if err := w.removeAlone(ctx, name); err != nil {
+		return err
 	}
 
 	prevState, err := w.Docker.State(ctx, previous)
