@@ -111,22 +111,35 @@ func (s *Server) makeDatabaseFitForSwitchBack(ctx context.Context, sw *switchove
 func (s *Server) prepareOlderVersion(ctx context.Context, sw *switchover.Switch, job *jobs.Job, causeCode, reason string) bool {
 	from, target := versionNames(job)
 	name := job.ContainerName
-	state, err := sw.Docker.State(ctx, name)
-	pause := s.switchTiming.PollInterval
-	if pause <= 0 {
-		pause = switchover.DefaultTiming.PollInterval
-	}
-	for try := 1; err != nil && try < 5; try++ {
-		time.Sleep(pause)
-		state, err = sw.Docker.State(ctx, name)
-	}
-	if err != nil {
+	refused := func(why string) bool {
 		s.finishFailed(job, jobs.FailureRollbackPrepareRefused, causeCode, fmt.Sprintf(
-			"The update to %s did not complete (%s), and Docker does not answer (%v), so the updater could not make PayRam ready to go back to %s and changed nothing more. The backup is kept at %s. Contact PayRam support with the updater log; do not start the older version or restore the backup on your own.",
-			target, reason, err, from, backupPathOrUnknown(job.BackupPath)))
+			"The update to %s did not complete (%s), and %s, so the updater could not make PayRam ready to go back to %s and changed nothing more. The backup is kept at %s. Contact PayRam support with the updater log; do not start the older version or restore the backup on your own.",
+			target, reason, why, from, backupPathOrUnknown(job.BackupPath)))
 		return false
 	}
-	if !state.Exists {
+	if job.RollbackPrepare == jobs.RollbackPrepareUndoing {
+		return refused(fmt.Sprintf("the updater stopped while it was putting %s's own container back", target))
+	}
+	states := map[string]dockerexec.ContainerState{}
+	for _, wanted := range []string{name, switchover.PreviousName(name)} {
+		state, err := sw.Docker.State(ctx, wanted)
+		for try := 1; err != nil && try < 5; try++ {
+			// The job stays active meanwhile, as in a repair: ended, nothing
+			// would put PayRam right once Docker is back.
+			if !s.waitForDocker(ctx, job) {
+				return false
+			}
+			state, err = sw.Docker.State(ctx, wanted)
+		}
+		if err != nil {
+			return refused(fmt.Sprintf("its containers could not be read (%v)", err))
+		}
+		states[wanted] = state
+	}
+	state := states[name]
+	if !state.Exists || !states[switchover.PreviousName(name)].Exists {
+		// Without the previous container, it has its own name back already (the
+		// updater stopped after that): what runs there now is the older version.
 		return true
 	}
 	_, currentTag := container.SplitImage(state.Image)
@@ -152,6 +165,12 @@ func (s *Server) prepareOlderVersion(ctx context.Context, sw *switchover.Switch,
 		return true
 	}
 
+	// Saved around it: the command locks the container, which only the job can
+	// tell an updater that starts again after a power cut.
+	savePrepare := func(state string) error {
+		job.RollbackPrepare = state
+		return s.jobStore.Save(job)
+	}
 	if !state.Running {
 		// A start runs its whole start-up, migrations included, on a database just
 		// judged unchanged; and what it changed before it stopped (the login, the
@@ -159,6 +178,7 @@ func (s *Server) prepareOlderVersion(ctx context.Context, sw *switchover.Switch,
 		left := "stopped"
 		if job.RollbackPrepare == jobs.RollbackPrepareStarted {
 			// The power failed while the command ran: the container may be locked.
+			_ = savePrepare(jobs.RollbackPrepareUndoing)
 			if undone := sw.UndoPrepare(ctx, name, job.PreviousRestartPolicy); undone.Outcome != switchover.PreparedStopped {
 				left = "running again"
 			}
@@ -171,12 +191,6 @@ func (s *Server) prepareOlderVersion(ctx context.Context, sw *switchover.Switch,
 		return false
 	}
 
-	// Saved around it: the command locks the container, which only the job can
-	// tell an updater that starts again after a power cut.
-	savePrepare := func(state string) error {
-		job.RollbackPrepare = state
-		return s.jobStore.Save(job)
-	}
 	prepErr := savePrepare(jobs.RollbackPrepareStarted)
 	if prepErr == nil {
 		prepErr = sw.PrepareRollback(ctx, name)
@@ -189,7 +203,7 @@ func (s *Server) prepareOlderVersion(ctx context.Context, sw *switchover.Switch,
 		}
 		return true
 	}
-	job.RollbackPrepare = "" // undone below, or never locked; saved with the outcome
+	_ = savePrepare(jobs.RollbackPrepareUndoing)
 	var failure *switchover.PrepareRollbackError
 	changed := !errors.As(prepErr, &failure) || failure.Changed
 

@@ -173,6 +173,9 @@ type Question struct {
 const (
 	RollbackPrepareStarted = "started"
 	RollbackPrepareDone    = "done"
+	// RollbackPrepareUndoing: it failed, and the container is being unlocked or
+	// replaced. An updater that starts again then cannot tell how far that got.
+	RollbackPrepareUndoing = "undoing"
 )
 
 // Job represents an update job with its current state.
@@ -239,8 +242,7 @@ type Job struct {
 	// stays on it and it does not run (a power cut stops it as well).
 	StoppedForCheck bool `json:"stoppedForCheck,omitempty"`
 	// RollbackPrepare is how far `payram prepare-rollback` got in the new
-	// version's container, which it locks: "", RollbackPrepareStarted or
-	// RollbackPrepareDone.
+	// version's container, which it locks ("" when it did not run).
 	RollbackPrepare string `json:"rollbackPrepare,omitempty"`
 	// SafetyBackupPath is the database as the new version left it, dumped
 	// right before the pre-update backup was restored.

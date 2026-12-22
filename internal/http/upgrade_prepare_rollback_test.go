@@ -331,6 +331,35 @@ func TestPutPayramBack_SecondStepGoesBackToAConvertingVersion(t *testing.T) {
 	}
 }
 
+// The power failed after the containers had their names back, while v3.14 was
+// being checked: it is the good one, and must not be stopped.
+func TestPutPayramBack_ARepairLeavesTheVersionAlreadySwitchedBack(t *testing.T) {
+	db := &switchBackDatabase{now: stateAtBackup()}
+	srv, docker, job, _ := failedV314UpdateOn(t, db, "running", &prepareExec{})
+	docker.containers["payram-failed"] = docker.containers["payram-previous"]
+	delete(docker.containers, "payram-previous")
+	job.PreviousImage = "payramapp/payram:3.14.0"
+	job.BackupPath = "/backups/payram-backup-20261222-100000-3.12.0-to-3.14.0.dump"
+	job.DatabaseCheck, job.SwitchStage = jobs.DatabaseCheckRestored, jobs.SwitchStageReverting
+	srv.jobStore.Save(job)
+	runFailedSwitchBack(srv, job)
+	if len(db.fittedFor) != 0 || docker.did("stop payram") || docker.get("payram").status != "running" {
+		t.Errorf("fitted %v, payram %+v, calls %v", db.fittedFor, docker.get("payram"), docker.calls)
+	}
+}
+
+// Putting the locked container back was cut off: nothing is guessed or started.
+func TestPutPayramBack_ACutOffUndoIsLeftForAPerson(t *testing.T) {
+	srv, docker, job, _ := failedV314UpdateOn(t, &switchBackDatabase{now: stateAtBackup()}, "created", &prepareExec{})
+	job.DatabaseCheck, job.RollbackPrepare = jobs.DatabaseCheckUnchanged, jobs.RollbackPrepareUndoing
+	srv.jobStore.Save(job)
+	runFailedSwitchBack(srv, job)
+	saved, _ := srv.jobStore.LoadLatest()
+	if saved.FailureCode != jobs.FailureRollbackPrepareRefused || docker.did("start payram") || docker.did("start payram-previous") {
+		t.Errorf("job %s, calls %v", saved.FailureCode, docker.calls)
+	}
+}
+
 // prepare-rollback locks the container, and only the job can tell an updater
 // that starts again after a power cut.
 func TestPutPayramBack_APowerCutAroundPrepareRollback(t *testing.T) {
