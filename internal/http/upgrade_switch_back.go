@@ -179,19 +179,22 @@ func (s *Server) prepareOlderVersion(ctx context.Context, sw *switchover.Switch,
 		// A start runs its whole start-up, migrations included, on a database just
 		// judged unchanged; and what it changed before it stopped (the login, the
 		// secrets) cannot be told from outside. So a person looks.
-		left := "stopped"
+		left, undone := "stopped", ""
 		if job.RollbackPrepare == jobs.RollbackPrepareStarted {
 			// The power failed while the command ran: the container may be locked.
 			_ = savePrepare(jobs.RollbackPrepareUndoing)
-			if undone := sw.UndoPrepare(ctx, name, job.PreviousRestartPolicy); undone.Outcome != switchover.PreparedStopped {
+			result := sw.UndoPrepare(ctx, name, job.PreviousRestartPolicy)
+			s.jobStore.AppendLog(result.Message)
+			undone = " " + result.Message // when it is stopped, how to get it running
+			if result.Outcome != switchover.PreparedStopped {
 				left = "running again"
 			}
 		} else if sw.StartAgainAfterCheck(ctx, job, name) {
 			left = "running again"
 		}
 		s.finishFailed(job, jobs.FailureRollbackPrepareRefused, causeCode, fmt.Sprintf(
-			"The update to %s did not complete (%s), and its container %s is not running, so the updater could not make PayRam ready to go back to %s: %s may have changed the database login and secrets when it started, which %s cannot use. The updater did not switch back: PayRam was left on %s, %s. No payment was moved and the backup is kept at %s. Contact PayRam support with the updater log; do not start the older version or restore the backup on your own.",
-			target, reason, recovery.ShellQuote(name), from, target, from, target, left, backupPathOrUnknown(job.BackupPath)))
+			"The update to %s did not complete (%s), and its container %s is not running, so the updater could not make PayRam ready to go back to %s: %s may have changed the database login and secrets when it started, which %s cannot use. The updater did not switch back: PayRam was left on %s, %s.%s No payout was sent and the backup is kept at %s. Contact PayRam support with the updater log; do not start the older version or restore the backup on your own.",
+			target, reason, recovery.ShellQuote(name), from, target, from, target, left, undone, backupPathOrUnknown(job.BackupPath)))
 		return false
 	}
 
