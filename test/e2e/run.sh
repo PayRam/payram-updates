@@ -350,9 +350,12 @@ scenario_power_cut_after_restore() {
   rm -f "$E2E_FAIL_DIR/was-cut"
   run_update 99.0.1
   wait_job_state VERIFYING 600 || { fail "never reached VERIFYING"; return; }
-  echo "$NAME $E/updater.pid" > "$E2E_FAIL_DIR/cut-${E2E_CUT_AT:---network}"
+  # The first call after the restore: the container that makes the database fit
+  # a version from before v3.14, else the switch back itself.
+  local at=rename; case "$OLD" in 3.[0-9].*|3.1[0-3].*) at=--network ;; esac; case "$NEW" in 3.[0-9].*|3.1[0-3].*) at=rename ;; esac
+  echo "$NAME $E/updater.pid" > "$E2E_FAIL_DIR/cut-$at"
   for _ in $(seq 1 300); do [ -f "$E2E_FAIL_DIR/was-cut" ] && break; sleep 1; done
-  [ -f "$E2E_FAIL_DIR/was-cut" ] && grep -q "Restore committed" "$E/updater.log" && pass "the power failed after the restore" || fail "no power cut after the restore"
+  [ -f "$E2E_FAIL_DIR/was-cut" ] && grep -q "Restore committed" "$E/updater.log" && pass "the power failed after the restore" || { fail "no power cut after the restore"; rm -f "$E2E_FAIL_DIR"/cut-*; return; }
   rm -f "$E/updater.pid"
   HC=60 start_updater
   wait_job_done 900
