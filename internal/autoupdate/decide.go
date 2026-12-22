@@ -130,11 +130,11 @@ func Decide(in Input) Decision {
 		return d
 	}
 	if in.Policy == nil {
-		d.Status, d.Reason = StatusCheckFailed, "The update policy could not be read."
+		d.Status, d.Reason = StatusCheckFailed, "The list of versions could not be read. It is tried again within an hour."
 		return d
 	}
 	if int64(in.Policy.Sequence) < in.State.Sequence {
-		d.Status, d.Reason = StatusUntrusted, "The update policy is older than the one this server has already seen, so nothing is installed from it."
+		d.Status, d.Reason = StatusUntrusted, "The list of versions is older than the one this server has already seen, so nothing is installed by itself."
 		return d
 	}
 	d.State.Sequence = int64(in.Policy.Sequence)

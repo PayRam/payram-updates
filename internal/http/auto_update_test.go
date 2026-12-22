@@ -162,7 +162,7 @@ func TestAutoUpdate_NeverFromAPolicyThatIsNotSigned(t *testing.T) {
 	}
 	var status AutoUpdateResponse
 	rig.get(t, "/auto-update", &status)
-	if status.Status != autoupdate.StatusUntrusted {
+	if status.Status != autoupdate.StatusUntrusted || strings.Contains(status.Reason, "policy") {
 		t.Fatalf("status %+v", status)
 	}
 
@@ -360,7 +360,7 @@ func TestAutoUpdate_SaysWhyItCouldNotStart(t *testing.T) {
 	}
 	var status AutoUpdateResponse
 	rig.get(t, "/auto-update", &status)
-	if status.Status != autoupdate.StatusCheckFailed || !strings.Contains(status.Reason, "MANIFEST_FETCH_FAILED") {
+	if status.Status != autoupdate.StatusCheckFailed || !strings.Contains(status.Reason, "could not be prepared") {
 		t.Fatalf("%+v", status)
 	}
 }

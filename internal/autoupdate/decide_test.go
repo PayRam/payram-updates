@@ -243,6 +243,9 @@ func TestDecide_AfterAFailure(t *testing.T) {
 		if d.Status != tt.want {
 			t.Errorf("%s: %+v, want %s", name, d, tt.want)
 		}
+		if strings.Contains(d.Reason, "policy") {
+			t.Errorf("%s: a merchant does not know the word: %q", name, d.Reason)
+		}
 		if (d.Status == StatusPaused || d.Status == StatusRetryScheduled) && d.Reason == "" {
 			t.Errorf("%s: no reason for the merchant", name)
 		}

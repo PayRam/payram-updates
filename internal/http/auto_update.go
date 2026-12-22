@@ -81,7 +81,7 @@ func (s *Server) runAutoUpdateCheck(ctx context.Context) {
 		s.autoUpdate.decision = &autoupdate.Decision{
 			Status: autoupdate.StatusCheckFailed,
 			Target: decision.Target,
-			Reason: fmt.Sprintf("The update to %s could not be started (%v). It is tried again within an hour.", decision.Target, err),
+			Reason: fmt.Sprintf("The update to %s could not be prepared, so nothing was changed. It is tried again within an hour.", decision.Target),
 		}
 		logger.Warnf("Server", "runAutoUpdateCheck", "The automatic update to %s was not started: %v; it is checked again in %s", decision.Target, err, autoupdate.CheckEvery)
 	}
@@ -128,7 +128,7 @@ func (s *Server) decideAutoUpdate(ctx context.Context) (autoupdate.Decision, *po
 		in.Policy, err = policy.NewClient(timeout).FetchSigned(fetchCtx, s.config.PolicyURL, s.policyKey())
 		if errors.Is(err, policy.ErrUntrusted) {
 			logger.Warnf("Server", "decideAutoUpdate", "%v", err)
-			return remember(autoupdate.Decision{Status: autoupdate.StatusUntrusted, Reason: sentence(err.Error()) + ", so nothing is installed from it."}), nil, ""
+			return remember(autoupdate.Decision{Status: autoupdate.StatusUntrusted, Reason: "The updater could not confirm that the list of versions comes from PayRam, so nothing is installed by itself. You can still start an update yourself."}), nil, ""
 		}
 		if err != nil {
 			logger.Error("Server", "decideAutoUpdate", err)
