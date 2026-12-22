@@ -453,8 +453,8 @@ func TestPrepareSwitchBack_UncheckedWhenTheDatabaseCannotBeRead(t *testing.T) {
 	if outcome != StayUnchecked || !strings.Contains(verdict.Reason, "connection refused") {
 		t.Fatalf("got %d %q", outcome, verdict.Reason)
 	}
-	if !d.containers["payram"].running {
-		t.Fatal("the new version must be left running as it was")
+	if c := d.containers["payram"]; !c.running || c.restart != "unless-stopped" {
+		t.Fatalf("payram = %+v, want the new version left running, restarting by itself as before", c)
 	}
 }
 
@@ -475,6 +475,9 @@ func TestPrepareSwitchBack_CarriesOnAfterAnUpdaterRestart(t *testing.T) {
 		outcome, _, _ := w.PrepareSwitchBack(context.Background(), job, neverAsked(t))
 		if outcome != SwitchBackAfterRestore || len(db.restores) != 0 || job.DatabaseCheck != jobs.DatabaseCheckRestored {
 			t.Fatalf("got %d restores %v check %q", outcome, db.restores, job.DatabaseCheck)
+		}
+		if len(db.keys) != 1 {
+			t.Fatalf("keys folder put back %d times, want once: the updater may have stopped before it", len(db.keys))
 		}
 	})
 	t.Run("restore cut off before it committed", func(t *testing.T) {
