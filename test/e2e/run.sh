@@ -655,7 +655,7 @@ PY
 # From $OLD to $NEW with nobody clicking: it waits, a restart does not hurry
 # it, a manual mark or an unsigned policy stops it, and then it installs once.
 scenario_automatic_update() {
-  fresh_payram ${OLD}${ARCH} || return
+  fresh_payram ${OLD}${ARCH} setup || return
   auto_policy 1 "$NEW" allowed
   HC=600 start_updater
   expect_auto off
@@ -677,6 +677,14 @@ scenario_automatic_update() {
   HC=600 start_updater; sleep 5
   expect_auto waiting "$NEW"
   [ "$($REAL_DOCKER inspect -f '{{.Id}}' $NAME)" = "$id" ] && pass "PayRam's container was not touched so far" || fail "container changed"
+
+  # The installer was cut off while it moved the data back.
+  mkdir -p "$E/host/.payraminfo"; echo /backup > "$E/host/.payraminfo/.putting-data-back"
+  stop_updater; two_days_pass
+  HC=600 start_updater; sleep 5
+  expect_auto check_failed
+  [ "$($REAL_DOCKER inspect -f '{{.Id}}' $NAME)" = "$id" ] && pass "nothing starts while the data is being put back" || fail "container changed"
+  rm "$E/host/.payraminfo/.putting-data-back"
 
   stop_updater; two_days_pass
   HC=600 start_updater

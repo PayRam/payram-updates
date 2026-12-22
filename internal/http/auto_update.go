@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"reflect"
 	"sync"
 	"time"
 
 	"github.com/payram/payram-updater/internal/autoupdate"
+	"github.com/payram/payram-updater/internal/container"
 	"github.com/payram/payram-updater/internal/coreclient"
 	"github.com/payram/payram-updater/internal/history"
 	"github.com/payram/payram-updater/internal/jobs"
@@ -130,7 +132,10 @@ func (s *Server) decideAutoUpdate(ctx context.Context) (autoupdate.Decision, *po
 		}
 		if err != nil {
 			logger.Error("Server", "decideAutoUpdate", err)
-		} else if in.CurrentVersion, err = s.answeringVersion(ctx); err != nil {
+		} else if in.CurrentVersion, err = s.answeringVersion(ctx); errors.Is(err, errDataBeingPutBack) {
+			logger.Error("Server", "decideAutoUpdate", err)
+			return remember(autoupdate.Decision{Status: autoupdate.StatusCheckFailed, Reason: sentence(err.Error()) + ", so no update is started by itself. Nothing is lost; please contact PayRam support."}), nil, ""
+		} else if err != nil {
 			// Never on top of a PayRam that is stopped or not answering.
 			return remember(autoupdate.Decision{Status: autoupdate.StatusCheckFailed, Reason: "PayRam is not answering, so no update is started by itself."}), nil, ""
 		}
@@ -267,8 +272,31 @@ func (s *Server) answeringVersion(ctx context.Context) (string, error) {
 	if _, err := coreclient.NewClient(s.currentCoreBaseURL(lookupCtx, name)).Version(lookupCtx); err != nil {
 		return "", err
 	}
+	state, err := container.NewInspector(s.config.DockerBin, logger.StdLogger()).ExtractRuntimeState(lookupCtx, name)
+	if err != nil {
+		return "", err
+	}
+	if installerIsPuttingDataBack(state) {
+		return "", errDataBeingPutBack
+	}
 	version, _, err := s.resolveCoreVersion(lookupCtx, name, "")
 	return version, err
+}
+
+// installerPuttingBackMarker is left by setup_payram.sh (PUTTING_BACK_MARKER,
+// in the .payraminfo folder next to the data folder) while it moves PayRam's
+// data back after a failed update. If it stays, the data is in two places.
+const installerPuttingBackMarker = ".payraminfo/.putting-data-back"
+
+var errDataBeingPutBack = errors.New("an earlier update stopped while it was putting PayRam's data back")
+
+func installerIsPuttingDataBack(state *container.RuntimeState) bool {
+	data, ok := container.HostPath(state.Mounts, container.DataDir(state.Env))
+	if !ok {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(filepath.Dir(data), installerPuttingBackMarker))
+	return !errors.Is(err, os.ErrNotExist) // a marker that cannot be looked at counts as one
 }
 
 // HandleAutoUpdate answers GET /auto-update: the setting and where automatic

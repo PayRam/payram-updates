@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path"
+	"runtime"
 	"strings"
 	"time"
 
@@ -146,8 +147,13 @@ func HostPath(mounts []Mount, p string) (string, bool) {
 	if mount == nil || mount.Source == "" {
 		return "", false
 	}
+	source := mount.Source
+	if runtime.GOOS == "darwin" {
+		// Docker Desktop may name the folder as its virtual machine sees it.
+		source = strings.TrimPrefix(source, "/host_mnt")
+	}
 	rest := strings.TrimPrefix(path.Clean(p), path.Clean(mount.Destination))
-	return path.Join(mount.Source, rest), true
+	return path.Join(source, rest), true
 }
 
 // keysExecTimeout bounds each command run in the container to look at its keys.

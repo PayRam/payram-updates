@@ -18,6 +18,7 @@ import (
 	"github.com/payram/payram-updater/internal/autoupdate"
 	"github.com/payram/payram-updater/internal/cli"
 	"github.com/payram/payram-updater/internal/config"
+	"github.com/payram/payram-updater/internal/container"
 	"github.com/payram/payram-updater/internal/jobs"
 	"github.com/payram/payram-updater/internal/policy"
 )
@@ -396,5 +397,27 @@ func TestAutoUpdate_ADamagedStateBlocks(t *testing.T) {
 	}
 	if data, _ := os.ReadFile(path); string(data) != "{half" {
 		t.Fatalf("written over: %s", data)
+	}
+}
+
+// setup_payram.sh leaves a marker while it moves PayRam's data back; as long
+// as it is there the data is in two places.
+func TestInstallerIsPuttingDataBack(t *testing.T) {
+	home := t.TempDir()
+	state := &container.RuntimeState{Mounts: []container.Mount{{Type: "bind", Source: filepath.Join(home, ".payram-core"), Destination: "/root/payram"}}}
+	if installerIsPuttingDataBack(state) {
+		t.Fatal("no marker")
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".payraminfo"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, installerPuttingBackMarker), []byte("/backup"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !installerIsPuttingDataBack(state) {
+		t.Fatal("the marker was not seen")
+	}
+	if installerIsPuttingDataBack(&container.RuntimeState{}) {
+		t.Fatal("a container without a data mount has no installer folder")
 	}
 }
