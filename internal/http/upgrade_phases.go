@@ -320,6 +320,11 @@ func (s *Server) putPayramBack(ctx context.Context, sw *switchover.Switch, job *
 		// Docker going away now takes PayRam with it, and starts it again when it
 		// is back. No answer within the whole window is final.
 		for try := 1; isDockerError(err) && sw.TryAgain(ctx, try, err.Error()); try++ {
+			// Docker does not start one whose restart policy is "no" (nothing
+			// happens when it runs already).
+			if startErr := sw.Docker.Start(ctx, job.ContainerName); startErr != nil {
+				s.jobStore.AppendLog(fmt.Sprintf("Warning: %v", startErr))
+			}
 			_, err = sw.WaitHealthy(ctx, job.ContainerName, probe, "")
 		}
 		if err != nil {
