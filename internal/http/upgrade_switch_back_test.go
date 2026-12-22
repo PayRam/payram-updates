@@ -292,6 +292,14 @@ func TestPutPayramBack_TriesTheLastStepsAgainOnceDockerIsBack(t *testing.T) {
 			func(d *switchDocker, _ *switchBackDatabase) { d.awayAfterStart = true },
 			func(d *switchDocker, _ *switchBackDatabase) { d.awayAfterStart, d.away = false, false },
 		},
+		"right after, and Docker does not start it by itself": {
+			&switchBackDatabase{now: stateAtBackup()},
+			func(d *switchDocker, _ *switchBackDatabase) { d.awayAfterStart = true },
+			func(d *switchDocker, _ *switchBackDatabase) {
+				d.awayAfterStart, d.away = false, false
+				d.containers["payram"].status = "exited"
+			},
+		},
 		"while the restored database is made to fit": {
 			&switchBackDatabase{now: stateMigrated("w1")},
 			func(_ *switchDocker, db *switchBackDatabase) { db.fitErr = errors.New("no container") },

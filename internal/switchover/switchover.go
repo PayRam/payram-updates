@@ -422,6 +422,9 @@ func (w *Switch) WaitHealthy(ctx context.Context, name string, probe Prober, exp
 			}
 			misses++
 			if misses >= 3 {
+				if _, stateErr := w.Docker.State(ctx, name); stateErr != nil {
+					return nil, &StepError{Code: "DOCKER_ERROR", Message: fmt.Sprintf("Docker went away while PayRam was being checked: %s", shortError(stateErr))}
+				}
 				return nil, &StepError{Code: "HEALTHCHECK_FAILED", Message: fmt.Sprintf("PayRam answered once, then stopped answering (%s)", describeHealth(answer, err))}
 			}
 		}

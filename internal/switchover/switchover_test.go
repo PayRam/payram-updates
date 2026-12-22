@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -716,6 +717,53 @@ func TestClearLeftovers_RefusesWhenALeftoverIsRunning(t *testing.T) {
 	if _, ok := d.containers["payram-previous"]; !ok {
 		t.Fatal("a running container must never be removed")
 	}
+}
+
+// Docker gone and PayRam not answering are told apart: only the first may be
+// waited for.
+func TestWaitHealthy_SaysWhenDockerWentAwayAfterTheFirstAnswer(t *testing.T) {
+	for _, dockerGone := range []bool{true, false} {
+		d := newFakeDocker()
+		d.containers = map[string]*fakeContainer{"payram": {image: oldImage, running: true, status: "running"}}
+		w, _, _ := newSwitch(d)
+		w.Timing.StableFor, w.Timing.PollInterval = 2*time.Second, 5*time.Millisecond
+		probe := &answersOnce{}
+		if dockerGone {
+			w.Docker = goneOnceAnswered{d, probe}
+		}
+		_, err := w.WaitHealthy(context.Background(), "payram", probe, "")
+		var stepErr *StepError
+		want := map[bool]string{true: "DOCKER_ERROR", false: "HEALTHCHECK_FAILED"}[dockerGone]
+		if !errors.As(err, &stepErr) || stepErr.Code != want {
+			t.Errorf("Docker gone %v: got %v, want %s", dockerGone, err, want)
+		}
+	}
+}
+
+// answersOnce is a PayRam that answers its first health check only.
+type answersOnce struct {
+	fakeProbe
+	asked atomic.Int32
+}
+
+func (p *answersOnce) Health(context.Context) (*coreclient.HealthResponse, error) {
+	if p.asked.Add(1) == 1 {
+		return &coreclient.HealthResponse{Status: "ok", DB: "ok"}, nil
+	}
+	return nil, errors.New("connection refused")
+}
+
+// goneOnceAnswered is a Docker that goes away after PayRam's first answer.
+type goneOnceAnswered struct {
+	*fakeDocker
+	probe *answersOnce
+}
+
+func (g goneOnceAnswered) State(ctx context.Context, name string) (dockerexec.ContainerState, error) {
+	if g.probe.asked.Load() > 0 {
+		return dockerexec.ContainerState{}, errors.New("Cannot connect to the Docker daemon")
+	}
+	return g.fakeDocker.State(ctx, name)
 }
 
 func TestWaitHealthy_ToleratesRestartsWhileBootingButNotOnceUp(t *testing.T) {
