@@ -153,7 +153,11 @@ func (s *Server) prepareOlderVersion(ctx context.Context, sw *switchover.Switch,
 	crossing := container.MustPrepareRollback(currentVersion, olderVersion)
 	if job.DatabaseCheck == jobs.DatabaseCheckRestored && (crossing || container.RollsBackPastKeysInFile(currentVersion, backup.VersionOfBackup(job.BackupPath))) {
 		s.jobStore.AppendLog("The restored database holds data and secrets from before v3.14; the marks that it was converted are removed, and an older version gets its database login back")
-		if err := sw.FitRestoredDatabase(ctx, name, crossing); err != nil {
+		err := sw.FitRestoredDatabase(ctx, name, crossing)
+		for try := 1; err != nil && sw.TryAgain(ctx, try, err.Error()); try++ {
+			err = sw.FitRestoredDatabase(ctx, name, crossing)
+		}
+		if err != nil {
 			s.finishFailed(job, jobs.FailureRollbackPrepareRefused, causeCode, fmt.Sprintf(
 				"The update to %s did not complete (%s). The backup taken at %s was restored, but the database could not be made ready for %s (%v), so PayRam was left stopped. Nothing is lost. Contact PayRam support with the updater log; do not start the new version, which would change the restored database.",
 				target, reason, formatBackupTime(job.BackupTakenAt), from, err))

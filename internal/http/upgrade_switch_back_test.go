@@ -233,7 +233,7 @@ func failedUpdateServer(t *testing.T, db *switchBackDatabase, newStatus string) 
 	srv := &Server{
 		config:       &config.Config{DockerBin: "docker"},
 		jobStore:     jobs.NewStore(t.TempDir()),
-		switchTiming: switchover.Timing{HealthTimeout: 2 * time.Second, StableFor: -1, PollInterval: 10 * time.Millisecond},
+		switchTiming: switchover.Timing{HealthTimeout: 2 * time.Second, StableFor: -1, PollInterval: 10 * time.Millisecond, RetryPause: time.Millisecond},
 		questionWait: 2 * time.Second,
 		// The fake containers have no labels: versions come from their image
 		// tags. Never the real Docker, where a container may be named payram.
@@ -242,6 +242,7 @@ func failedUpdateServer(t *testing.T, db *switchBackDatabase, newStatus string) 
 			sw.Docker = docker
 			sw.Programs = switchPrograms{}
 			sw.Database = db
+			sw.WaitForDocker = func(context.Context) bool { return true }
 		},
 	}
 	job := jobs.NewJob("job-1", jobs.JobModeDashboard, "3.10.0")

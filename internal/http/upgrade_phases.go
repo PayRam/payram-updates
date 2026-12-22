@@ -290,7 +290,13 @@ func (s *Server) putPayramBack(ctx context.Context, sw *switchover.Switch, job *
 			return
 		}
 		s.setProgress(job, jobs.JobStateVerifying, fmt.Sprintf("Putting PayRam %s back", from))
-		if err := sw.Restore(ctx, job); err != nil {
+		err := sw.Restore(ctx, job)
+		// Not once a locked container was being replaced (Undone): half of that
+		// cannot be told from all of it.
+		for try := 1; err != nil && sw.Undone() == nil && sw.TryAgain(ctx, try, err.Error()); try++ {
+			err = sw.Restore(ctx, job)
+		}
+		if err != nil {
 			if restored {
 				s.finishFailed(job, jobs.FailureRollbackFailed, causeCode, fmt.Sprintf(
 					"The update to %s failed (%s). The backup taken at %s was restored, so the database matches %s again, but PayRam could not be switched back to %s automatically: %v. PayRam may be down. Start %s (not the new version) by following the recovery steps, or contact PayRam support with the updater log.",
@@ -397,6 +403,10 @@ func (s *Server) newSwitch() *switchover.Switch {
 		Programs: supervisorPrograms{s: s},
 		Database: switchDatabase{containers: s.containerBackupExec, restorer: s.backupManager, docker: s.dockerRunner},
 		Exec:     s.dockerRunner,
+		WaitForDocker: func(ctx context.Context) bool {
+			job, err := s.jobStore.LoadLatest()
+			return err == nil && job != nil && s.waitForDocker(ctx, job)
+		},
 		RecreateSpec: func(ctx context.Context, name string) (*container.ContainerSpec, error) {
 			return container.NewInspector(s.config.DockerBin, logger.StdLogger()).SameSpec(ctx, name)
 		},
