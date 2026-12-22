@@ -480,14 +480,7 @@ func TestExtractPorts(t *testing.T) {
 
 // TestExtractMounts tests mount extraction.
 func TestExtractMounts(t *testing.T) {
-	dockerMounts := []struct {
-		Type        string `json:"Type"`
-		Name        string `json:"Name"`
-		Source      string `json:"Source"`
-		Destination string `json:"Destination"`
-		Mode        string `json:"Mode"`
-		RW          bool   `json:"RW"`
-	}{
+	dockerMounts := []inspectMount{
 		{
 			Type:        "volume",
 			Name:        "data-vol",

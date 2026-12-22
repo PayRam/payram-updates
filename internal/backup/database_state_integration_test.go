@@ -52,6 +52,9 @@ func TestIntegration_DatabaseStateTellsMigrationsFromMoney(t *testing.T) {
 		}
 		return map[string]any{"migrations": state.MigrationIDs, "seeds": state.SeedNames, "schema": state.SchemaDigest, "money": state.MoneyRecords}
 	}
+	if size, err := upgradeBackups.DatabaseSize(ctx, container); err != nil || size < 1<<20 {
+		t.Fatalf("DatabaseSize = %d, %v", size, err)
+	}
 	before := read()
 	if got := before["migrations"]; !reflect.DeepEqual(got, []string{"202601010000", "202605071600"}) {
 		t.Fatalf("migrations = %v", got)
