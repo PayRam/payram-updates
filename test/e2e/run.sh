@@ -290,7 +290,7 @@ scenario_container_exits() {
   wait_job_done 900
   expect_job FAILED UPGRADE_ROLLED_BACK DOCKER_ERROR
   [ $((SECONDS - start)) -lt 420 ] && pass "an exiting container fails fast ($((SECONDS - start))s, not the 600s timeout)" || fail "took $((SECONDS - start))s"
-  expect_container $NAME-database no
+  expect_container $NAME-updater-dbcheck no
   expect_payram ${OLD}${ARCH}
 }
 
@@ -303,7 +303,7 @@ scenario_exits_after_migrating() {
   run_update 99.0.3
   wait_job_done 1500
   expect_job FAILED UPGRADE_ROLLED_BACK_RESTORED DOCKER_ERROR
-  expect_container $NAME-database no
+  expect_container $NAME-updater-dbcheck no
   expect_payram ${OLD}${ARCH}
   [ "$(sql "select string_agg(id, ',' order by id) from migrations")" = "$before" ] \
     && pass "the database has $OLD's migrations again" || fail "migrations differ from before the update"

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/payram/payram-updater/internal/backup"
 	"github.com/payram/payram-updater/internal/dbexec"
@@ -32,16 +33,62 @@ type Database interface {
 	// PayRam's programs: only the bundled database, when that is what PayRam
 	// uses. It returns once the database answers.
 	StartAlone(ctx context.Context, failed, alone string) error
+	// RestoreKeys puts the keys folder of the backup at backupPath back; doing
+	// it twice changes nothing.
+	RestoreKeys(ctx context.Context, container, backupPath string) error
+	// ResetLogin gives the bundled database, reached through container, the
+	// login the previous container was started with.
+	ResetLogin(ctx context.Context, container, previous string) error
 }
 
 // AloneName is the container StartAlone makes while the database of a stopped
 // new version is checked and restored. It never outlives the switch back: two
 // database servers must never run on the same files.
-func AloneName(name string) string { return name + "-database" }
+// The name is one nobody would give a container of their own: it is removed
+// without asking.
+func AloneName(name string) string { return name + "-updater-dbcheck" }
 
 // removeAlone stops and removes that container; an error when it may still be
-// there.
+// there. One docker call that fails must not leave PayRam down, so it is tried
+// for a while.
 func (w *Switch) removeAlone(ctx context.Context, name string) error {
+	const tries = 6
+	pause := w.Timing.AloneRetry
+	if pause <= 0 {
+		pause = 10 * time.Second
+	}
+	var err error
+	for try := 1; try <= tries; try++ {
+		if err = w.removeAloneOnce(ctx, name); err == nil {
+			return nil
+		}
+		if try < tries {
+			w.logf("Warning: %v; trying again", err)
+			time.Sleep(pause)
+		}
+	}
+	return err
+}
+
+// ResetDatabaseLogin makes a restored database accept a version older than
+// v3.14 again: a newer one gave the bundled database a password of its own
+// before it migrated, and a backup holds no logins. The new version's container
+// is stopped, so this goes through a container of StartAlone.
+func (w *Switch) ResetDatabaseLogin(ctx context.Context, name string) error {
+	if w.Database == nil {
+		return fmt.Errorf("the updater has no access to the database")
+	}
+	alone := AloneName(name)
+	err := w.removeAlone(ctx, name)
+	if err == nil {
+		if err = w.Database.StartAlone(ctx, name, alone); err == nil {
+			err = w.Database.ResetLogin(ctx, alone, PreviousName(name))
+		}
+	}
+	return errors.Join(err, w.removeAlone(ctx, name))
+}
+
+func (w *Switch) removeAloneOnce(ctx context.Context, name string) error {
 	alone := AloneName(name)
 	state, err := w.Docker.State(ctx, alone)
 	if err != nil {
@@ -292,8 +339,15 @@ func (w *Switch) CheckDatabase(ctx context.Context, job *jobs.Job) DatabaseVerdi
 	if w.Database == nil {
 		return unreadable(name, "the updater has no access to the database")
 	}
-	running := state.Running && state.Status != "restarting"
+	// One that has restarted even once can die again at any moment, and Docker
+	// would start it on the database just restored: it counts as not running.
+	running := state.Running && state.Status != "restarting" && state.RestartCount == 0
 	if running {
+		// Nor may one that dies during the check come back by itself
+		// (LeaveFailedVersion undoes this).
+		if err := w.Docker.UpdateRestartPolicy(ctx, name, "no"); err != nil {
+			return unreadable(name, "the new version's container could not be kept from restarting (%s)", shortError(err))
+		}
 		if err := w.stopFailedVersionPrograms(ctx, job, name); err != nil {
 			// A container in a restart loop answers "is restarting".
 			now, stateErr := w.Docker.State(ctx, name)
@@ -324,7 +378,11 @@ func (w *Switch) CheckDatabase(ctx context.Context, job *jobs.Job) DatabaseVerdi
 	}
 	verdict := JudgeDatabase(job.DatabaseBeforeSwitch, job.DatabaseAtBackup, now)
 	if job.DatabaseCheck == jobs.DatabaseCheckRestoring && sameStructure(job.DatabaseAtBackup, now) {
-		// The restore committed before the updater restarted.
+		// The restore committed before the updater restarted; the keys folder,
+		// which comes after it, may not have been put back.
+		if err := w.Database.RestoreKeys(ctx, readThrough, job.BackupPath); err != nil {
+			return unreadable(name, "the backup had been restored before the updater restarted, but its keys folder could not be (%s)", shortError(err))
+		}
 		verdict = DatabaseVerdict{Kind: DatabaseFitsPrevious, Reason: "the backup had been restored before the updater restarted"}
 		job.DatabaseCheck = jobs.DatabaseCheckRestored
 	} else if verdict.Kind == DatabaseFitsPrevious {
@@ -399,6 +457,11 @@ func (w *Switch) LeaveFailedVersion(ctx context.Context, job *jobs.Job, containe
 	state, err := w.Docker.State(ctx, container)
 	if err != nil || !state.Running {
 		return
+	}
+	if job.PreviousRestartPolicy != "" {
+		if err := w.Docker.UpdateRestartPolicy(ctx, container, job.PreviousRestartPolicy); err != nil {
+			w.logf("Warning: %s does not start again by itself after a reboot (%s)", container, shortError(err))
+		}
 	}
 	if len(job.ProgramsStoppedForCheck) == 0 || w.Programs == nil {
 		return

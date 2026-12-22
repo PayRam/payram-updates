@@ -996,6 +996,13 @@ func verifyKeysArchiveOf(backupPath string) error {
 	return nil
 }
 
+// RestoreKeys puts back the keys folder that belongs to backupPath, through the
+// container of database (nothing when the backup has none).
+func (m *Manager) RestoreKeys(ctx context.Context, database *ResolvedDatabase, backupPath string) error {
+	_, err := m.restoreKeys(ctx, database.Context, backupPath)
+	return err
+}
+
 // restoreKeys puts back the keys archive that was taken with backupPath, when
 // there is one. A backup without it (v3.12 and older, or a manual dump) has
 // nothing to restore.

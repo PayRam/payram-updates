@@ -30,6 +30,7 @@ type fakeDatabase struct {
 	t          *testing.T
 	docker     *fakeDocker
 	aloneErr   error
+	keys       []string
 	now        *jobs.DatabaseState
 	readErr    error
 	restoreErr error
@@ -52,6 +53,12 @@ func (f *fakeDatabase) StartAlone(_ context.Context, failed, alone string) error
 	return nil
 }
 
+func (f *fakeDatabase) RestoreKeys(_ context.Context, container, _ string) error {
+	f.keys = append(f.keys, container)
+	return nil
+}
+func (f *fakeDatabase) ResetLogin(context.Context, string, string) error { return nil }
+
 func (f *fakeDatabase) ReadState(_ context.Context, container string) (*jobs.DatabaseState, error) {
 	f.reads++
 	if f.programs != nil {
@@ -65,7 +72,7 @@ func (f *fakeDatabase) ReadState(_ context.Context, container string) (*jobs.Dat
 }
 
 func (f *fakeDatabase) RestoreBackup(_ context.Context, container, backupPath string, alone bool) (string, error) {
-	if alone != (container == "payram-database") {
+	if alone != (container == "payram-updater-dbcheck") {
 		f.t.Errorf("restore through %s with alone=%v", container, alone)
 	}
 	f.restores = append(f.restores, container+":"+backupPath)
@@ -86,6 +93,7 @@ func failedUpdate(t *testing.T, now *jobs.DatabaseState) (*Switch, *fakeDocker, 
 		"payram":          {image: newImage, running: true, status: "running", restart: "unless-stopped"},
 	}
 	w, _, _ := newSwitch(d)
+	w.Timing.AloneRetry = time.Millisecond
 	programs := w.Programs.(*fakePrograms)
 	programs.running = map[string][]string{"payram": {"account-processor", "payram-core"}}
 	db := &fakeDatabase{t: t, docker: d, now: now, programs: programs}
@@ -309,7 +317,7 @@ func TestPrepareSwitchBack_StoppedNewVersion(t *testing.T) {
 	}
 	gone := func(t *testing.T, d *fakeDocker) {
 		t.Helper()
-		if d.containers["payram-database"] != nil {
+		if d.containers["payram-updater-dbcheck"] != nil {
 			t.Fatal("the database-only container is still there")
 		}
 	}
@@ -328,7 +336,7 @@ func TestPrepareSwitchBack_StoppedNewVersion(t *testing.T) {
 	t.Run("it migrated: restored through the database-only container, switched back", func(t *testing.T) {
 		w, d, db, job := stopped(t, migrated, "restarting")
 		outcome, _, err := w.PrepareSwitchBack(context.Background(), job, func(DatabaseVerdict) bool { return true })
-		if err != nil || outcome != SwitchBackAfterRestore || len(db.restores) != 1 || !strings.HasPrefix(db.restores[0], "payram-database:") {
+		if err != nil || outcome != SwitchBackAfterRestore || len(db.restores) != 1 || !strings.HasPrefix(db.restores[0], "payram-updater-dbcheck:") {
 			t.Fatalf("got %d %v restores %v", outcome, err, db.restores)
 		}
 		gone(t, d)
@@ -359,6 +367,14 @@ func TestPrepareSwitchBack_StoppedNewVersion(t *testing.T) {
 			t.Fatal("the previous version must not be started on an unchecked database")
 		}
 	})
+	t.Run("one failed removal is tried again", func(t *testing.T) {
+		w, d, _, job := stopped(t, atBackup, "exited")
+		w.Docker = &failsOnce{fakeDocker: d}
+		if outcome, _, err := w.PrepareSwitchBack(context.Background(), job, neverAsked(t)); err != nil || outcome != SwitchBackAsIs {
+			t.Fatalf("got %d %v", outcome, err)
+		}
+		gone(t, d)
+	})
 	t.Run("the database-only container cannot be removed: the previous version is not started", func(t *testing.T) {
 		w, d, _, job := stopped(t, atBackup, "exited")
 		w.Docker = keepsAlone{d}
@@ -372,11 +388,25 @@ func TestPrepareSwitchBack_StoppedNewVersion(t *testing.T) {
 	})
 }
 
+// failsOnce is a Docker whose first removal of that container fails.
+type failsOnce struct {
+	*fakeDocker
+	failed bool
+}
+
+func (f *failsOnce) Remove(ctx context.Context, name string) error {
+	if name == "payram-updater-dbcheck" && !f.failed {
+		f.failed = true
+		return errors.New("daemon busy")
+	}
+	return f.fakeDocker.Remove(ctx, name)
+}
+
 // keepsAlone is a Docker that fails to remove the database-only container.
 type keepsAlone struct{ *fakeDocker }
 
 func (k keepsAlone) Remove(ctx context.Context, name string) error {
-	if name == "payram-database" {
+	if name == "payram-updater-dbcheck" {
 		return errors.New("removal failed")
 	}
 	return k.fakeDocker.Remove(ctx, name)
@@ -388,12 +418,12 @@ func (k keepsAlone) Remove(ctx context.Context, name string) error {
 // database alone.
 func TestPrepareSwitchBack_RestartLoopIsStopped(t *testing.T) {
 	w, d, db, programs, job := failedUpdate(t, migrated)
-	programs.failOn = "stop"
-	d.containers["payram"].restarts = 4
-	looping := &loopingPrograms{fakePrograms: programs, docker: d}
-	w.Programs = looping
+	d.containers["payram"].restarts = 1 // it runs again right now
 
 	outcome, verdict, _ := w.PrepareSwitchBack(context.Background(), job, func(DatabaseVerdict) bool { return true })
+	if len(programs.running["payram"]) == 0 || !strings.HasPrefix(strings.Join(db.restores, ""), "payram-updater-dbcheck:") {
+		t.Fatalf("a container that has restarted was worked in: programs %v, restores %v", programs.running, db.restores)
+	}
 	if outcome != SwitchBackAfterRestore || db.reads != 1 {
 		t.Fatalf("got %d %q with %d reads", outcome, verdict.Reason, db.reads)
 	}
@@ -403,21 +433,6 @@ func TestPrepareSwitchBack_RestartLoopIsStopped(t *testing.T) {
 	if c := d.containers["payram-previous"]; c.running || c.restart != "no" {
 		t.Fatalf("payram-previous = %+v, want it kept stopped", c)
 	}
-}
-
-// loopingPrograms is supervisorctl in a container Docker keeps restarting:
-// asking it anything finds the container restarting.
-type loopingPrograms struct {
-	*fakePrograms
-	docker *fakeDocker
-}
-
-func (p *loopingPrograms) Stop(ctx context.Context, container string, programs []string) error {
-	p.docker.mu.Lock()
-	p.docker.containers[container].restarts++
-	p.docker.containers[container].status = "restarting"
-	p.docker.mu.Unlock()
-	return errors.New("Error response from daemon: Container is restarting, wait until the container is running")
 }
 
 func TestPrepareSwitchBack_UncheckedWhenTheNewVersionCannotBeStopped(t *testing.T) {

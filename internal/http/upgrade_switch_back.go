@@ -98,7 +98,8 @@ func (s *Server) makeDatabaseFitForSwitchBack(ctx context.Context, sw *switchove
 //   - nothing to prepare: the releases are on the same side of v3.14, the new
 //     container never started, or it is stopped over a database the backup
 //     was restored into (starting it would run its migrations over the
-//     restored data, and the restore brought back the older secrets);
+//     restored data, and the restore brought back the older secrets): then
+//     only the bundled database's login is set back;
 //   - the command succeeded (a stopped container that ran is started first,
 //     its database waited for and its programs stopped).
 //
@@ -128,7 +129,13 @@ func (s *Server) prepareOlderVersion(ctx context.Context, sw *switchover.Switch,
 	startedHere := false
 	if !state.Running {
 		if job.DatabaseCheck == jobs.DatabaseCheckRestored {
-			s.jobStore.AppendLog(fmt.Sprintf("The new version's container is stopped and the backup was restored into the database, which holds the older format again; starting it would run its migrations over the restored data, so switching back to %s without `payram prepare-rollback`", from))
+			s.jobStore.AppendLog(fmt.Sprintf("The new version's container is stopped and the backup was restored into the database, which holds the older format again; starting it would run its migrations over the restored data, so only the database login %s expects is set back", from))
+			if err := sw.ResetDatabaseLogin(ctx, name); err != nil {
+				s.finishFailed(job, jobs.FailureRollbackPrepareRefused, causeCode, fmt.Sprintf(
+					"The update to %s did not complete (%s). The backup taken at %s was restored, but %s cannot log in to the database (%v), so PayRam was left stopped. Nothing is lost. Contact PayRam support with the updater log; do not start the new version, which would change the restored database.",
+					target, reason, formatBackupTime(job.BackupTakenAt), from, err))
+				return false
+			}
 			return true
 		}
 		s.jobStore.AppendLog("The new version's container is stopped but has run: starting it so `payram prepare-rollback` can run in it")
@@ -334,11 +341,16 @@ const aloneStartWait = 5 * time.Minute
 // aloneScript is all a container made by StartAlone runs: PostgreSQL on the
 // bundled database's files, as supervisord starts it, or nothing at all for an
 // external database (the restore needs a container for PayRam's keys folder).
+// PostgreSQL runs as the owner of the files: images number their postgres user
+// differently, and only a full start of PayRam gives the files the new number.
 const aloneScript = `data=/var/lib/payram/db/postgres
 if [ "$1" = bundled ]; then
-  cd / && exec setpriv --reuid=postgres --regid=postgres --init-groups "$(ls -d /usr/lib/postgresql/*/bin | tail -n 1)/postgres" -D "$data" -c listen_addresses=
+  chmod 1777 /var/run/postgresql
+  cd / && exec setpriv --reuid="$(stat -c %u "$data")" --regid="$(stat -c %g "$data")" --clear-groups "$(ls -d /usr/lib/postgresql/*/bin | tail -n 1)/postgres" -D "$data" -c listen_addresses=
 fi
-exec sleep infinity`
+trap 'exit 0' INT
+sleep infinity &
+wait`
 
 func (d switchDatabase) StartAlone(ctx context.Context, failed, alone string) error {
 	state, err := container.NewInspector(d.docker.DockerBin, logger.StdLogger()).ExtractRuntimeState(ctx, failed)
@@ -402,6 +414,43 @@ func (d switchDatabase) RestoreBackup(ctx context.Context, container, backupPath
 		return "", err
 	}
 	return result.SafetyBackupPath, nil
+}
+
+func (d switchDatabase) RestoreKeys(ctx context.Context, name, backupPath string) error {
+	target, err := d.containers.ResolveDatabase(ctx, name)
+	if err != nil {
+		return err
+	}
+	return d.restorer.RestoreKeys(ctx, target, backupPath)
+}
+
+func (d switchDatabase) ResetLogin(ctx context.Context, name, previous string) error {
+	state, err := container.NewInspector(d.docker.DockerBin, logger.StdLogger()).ExtractRuntimeState(ctx, previous)
+	if err != nil {
+		return err
+	}
+	if !container.BundledDatabase(container.EnvValue(state.Env, "POSTGRES_HOST")) {
+		return nil
+	}
+	user, password := container.EnvValue(state.Env, "POSTGRES_USERNAME"), container.EnvValue(state.Env, "POSTGRES_PASSWORD")
+	if user == "" || password == "" {
+		return fmt.Errorf("container %s does not say which database login it uses", previous)
+	}
+	// On stdin: a command line can be read by every user of the server.
+	statement := fmt.Sprintf("ALTER ROLE %s PASSWORD %s;\n", quoteSQL(user, `"`), quoteSQL(password, `'`))
+	result, err := d.docker.ExecStream(ctx, name, strings.NewReader(statement), nil,
+		"setpriv", "--reuid=postgres", "--regid=postgres", "--init-groups", "psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-h", "/var/run/postgresql", "-d", "postgres")
+	if err != nil {
+		return err
+	}
+	if result.ExitCode != 0 {
+		return fmt.Errorf("the database login could not be set back (psql exit code %d)", result.ExitCode)
+	}
+	return nil
+}
+
+func quoteSQL(value, quote string) string {
+	return quote + strings.ReplaceAll(value, quote, quote+quote) + quote
 }
 
 // supervisorPrograms runs PayRam's programs with supervisorctl.

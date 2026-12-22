@@ -70,6 +70,8 @@ type Timing struct {
 	// ReadyTimeout is how long a container started only to run a command in
 	// it (StartForPrepare) gets for its database to accept connections.
 	ReadyTimeout time.Duration
+	// AloneRetry is the pause between tries to remove StartAlone's container.
+	AloneRetry time.Duration
 }
 
 // DefaultTiming is used for every zero field of Switch.Timing.

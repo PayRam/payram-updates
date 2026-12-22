@@ -308,10 +308,16 @@ func TestPutPayramBack_StoppedNewVersionThatCannotBeStartedIsNotSwitchedBackBlin
 func TestPutPayramBack_StoppedNewVersionOverARestoredDatabaseIsNotStartedAgain(t *testing.T) {
 	// Starting it would run its migrations again over the restored backup.
 	exec := &prepareExec{result: dockerexec.ExecResult{ExitCode: 3}}
-	srv, docker, job, _ := failedV314UpdateOn(t, &switchBackDatabase{now: stateAtBackup()}, "exited", exec)
+	db := &switchBackDatabase{now: stateAtBackup()}
+	srv, docker, job, _ := failedV314UpdateOn(t, db, "exited", exec)
 	job.DatabaseCheck = jobs.DatabaseCheckRestored
 	srv.jobStore.Save(job)
 	runFailedSwitchBack(srv, job)
+
+	// v3.14 gave the database a password of its own; the older version needs its.
+	if len(db.loginsReset) != 1 || db.loginsReset[0] != "payram-previous" {
+		t.Errorf("logins set back: %v, want payram-previous's once", db.loginsReset)
+	}
 
 	if len(exec.calls) != 0 {
 		t.Errorf("nothing may run in a stopped newer container over a restored database: %v", exec.calls)
