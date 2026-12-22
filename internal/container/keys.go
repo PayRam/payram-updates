@@ -242,6 +242,11 @@ var SigningPrograms = []string{
 	"broadcast-scw-deposit-wallet-processor",
 }
 
+// SealedMarkNames are the files PayRam writes in the keys folder once v3.14 has
+// converted a database: with them there it refuses every older secret. They
+// must go when that database is an older one again.
+var SealedMarkNames = []string{".cutover-done", ".payouts-sealed", ".power-sealed"}
+
 // PayoutLedgerFiles are the files of the replay ledger, one unit: the log and
 // its length record.
 var PayoutLedgerFiles = []string{SignedPayoutsLogName, SignedPayoutsSizeName}

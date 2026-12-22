@@ -314,9 +314,9 @@ func TestPutPayramBack_StoppedNewVersionOverARestoredDatabaseIsNotStartedAgain(t
 	srv.jobStore.Save(job)
 	runFailedSwitchBack(srv, job)
 
-	// v3.14 gave the database a password of its own; the older version needs its.
-	if len(db.loginsReset) != 1 || db.loginsReset[0] != "payram-previous" {
-		t.Errorf("logins set back: %v, want payram-previous's once", db.loginsReset)
+	// v3.14 left its own login and conversion marks around the database.
+	if len(db.fittedFor) != 1 || db.fittedFor[0] != "payram-previous" {
+		t.Errorf("made to fit: %v, want payram-previous's once", db.fittedFor)
 	}
 
 	if len(exec.calls) != 0 {

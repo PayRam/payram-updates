@@ -36,9 +36,10 @@ type Database interface {
 	// RestoreKeys puts the keys folder of the backup at backupPath back; doing
 	// it twice changes nothing.
 	RestoreKeys(ctx context.Context, container, backupPath string) error
-	// ResetLogin gives the bundled database, reached through container, the
-	// login the previous container was started with.
-	ResetLogin(ctx context.Context, container, previous string) error
+	// FitForOlderRelease makes what is around a database restored from before
+	// v3.14 fit the previous container too, through container: the bundled
+	// database's login, and the marks saying the database was converted.
+	FitForOlderRelease(ctx context.Context, container, previous string) error
 }
 
 // AloneName is the container StartAlone makes while the database of a stopped
@@ -70,11 +71,13 @@ func (w *Switch) removeAlone(ctx context.Context, name string) error {
 	return err
 }
 
-// ResetDatabaseLogin makes a restored database accept a version older than
-// v3.14 again: a newer one gave the bundled database a password of its own
-// before it migrated, and a backup holds no logins. The new version's container
-// is stopped, so this goes through a container of StartAlone.
-func (w *Switch) ResetDatabaseLogin(ctx context.Context, name string) error {
+// FitRestoredDatabase does for a database restored from before v3.14 what
+// `payram prepare-rollback` does besides converting it. The newer version gave
+// the bundled database a password of its own, and a backup holds no logins; and
+// it marked the database as converted in the keys folder, with which the next
+// update to v3.14 would refuse the older secrets and not start. The new
+// version's container is stopped, so this goes through one of StartAlone.
+func (w *Switch) FitRestoredDatabase(ctx context.Context, name string) error {
 	if w.Database == nil {
 		return fmt.Errorf("the updater has no access to the database")
 	}
@@ -82,7 +85,7 @@ func (w *Switch) ResetDatabaseLogin(ctx context.Context, name string) error {
 	err := w.removeAlone(ctx, name)
 	if err == nil {
 		if err = w.Database.StartAlone(ctx, name, alone); err == nil {
-			err = w.Database.ResetLogin(ctx, alone, PreviousName(name))
+			err = w.Database.FitForOlderRelease(ctx, alone, PreviousName(name))
 		}
 	}
 	return errors.Join(err, w.removeAlone(ctx, name))

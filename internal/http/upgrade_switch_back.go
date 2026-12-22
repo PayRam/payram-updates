@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -99,7 +100,7 @@ func (s *Server) makeDatabaseFitForSwitchBack(ctx context.Context, sw *switchove
 //     container never started, or it is stopped over a database the backup
 //     was restored into (starting it would run its migrations over the
 //     restored data, and the restore brought back the older secrets): then
-//     only the bundled database's login is set back;
+//     only the database's login and the marks of the conversion are;
 //   - the command succeeded (a stopped container that ran is started first,
 //     its database waited for and its programs stopped).
 //
@@ -129,10 +130,10 @@ func (s *Server) prepareOlderVersion(ctx context.Context, sw *switchover.Switch,
 	startedHere := false
 	if !state.Running {
 		if job.DatabaseCheck == jobs.DatabaseCheckRestored {
-			s.jobStore.AppendLog(fmt.Sprintf("The new version's container is stopped and the backup was restored into the database, which holds the older format again; starting it would run its migrations over the restored data, so only the database login %s expects is set back", from))
-			if err := sw.ResetDatabaseLogin(ctx, name); err != nil {
+			s.jobStore.AppendLog(fmt.Sprintf("The new version's container is stopped and the backup was restored into the database, which holds the older format again; starting it would run its migrations over the restored data, so only the database login %s expects is set back, and the marks that the database was converted are removed", from))
+			if err := sw.FitRestoredDatabase(ctx, name); err != nil {
 				s.finishFailed(job, jobs.FailureRollbackPrepareRefused, causeCode, fmt.Sprintf(
-					"The update to %s did not complete (%s). The backup taken at %s was restored, but %s cannot log in to the database (%v), so PayRam was left stopped. Nothing is lost. Contact PayRam support with the updater log; do not start the new version, which would change the restored database.",
+					"The update to %s did not complete (%s). The backup taken at %s was restored, but the database could not be made ready for %s (%v), so PayRam was left stopped. Nothing is lost. Contact PayRam support with the updater log; do not start the new version, which would change the restored database.",
 					target, reason, formatBackupTime(job.BackupTakenAt), from, err))
 				return false
 			}
@@ -424,10 +425,19 @@ func (d switchDatabase) RestoreKeys(ctx context.Context, name, backupPath string
 	return d.restorer.RestoreKeys(ctx, target, backupPath)
 }
 
-func (d switchDatabase) ResetLogin(ctx context.Context, name, previous string) error {
+func (d switchDatabase) FitForOlderRelease(ctx context.Context, name, previous string) error {
 	state, err := container.NewInspector(d.docker.DockerBin, logger.StdLogger()).ExtractRuntimeState(ctx, previous)
 	if err != nil {
 		return err
+	}
+	remove := []string{"rm", "-f", "--"}
+	for _, mark := range container.SealedMarkNames {
+		remove = append(remove, path.Join(container.KeysDir(state.Env), mark))
+	}
+	if result, err := d.docker.Exec(ctx, name, remove...); err != nil {
+		return err
+	} else if result.ExitCode != 0 {
+		return fmt.Errorf("the marks of the conversion could not be removed (exit code %d)", result.ExitCode)
 	}
 	if !container.BundledDatabase(container.EnvValue(state.Env, "POSTGRES_HOST")) {
 		return nil

@@ -177,16 +177,16 @@ type switchBackDatabase struct {
 	readErr    error
 	restoreErr error
 	restores   int
-	// loginsReset are the containers whose login the database was given.
-	loginsReset []string
+	// fittedFor are the containers a restored database was made to fit.
+	fittedFor []string
 }
 
 func (f *switchBackDatabase) StartAlone(context.Context, string, string) error  { return nil }
 func (f *switchBackDatabase) RestoreKeys(context.Context, string, string) error { return nil }
-func (f *switchBackDatabase) ResetLogin(_ context.Context, _, previous string) error {
+func (f *switchBackDatabase) FitForOlderRelease(_ context.Context, _, previous string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.loginsReset = append(f.loginsReset, previous)
+	f.fittedFor = append(f.fittedFor, previous)
 	return nil
 }
 func (f *switchBackDatabase) ReadState(context.Context, string) (*jobs.DatabaseState, error) {

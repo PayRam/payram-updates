@@ -33,7 +33,7 @@ update flow (`internal/switchover`, `internal/http/upgrade_*.go`) changes.
 |---|---|---|---|
 | `rollback_after_migrations` | fresh `E2E_OLD` | update to a build that migrates the database, then never answers | backup restored, then switched back (`UPGRADE_ROLLED_BACK_RESTORED` / `HEALTHCHECK_FAILED`); the old version runs on its own migrations again; the migrated database was saved first |
 | `container_exits` | old | update to a build that exits at once | well before the health timeout: its database is started on its own, found unchanged, and PayRam is switched back (`UPGRADE_ROLLED_BACK` / `DOCKER_ERROR`) |
-| `exits_after_migrating` | fresh old | update to a build that migrates the database and is then killed | the backup is restored through the database alone, then switched back (`UPGRADE_ROLLED_BACK_RESTORED`) |
+| `exits_after_migrating` | fresh old | update to a build that migrates the database and is then killed | the backup is restored through the database alone, then switched back (`UPGRADE_ROLLED_BACK_RESTORED`). Follow it with `happy_upgrade`: the next update must work, which across v3.14 needs the conversion marks gone |
 | `pull_fails` | old | update to a version that cannot be downloaded | `DOCKER_PULL_FAILED`; the container was not touched |
 | `concurrent_click` | old | two Update requests at once | the second is refused (409); the first ends restored and switched back |
 | `manual_mode_token` | old | ask for manual mode without, then with, root's CLI token | refused (403), then allowed; token file mode 600 |
