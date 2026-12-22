@@ -67,8 +67,8 @@ type Timing struct {
 	// MaxRestarts is how many times the container may restart while
 	// starting before it is judged broken.
 	MaxRestarts int
-	// AloneRetry is the pause between tries to remove StartAlone's container.
-	AloneRetry time.Duration
+	// RetryPause is the pause before a step of the way back is tried again.
+	RetryPause time.Duration
 }
 
 // DefaultTiming is used for every zero field of Switch.Timing.
@@ -104,6 +104,10 @@ type Switch struct {
 	// was never stopped; CheckDatabase stops the new version's while it
 	// reads the database. Nil: programs are never stopped or started.
 	Programs Programs
+	// WaitForDocker returns once Docker answers, or false when the updater is
+	// stopping. With it, a step of the way back that failed is tried again
+	// (TryAgain). Nil: every step has one try.
+	WaitForDocker func(ctx context.Context) bool
 	// Database reaches PayRam's database for CheckDatabase and
 	// RestoreDatabase. Nil: the database cannot be checked.
 	Database Database
