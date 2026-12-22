@@ -96,11 +96,11 @@ func (s *Server) makeDatabaseFitForSwitchBack(ctx context.Context, sw *switchove
 // use; the command puts both back. v3.14's startup rewrites the database
 // login before any program starts, so a container that ran at all needs it,
 // stopped or not. It returns true when the switch back may go ahead:
-//   - nothing to prepare: the releases are on the same side of v3.14, the new
-//     container never started, or it is stopped over a database the backup
-//     was restored into (starting it would run its migrations over the
-//     restored data, and the restore brought back the older secrets): then
-//     only the database's login and the marks of the conversion are;
+//   - nothing to prepare: the releases are on the same side of v3.14, or the
+//     new container never started;
+//   - the backup was restored, so the data is the older version's own again:
+//     only the database's login and the marks of the conversion are set back,
+//     with the new container stopped (it would migrate the restored data);
 //   - the command succeeded. A container that ran and is stopped is not started
 //     for it: that would run its migrations.
 //
@@ -127,17 +127,17 @@ func (s *Server) prepareOlderVersion(ctx context.Context, sw *switchover.Switch,
 		return true
 	}
 
-	if !state.Running {
-		if job.DatabaseCheck == jobs.DatabaseCheckRestored {
-			s.jobStore.AppendLog(fmt.Sprintf("The new version's container is stopped and the backup was restored into the database, which holds the older format again; starting it would run its migrations over the restored data, so only the database login %s expects is set back, and the marks that the database was converted are removed", from))
-			if err := sw.FitRestoredDatabase(ctx, name); err != nil {
-				s.finishFailed(job, jobs.FailureRollbackPrepareRefused, causeCode, fmt.Sprintf(
-					"The update to %s did not complete (%s). The backup taken at %s was restored, but the database could not be made ready for %s (%v), so PayRam was left stopped. Nothing is lost. Contact PayRam support with the updater log; do not start the new version, which would change the restored database.",
-					target, reason, formatBackupTime(job.BackupTakenAt), from, err))
-				return false
-			}
-			return true
+	if job.DatabaseCheck == jobs.DatabaseCheckRestored {
+		s.jobStore.AppendLog(fmt.Sprintf("The restored database holds %s's own data and secrets; its login is set back, and the marks that the database was converted are removed", from))
+		if err := sw.FitRestoredDatabase(ctx, name); err != nil {
+			s.finishFailed(job, jobs.FailureRollbackPrepareRefused, causeCode, fmt.Sprintf(
+				"The update to %s did not complete (%s). The backup taken at %s was restored, but the database could not be made ready for %s (%v), so PayRam was left stopped. Nothing is lost. Contact PayRam support with the updater log; do not start the new version, which would change the restored database.",
+				target, reason, formatBackupTime(job.BackupTakenAt), from, err))
+			return false
 		}
+		return true
+	}
+	if !state.Running {
 		// A start runs its whole start-up, migrations included, on a database just
 		// judged unchanged; and what it changed before it stopped (the login, the
 		// secrets) cannot be told from outside. So a person looks.
@@ -407,6 +407,7 @@ func (d switchDatabase) RestoreBackup(ctx context.Context, container, backupPath
 		ContainerLockHeld: true,
 		Database:          target,
 		NoPrograms:        alone,
+		ForItsOwnVersion:  true,
 	})
 	if err != nil {
 		return "", err
@@ -440,6 +441,9 @@ func (d switchDatabase) FitForOlderRelease(ctx context.Context, name, previous s
 		return nil
 	}
 	user, password := container.EnvValue(state.Env, "POSTGRES_USERNAME"), container.EnvValue(state.Env, "POSTGRES_PASSWORD")
+	if user != "" && user != "payram" && password == "" {
+		return nil // PayRam's start-up leaves such a login as it is
+	}
 	if user == "" || password == "" {
 		return fmt.Errorf("container %s does not say which database login it uses", previous)
 	}

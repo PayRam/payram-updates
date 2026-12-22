@@ -76,13 +76,17 @@ func (w *Switch) removeAlone(ctx context.Context, name string) error {
 // the bundled database a password of its own, and a backup holds no logins; and
 // it marked the database as converted in the keys folder, with which the next
 // update to v3.14 would refuse the older secrets and not start. The new
-// version's container is stopped, so this goes through one of StartAlone.
+// version's container is stopped for good first, whether it ran or not, so that
+// nothing of it writes again; this goes through one of StartAlone.
 func (w *Switch) FitRestoredDatabase(ctx context.Context, name string) error {
 	if w.Database == nil {
 		return fmt.Errorf("the updater has no access to the database")
 	}
 	alone := AloneName(name)
-	err := w.removeAlone(ctx, name)
+	err := w.StopFailedVersion(ctx, name)
+	if err == nil {
+		err = w.removeAlone(ctx, name)
+	}
 	if err == nil {
 		if err = w.Database.StartAlone(ctx, name, alone); err == nil {
 			err = w.Database.FitForOlderRelease(ctx, alone, PreviousName(name))
@@ -347,7 +351,12 @@ func (w *Switch) CheckDatabase(ctx context.Context, job *jobs.Job) DatabaseVerdi
 	running := state.Running && state.Status != "restarting" && state.RestartCount == 0
 	if running {
 		// Nor may one that dies during the check come back by itself
-		// (LeaveFailedVersion undoes this).
+		// (LeaveFailedVersion undoes this). Saved first: after a power cut
+		// nothing else would say that it ran.
+		job.StoppedForCheck = true
+		if err := w.save(job); err != nil {
+			return unreadable(name, "%s", shortError(err))
+		}
 		if err := w.Docker.UpdateRestartPolicy(ctx, name, "no"); err != nil {
 			return unreadable(name, "the new version's container could not be kept from restarting (%s)", shortError(err))
 		}
@@ -358,6 +367,7 @@ func (w *Switch) CheckDatabase(ctx context.Context, job *jobs.Job) DatabaseVerdi
 				return unreadable(name, "the new version's programs could not be stopped, so it may still be writing to the database (%s)", shortError(err))
 			}
 			running, state = false, now
+			job.StoppedForCheck = false
 		}
 	}
 	readThrough := name
@@ -552,6 +562,9 @@ func (w *Switch) PrepareSwitchBack(ctx context.Context, job *jobs.Job, ask func(
 func (w *Switch) StartAgainAfterCheck(ctx context.Context, job *jobs.Job, container string) bool {
 	if !job.StoppedForCheck || container == "" {
 		return false
+	}
+	if state, err := w.Docker.State(ctx, container); err == nil && state.Running {
+		return true // LeaveFailedVersion put it back to work
 	}
 	w.logf("Starting the new version again: it was running before the check")
 	if err := w.Docker.Start(ctx, container); err != nil {

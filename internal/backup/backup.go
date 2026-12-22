@@ -737,6 +737,10 @@ type RestoreOptions struct {
 	// NoPrograms says none of PayRam's programs run in the container the
 	// restore goes through, so there is nothing to stop.
 	NoPrograms bool
+	// ForItsOwnVersion says the data goes back to the PayRam that wrote it, not
+	// to the one in the container: `payram fingerprints rebuild` is not run, as
+	// it would seal the secrets in a format that version cannot open.
+	ForItsOwnVersion bool
 }
 
 // ResolvedDatabase is a database and the executor that reaches it.
@@ -948,7 +952,7 @@ func (m *Manager) RestoreBackup(ctx context.Context, backupPath string, opts Res
 				". The restored data cannot be opened without those keys. Restore them by hand from " + KeysArchivePath(backupPath) + " (tar -xpf into the container's data directory, with " + ledgerExcludes() + " if the container has those files: the payout ledger is never rolled back)." + stopped}
 	}
 	result.PayoutLedgerKept = keptLedger
-	if m.restoredDumpNeedsFingerprints(ctx, dbCtx.AppContainer, item.FromVersion) {
+	if !opts.ForItsOwnVersion && m.restoredDumpNeedsFingerprints(ctx, dbCtx.AppContainer, item.FromVersion) {
 		// PayRam's programs are still stopped here and start again when the
 		// restore returns, so they come up on the rebuilt fingerprints.
 		rebuilt := m.execFingerprintsRebuild(ctx, dbCtx.AppContainer)

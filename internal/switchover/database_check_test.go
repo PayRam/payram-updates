@@ -438,6 +438,32 @@ func TestPrepareSwitchBack_RestartLoopIsStopped(t *testing.T) {
 
 // One that restarted while it started and then ran is stopped for the check,
 // and must run again when PayRam stays on it; a restart loop stays stopped.
+// savedRan notes whether the restart policy had been changed already when it was
+// first saved that the new version ran.
+type savedRan struct {
+	Recorder
+	docker      *fakeDocker
+	policyFirst bool
+	saved       bool
+}
+
+func (r *savedRan) Save(job *jobs.Job) error {
+	if job.StoppedForCheck && !r.saved {
+		r.saved, r.policyFirst = true, r.docker.containers["payram"].restart != "unless-stopped"
+	}
+	return r.Recorder.Save(job)
+}
+
+func TestPrepareSwitchBack_ItIsSavedThatTheVersionRanBeforeAnythingChanges(t *testing.T) {
+	w, d, _, _, job := failedUpdate(t, atBackup)
+	record := &savedRan{Recorder: w.Record, docker: d}
+	w.Record = record
+	w.PrepareSwitchBack(context.Background(), job, neverAsked(t))
+	if !record.saved || record.policyFirst {
+		t.Errorf("saved %v, policy changed first %v: after a power cut nothing would say that it ran", record.saved, record.policyFirst)
+	}
+}
+
 func TestPrepareSwitchBack_StartsAVersionAgainThatHadRestartedAndRan(t *testing.T) {
 	for restarts, wantRunning := range map[int]bool{1: true, 3: false} {
 		w, d, db, _, job := failedUpdate(t, nil)

@@ -35,6 +35,7 @@ update flow (`internal/switchover`, `internal/http/upgrade_*.go`) changes.
 | `container_exits` | old | update to a build that exits at once | well before the health timeout: its database is started on its own, found unchanged, and PayRam is switched back (`UPGRADE_ROLLED_BACK` / `DOCKER_ERROR`) |
 | `exits_after_migrating` | fresh old | update to a build that migrates the database and is then killed | the backup is restored through the database alone, then switched back (`UPGRADE_ROLLED_BACK_RESTORED`). Follow it with `happy_upgrade`: the next update must work, which across v3.14 needs the conversion marks gone |
 | `exits_across_v314` | fresh old before 3.14, new 3.14 or later | update to a build that exits at once; not in the default list | nothing is started or restored: `ROLLBACK_PREPARE_REFUSED`, both versions stopped, support looks |
+| `power_cut_after_restore` | fresh old | the power fails right after the backup was restored | the way back finishes when the updater starts again; as after every restore, the hot wallet key, the API key and the settings are stored as the old version wrote them and still open |
 | `pull_fails` | old | update to a version that cannot be downloaded | `DOCKER_PULL_FAILED`; the container was not touched |
 | `concurrent_click` | old | two Update requests at once | the second is refused (409); the first ends restored and switched back |
 | `manual_mode_token` | old | ask for manual mode without, then with, root's CLI token | refused (403), then allowed; token file mode 600 |

@@ -79,7 +79,7 @@ func (p *prepareExec) prepareCalls() [][]string {
 // but only after payram prepare-rollback made the older version able to run.
 func failedV314Update(t *testing.T, newStatus string, exec *prepareExec) (*Server, *switchDocker, *jobs.Job, *switchBackDatabase) {
 	t.Helper()
-	return failedV314UpdateOn(t, &switchBackDatabase{now: stateMigrated("w1")}, newStatus, exec)
+	return failedV314UpdateOn(t, &switchBackDatabase{now: stateAtBackup()}, newStatus, exec)
 }
 
 func failedV314UpdateOn(t *testing.T, db *switchBackDatabase, newStatus string, exec *prepareExec) (*Server, *switchDocker, *jobs.Job, *switchBackDatabase) {
@@ -111,14 +111,14 @@ func TestPutPayramBack_PreparesTheRollbackBeforeSwitchingBackBelowV314(t *testin
 	runFailedSwitchBack(srv, job)
 
 	saved, _ := srv.jobStore.LoadLatest()
-	if saved.FailureCode != jobs.FailureUpgradeRolledBackRestored {
+	if saved.FailureCode != jobs.FailureUpgradeRolledBack {
 		t.Fatalf("job %s: %s", saved.FailureCode, saved.Message)
 	}
 	if calls := exec.prepareCalls(); len(calls) != 1 || strings.Join(calls[0], " ") != "payram timeout 600 /payram prepare-rollback" {
 		t.Fatalf("prepare-rollback must run once in the new version's container: %v", exec.calls)
 	}
-	if db.restores != 1 {
-		t.Errorf("the backup restore still happens: %d", db.restores)
+	if db.restores != 0 || len(db.fittedFor) != 0 {
+		t.Errorf("nothing was restored: restores %d, fitted %v", db.restores, db.fittedFor)
 	}
 	if c := docker.get("payram"); c.status != "running" || c.image != "payramapp/payram:3.12.0" {
 		t.Errorf("payram = %+v, want 3.12.0 running", c)
@@ -273,25 +273,40 @@ func TestPutPayramBack_StoppedNewVersionIsNeverStartedToPrepareIt(t *testing.T) 
 	}
 }
 
-func TestPutPayramBack_StoppedNewVersionOverARestoredDatabaseIsNotStartedAgain(t *testing.T) {
-	// Starting it would run its migrations again over the restored backup.
-	exec := &prepareExec{result: dockerexec.ExecResult{ExitCode: 3}}
-	db := &switchBackDatabase{now: stateAtBackup()}
-	srv, docker, job, _ := failedV314UpdateOn(t, db, "exited", exec)
-	job.DatabaseCheck = jobs.DatabaseCheckRestored
-	srv.jobStore.Save(job)
-	runFailedSwitchBack(srv, job)
+// A restored backup is the older version's own data: nothing converts it, and
+// the new version does not run on it again, whether it ran, had stopped, or the
+// power failed right after the restore.
+func TestPutPayramBack_ARestoredDatabaseIsOnlyMadeToFit(t *testing.T) {
+	for name, tc := range map[string]struct {
+		now      *jobs.DatabaseState
+		status   string
+		check    jobs.DatabaseCheck
+		restores int
+	}{
+		"it ran":                          {stateMigrated("w1"), "running", "", 1},
+		"it had stopped":                  {stateMigrated("w1"), "exited", "", 1},
+		"power cut in the restore's end":  {stateAtBackup(), "exited", jobs.DatabaseCheckRestoring, 0},
+		"power cut after the restore":     {stateAtBackup(), "exited", jobs.DatabaseCheckRestored, 0},
+		"updater restarted after it only": {stateAtBackup(), "running", jobs.DatabaseCheckRestored, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			exec := &prepareExec{result: dockerexec.ExecResult{ExitCode: 3}}
+			db := &switchBackDatabase{now: tc.now}
+			srv, docker, job, _ := failedV314UpdateOn(t, db, tc.status, exec)
+			job.DatabaseCheck = tc.check
+			srv.jobStore.Save(job)
+			runFailedSwitchBack(srv, job)
 
-	// v3.14 left its own login and conversion marks around the database.
-	if len(db.fittedFor) != 1 || db.fittedFor[0] != "payram-previous" {
-		t.Errorf("made to fit: %v, want payram-previous's once", db.fittedFor)
-	}
-
-	if len(exec.calls) != 0 {
-		t.Errorf("nothing may run in a stopped newer container over a restored database: %v", exec.calls)
-	}
-	if c := docker.get("payram"); c.image != "payramapp/payram:3.12.0" || c.status != "running" {
-		t.Errorf("payram = %+v, want the older version switched back and running (%v)", c, docker.calls)
+			if db.restores != tc.restores || len(db.fittedFor) != 1 || db.fittedFor[0] != "payram-previous" {
+				t.Errorf("restores %d, made to fit %v; want %d and payram-previous once", db.restores, db.fittedFor, tc.restores)
+			}
+			if len(exec.calls) != 0 || docker.did("start payram-failed") {
+				t.Errorf("nothing of the newer version may run over a restored database: %v %v", exec.calls, docker.calls)
+			}
+			if c := docker.get("payram"); c.image != "payramapp/payram:3.12.0" || c.status != "running" {
+				t.Errorf("payram = %+v, want the older version running (%v)", c, docker.calls)
+			}
+		})
 	}
 }
 

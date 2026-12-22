@@ -575,12 +575,14 @@ func TestRestore_DumpFromBeforeV314IntoV314TellsToRebuildFingerprints(t *testing
 		label       string
 		image       string
 		wantCommand bool
+		ownVersion  bool
 	}{
-		{"3.12 dump, running 3.14 by label", "payram-backup-20260101-100000-3.12.0-to-3.14.0.dump", "3.14.0", "payramapp/payram:latest", true},
-		{"3.12 dump, running 3.14 by tag", "payram-backup-20260101-100000-3.12.0-to-3.14.0.dump", "", "payramapp/payram:3.14.1", true},
-		{"3.14 dump, running 3.14", "payram-backup-20260101-100000-3.14.0-to-3.14.1.dump", "3.14.1", "payramapp/payram:3.14.1", false},
-		{"3.12 dump, running 3.12", "payram-backup-20260101-100000-3.11.0-to-3.12.0.dump", "3.12.0", "payramapp/payram:3.12.0", false},
-		{"running version cannot be told", "payram-backup-20260101-100000-3.12.0-to-3.14.0.dump", "", "payramapp/payram:develop", false},
+		{"3.12 dump, running 3.14 by label", "payram-backup-20260101-100000-3.12.0-to-3.14.0.dump", "3.14.0", "payramapp/payram:latest", true, false},
+		{"3.12 dump, running 3.14 by tag", "payram-backup-20260101-100000-3.12.0-to-3.14.0.dump", "", "payramapp/payram:3.14.1", true, false},
+		{"3.14 dump, running 3.14", "payram-backup-20260101-100000-3.14.0-to-3.14.1.dump", "3.14.1", "payramapp/payram:3.14.1", false, false},
+		{"3.12 dump, running 3.12", "payram-backup-20260101-100000-3.11.0-to-3.12.0.dump", "3.12.0", "payramapp/payram:3.12.0", false, false},
+		{"running version cannot be told", "payram-backup-20260101-100000-3.12.0-to-3.14.0.dump", "", "payramapp/payram:develop", false, false},
+		{"3.12 dump, going back to 3.12", "payram-backup-20260101-100000-3.12.0-to-3.14.0.dump", "3.14.0", "payramapp/payram:3.14.0", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// The restore runs the rebuild itself; the note to run it by hand
@@ -591,7 +593,7 @@ func TestRestore_DumpFromBeforeV314IntoV314TellsToRebuildFingerprints(t *testing
 				t.Fatal(err)
 			}
 			mgr.Executor = versionedDocker(tc.label, tc.image)
-			result, err := mgr.RestoreBackup(context.Background(), named, RestoreOptions{Confirmed: true})
+			result, err := mgr.RestoreBackup(context.Background(), named, RestoreOptions{Confirmed: true, ForItsOwnVersion: tc.ownVersion})
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -157,6 +157,32 @@ sql() {
   $REAL_DOCKER exec -e PGPASSWORD=payram123 $NAME psql -h 127.0.0.1 -U payram -d payram -Atc "$1" 2>&1
 }
 
+# seed_secrets makes what an install keeps encrypted, through PayRam's own API:
+# an owner, a hot wallet and an API key. check_secrets proves they still open:
+# the API key is accepted, the owner signs in, and every stored secret is byte
+# for byte what this version wrote (another version's format would not be).
+SECRETS_SQL="select md5(string_agg(v, ',' order by v)) from (select 'w'||id||private_key v from wallets union all select 'k'||id||key from api_keys union all select 'c'||id||config_value||coalesce(override_config_value,'') from configurations where config_key like '%secret%') s"
+api() { curl -sk -m 10 -H 'Content-Type: application/json' "$@"; }
+seed_secrets() {
+  local base="$HEALTH_URL/api/v1" token
+  OWNER='{"email":"owner@example.com","password":"Test-Only-1234!"}'
+  token=$(api -X POST "$base/signup" -d "$OWNER" | field accessToken)
+  api -o /dev/null -X POST "$base/external-platform" -H "Authorization: Bearer $token" -d '{"name":"shop","website":"https://x.payram.com"}'
+  api -o /dev/null -X POST "$base/wallets/hot/eoa/blockchain_family/ETH_Family" -H "Authorization: Bearer $token" -d "{\"name\":\"hot\",\"privateKey\":\"$(openssl rand -hex 32)\"}"
+  API_KEY=$(api -X POST "$base/external-platform/1/api-key" -H "Authorization: Bearer $token" -d '{"roleName":"platform_admin","description":"e2e"}' | field key)
+  SECRETS=$(sql "$SECRETS_SQL"); [ ${#SECRETS} = 32 ] || fail "the secrets could not be read: $SECRETS"
+  [ -n "$API_KEY" ] && [ "$(sql "select count(*) from wallets where private_key <> ''")" = 1 ] && pass "a hot wallet and an API key exist" || fail "could not make the secrets"
+  API_KEY_ANSWER=$(api -o /dev/null -w '%{http_code}' "$base/currency" -H "API-Key: $API_KEY")
+}
+check_secrets() {
+  local base="$HEALTH_URL/api/v1" answer
+  [ "$(sql "$SECRETS_SQL")" = "$SECRETS" ] && pass "the hot wallet key, API key and settings are stored as $OLD wrote them" \
+    || fail "stored secrets changed: $(sql "select 'wallet '||left(private_key,4) from wallets union all select 'API key '||left(key,4) from api_keys" | tr '\n' ' ')"
+  answer=$(api -o /dev/null -w '%{http_code}' "$base/currency" -H "API-Key: $API_KEY")
+  [ "$answer" = "$API_KEY_ANSWER" ] && pass "PayRam accepts the API key as before ($answer)" || fail "the API key gets $answer, before the update $API_KEY_ANSWER"
+  [ -n "$(api -X POST "$base/signin" -d "$OWNER" | field accessToken)" ] && pass "the owner signs in" || fail "the owner cannot sign in"
+}
+
 updater_env() {
   exec env -i PATH="$PATH" HOME="$HOME" \
       DOCKER_BIN="$E/docker" REAL_DOCKER="$REAL_DOCKER" E2E_FAIL_DIR="$E2E_FAIL_DIR" E2E_ARGV_LOG="$E2E_ARGV_LOG" \
@@ -267,6 +293,7 @@ expect_container() { # name exists?
 # the database it knows (audit H1: it used to run on the migrated one).
 scenario_rollback_after_migrations() {
   fresh_payram ${OLD}${ARCH} || return
+  seed_secrets
   local before; before=$(sql "select string_agg(id, ',' order by id) from migrations")
   HC=180 start_updater
   run_update 99.0.1
@@ -279,6 +306,7 @@ scenario_rollback_after_migrations() {
     && pass "the database has $OLD's migrations again (the backup was restored)" || fail "migrations differ from before the update"
   ls "$E"/backups/*pre-restore-safety* >/dev/null 2>&1 && pass "the migrated database was saved before the restore" || fail "no safety backup of the migrated database"
   grep -q "restored the backup taken at" "$E/last-status.json" && pass "message says the backup was restored" || fail "message: $(field message < "$E/last-status.json")"
+  check_secrets
 }
 
 # A build that exits at once: its database is started on its own, found
@@ -298,6 +326,7 @@ scenario_container_exits() {
 # the backup is restored through the database alone, and PayRam is back.
 scenario_exits_after_migrating() {
   fresh_payram ${OLD}${ARCH} || return
+  seed_secrets
   local before; before=$(sql "select string_agg(id, ',' order by id) from migrations")
   HC=600 start_updater
   run_update 99.0.3
@@ -307,6 +336,28 @@ scenario_exits_after_migrating() {
   expect_payram ${OLD}${ARCH}
   [ "$(sql "select string_agg(id, ',' order by id) from migrations")" = "$before" ] \
     && pass "the database has $OLD's migrations again" || fail "migrations differ from before the update"
+  check_secrets
+}
+
+# The power fails right after the backup was restored, before anything else is
+# made to fit OLD: the updater finishes the way back when the server is on again.
+scenario_power_cut_after_restore() {
+  fresh_payram ${OLD}${ARCH} || return
+  seed_secrets
+  HC=60 start_updater
+  rm -f "$E2E_FAIL_DIR/was-cut"
+  run_update 99.0.1
+  wait_job_state VERIFYING 600 || { fail "never reached VERIFYING"; return; }
+  echo "$NAME $E/updater.pid" > "$E2E_FAIL_DIR/cut-${E2E_CUT_AT:---network}"
+  for _ in $(seq 1 300); do [ -f "$E2E_FAIL_DIR/was-cut" ] && break; sleep 1; done
+  [ -f "$E2E_FAIL_DIR/was-cut" ] && grep -q "Restore committed" "$E/updater.log" && pass "the power failed after the restore" || fail "no power cut after the restore"
+  rm -f "$E/updater.pid"
+  HC=60 start_updater
+  wait_job_done 900
+  expect_job FAILED UPGRADE_ROLLED_BACK_RESTORED UPGRADE_INTERRUPTED
+  expect_container $NAME-updater-dbcheck no
+  expect_payram ${OLD}${ARCH}
+  check_secrets
 }
 
 # The same across v3.14 (OLD before it, NEW not): a version that stopped without
@@ -778,7 +829,7 @@ scenario_automatic_update_one_step_at_a_time() {
 
 write_config
 ensure_test_images
-[ $# -eq 0 ] && set -- rollback_after_migrations container_exits exits_after_migrating pull_fails concurrent_click manual_mode_token backup_fails \
+[ $# -eq 0 ] && set -- rollback_after_migrations container_exits power_cut_after_restore exits_after_migrating pull_fails concurrent_click manual_mode_token backup_fails \
   happy_upgrade db_only_restore killed_mid_update sigterm_mid_update start_fails full_recovery \
   interrupted_old_updater_job setup_script_install https_only_install auto_remove_refused \
   money_moved_not_restored keys_in_file automatic_update automatic_update_switches_back \

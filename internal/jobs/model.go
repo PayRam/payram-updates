@@ -228,9 +228,9 @@ type Job struct {
 	// ProgramsStoppedForCheck are the new version's programs stopped so that
 	// nothing writes while its database is checked and restored.
 	ProgramsStoppedForCheck []string `json:"programsStoppedForCheck,omitempty"`
-	// StoppedForCheck: the new version ran, but had restarted before, so its
-	// container was stopped for that check. It is started again if PayRam
-	// stays on it.
+	// StoppedForCheck: the new version ran before that check, which kept it
+	// from restarting by itself or stopped it. It is started again if PayRam
+	// stays on it and it does not run (a power cut stops it as well).
 	StoppedForCheck bool `json:"stoppedForCheck,omitempty"`
 	// SafetyBackupPath is the database as the new version left it, dumped
 	// right before the pre-update backup was restored.
