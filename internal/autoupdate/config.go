@@ -11,11 +11,22 @@ import (
 
 // Settings stores auto update configuration.
 type Settings struct {
-	AutoUpdateEnabled bool `json:"autoUpdateEnabled"`
-	// AutoUpdateIntervalHours is read by updaters up to v0.4.1, which refuse
-	// to start without it. Newer ones check every hour (see Decide).
-	AutoUpdateIntervalHours int  `json:"autoUpdateIntervalHours"`
-	Initialized             bool `json:"initialized"`
+	// AutoUpdateEnabled: the merchant wants releases to install by themselves.
+	AutoUpdateEnabled bool
+	// AutoUpdateIntervalHours is read by updaters up to v0.4.1 only. Newer
+	// ones check every hour (see Decide).
+	AutoUpdateIntervalHours int
+	Initialized             bool
+}
+
+// settingsFile is the file's form. Updaters up to v0.4.1 read autoUpdateEnabled
+// and would install at first sight, unsigned: it is always written false, so
+// going back to one of them never does that. The setting is automaticUpdates.
+type settingsFile struct {
+	AutomaticUpdates        *bool `json:"automaticUpdates,omitempty"`
+	AutoUpdateEnabled       bool  `json:"autoUpdateEnabled"`
+	AutoUpdateIntervalHours int   `json:"autoUpdateIntervalHours"`
+	Initialized             bool  `json:"initialized"`
 }
 
 // legacyIntervalHours is what AutoUpdateIntervalHours says when nobody set it.
@@ -44,12 +55,20 @@ func Load(path string) (*Settings, error) {
 		return nil, err
 	}
 
-	var settings Settings
-	if err := json.Unmarshal(data, &settings); err != nil {
+	var file settingsFile
+	if err := json.Unmarshal(data, &file); err != nil {
 		return nil, fmt.Errorf("failed to parse auto update config: %w", err)
 	}
-
-	return &settings, nil
+	settings := &Settings{
+		// A file from an older updater: whoever turned it on there keeps it.
+		AutoUpdateEnabled:       file.AutoUpdateEnabled,
+		AutoUpdateIntervalHours: file.AutoUpdateIntervalHours,
+		Initialized:             file.Initialized,
+	}
+	if file.AutomaticUpdates != nil {
+		settings.AutoUpdateEnabled = *file.AutomaticUpdates
+	}
+	return settings, nil
 }
 
 // Save writes settings to the provided path.
@@ -65,7 +84,11 @@ func Save(path string, settings *Settings) error {
 		return fmt.Errorf("failed to create config directory: %w", err)
 	}
 
-	data, err := json.MarshalIndent(settings, "", "  ")
+	data, err := json.MarshalIndent(settingsFile{
+		AutomaticUpdates:        &settings.AutoUpdateEnabled,
+		AutoUpdateIntervalHours: settings.AutoUpdateIntervalHours,
+		Initialized:             settings.Initialized,
+	}, "", "  ")
 	if err != nil {
 		return fmt.Errorf("failed to encode auto update config: %w", err)
 	}

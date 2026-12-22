@@ -281,7 +281,7 @@ func TestAutoUpdateSettings_OnlyCoreOrRootMayChangeThem(t *testing.T) {
 	}
 	// Off, the wait is forgotten but the policy's sequence is not.
 	state := autoupdate.LoadState(autoupdate.StatePath(rig.config.StateDir))
-	if state != (autoupdate.State{Sequence: 5}) {
+	if !state.AllowedSince.IsZero() || state.Target != "" || state.Sequence != 5 {
 		t.Fatalf("state after off: %+v", state)
 	}
 	var history HistoryResponse
@@ -320,5 +320,58 @@ func TestReleases(t *testing.T) {
 	rig.get(t, "/releases", &got)
 	if len(got.Releases) != 1 || got.Releases[0].IsNewer {
 		t.Fatalf("%+v", got)
+	}
+}
+
+// What an update's end means outlives the job record, which the next job (or
+// `payram-updater sync`) overwrites.
+func TestAutoUpdate_APauseOutlivesTheNextJob(t *testing.T) {
+	rig := newAutoUpdateRig(t, true)
+	rig.check(t)
+	failed := &jobs.Job{JobID: "job-1", Source: jobs.SourceAutomatic, State: jobs.JobStateFailed, RequestedTarget: "3.15.0", ResolvedTarget: "3.15.0",
+		FailureCode: jobs.FailureUpgradeMoneyMoved, CauseCode: "HEALTHCHECK_FAILED"}
+	rig.noteUpdateEnded(failed)
+	for name, job := range map[string]*jobs.Job{
+		"sync":               {JobID: "job-2", State: jobs.JobStateReady, ResolvedTarget: "3.14.0"},
+		"a failed owner try": {JobID: "job-3", State: jobs.JobStateFailed, ResolvedTarget: "3.15.0", FailureCode: "DISK_SPACE_LOW", UpdatedAt: rig.clock},
+	} {
+		if err := rig.jobStore.Save(job); err != nil {
+			t.Fatal(err)
+		}
+		rig.clock = rig.clock.Add(72 * time.Hour)
+		if got := rig.check(t); got.JobID != job.JobID {
+			t.Fatalf("%s: started %+v", name, got)
+		}
+	}
+	rig.noteUpdateEnded(&jobs.Job{State: jobs.JobStateReady, Source: jobs.SourceOwner, ResolvedTarget: "3.14.0"})
+	if state := autoupdate.LoadState(autoupdate.StatePath(rig.config.StateDir)); state.NeedsPerson {
+		t.Fatal("an update the owner started succeeded, and it is still blocked")
+	}
+}
+
+func TestAutoUpdate_SaysWhyItCouldNotStart(t *testing.T) {
+	rig := newAutoUpdateRig(t, true)
+	rig.check(t)
+	rig.clock = rig.clock.Add(48 * time.Hour)
+	rig.config.RuntimeManifestURL = "http://127.0.0.1:1/manifest.json"
+	if job := rig.check(t); job != nil {
+		t.Fatalf("started without a manifest: %+v", job)
+	}
+	var status AutoUpdateResponse
+	rig.get(t, "/auto-update", &status)
+	if status.Status != autoupdate.StatusCheckFailed || !strings.Contains(status.Reason, "MANIFEST_FETCH_FAILED") {
+		t.Fatalf("%+v", status)
+	}
+}
+
+func TestAutoUpdate_ACancelledLookIsNotRemembered(t *testing.T) {
+	rig := newAutoUpdateRig(t, true)
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	rig.autoUpdateStatus(gone)
+	var status AutoUpdateResponse
+	rig.get(t, "/auto-update", &status)
+	if status.Status != autoupdate.StatusWaiting {
+		t.Fatalf("the next one sees %+v", status)
 	}
 }

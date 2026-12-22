@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"path/filepath"
+	"reflect"
 	"sync"
 	"time"
 
@@ -75,6 +76,11 @@ func (s *Server) runAutoUpdateCheck(ctx context.Context) {
 		return
 	}
 	if err := s.startAutomaticUpdate(ctx, decision, signed, current); err != nil {
+		s.autoUpdate.decision = &autoupdate.Decision{
+			Status: autoupdate.StatusCheckFailed,
+			Target: decision.Target,
+			Reason: fmt.Sprintf("The update to %s could not be started (%v). It is tried again within an hour.", decision.Target, err),
+		}
 		logger.Warnf("Server", "runAutoUpdateCheck", "The automatic update to %s was not started: %v; it is checked again in %s", decision.Target, err, autoupdate.CheckEvery)
 	}
 }
@@ -91,6 +97,9 @@ func (s *Server) decideAutoUpdate(ctx context.Context) (autoupdate.Decision, *po
 		Now:            s.currentTime().UTC(),
 	}
 	remember := func(d autoupdate.Decision) autoupdate.Decision {
+		if ctx.Err() != nil {
+			return d // the asker went away in the middle: not what the next one should see
+		}
 		s.autoUpdate.decision, s.autoUpdate.checkedAt = &d, in.Now
 		return d
 	}
@@ -123,7 +132,7 @@ func (s *Server) decideAutoUpdate(ctx context.Context) (autoupdate.Decision, *po
 	}
 
 	decision := autoupdate.Decide(in)
-	if decision.State != in.State {
+	if !reflect.DeepEqual(decision.State, in.State) {
 		if err := autoupdate.SaveState(statePath, decision.State); err != nil {
 			// Without it the wait could not survive a restart.
 			logger.Error("Server", "decideAutoUpdate", err)
@@ -192,12 +201,27 @@ func newUpgradeJob(plan *UpgradePlan, source jobs.Source) *jobs.Job {
 	return job
 }
 
-// forgetAutoUpdateDecision makes the next GET /auto-update decide again: an
-// update has just ended.
-func (s *Server) forgetAutoUpdateDecision() {
+// noteUpdateEnded keeps what an ended update means for the automatic ones,
+// whoever started it, and makes the next GET /auto-update decide again.
+func (s *Server) noteUpdateEnded(job *jobs.Job) {
 	s.autoUpdate.mu.Lock()
 	defer s.autoUpdate.mu.Unlock()
 	s.autoUpdate.decision = nil
+	path := autoupdate.StatePath(s.config.StateDir)
+	before := autoupdate.LoadState(path)
+	after := before
+	switch {
+	case job.State == jobs.JobStateFailed:
+		after = before.AfterUpdate(job)
+	case job.State == jobs.JobStateReady && s.config.ExecutionMode != "dry-run":
+		after = before.AfterSuccess(job)
+	}
+	if reflect.DeepEqual(before, after) {
+		return
+	}
+	if err := autoupdate.SaveState(path, after); err != nil {
+		logger.Error("Server", "noteUpdateEnded", err)
+	}
 }
 
 func (s *Server) autoUpdateSettingsPath() string {
@@ -315,7 +339,7 @@ func (s *Server) setAutoUpdateEnabled(enabled bool) error {
 	if !enabled {
 		// Turned on again later, a release waits its full time again.
 		statePath := autoupdate.StatePath(s.config.StateDir)
-		if err := autoupdate.SaveState(statePath, autoupdate.State{Sequence: autoupdate.LoadState(statePath).Sequence}); err != nil {
+		if err := autoupdate.SaveState(statePath, autoupdate.LoadState(statePath).WithoutWait()); err != nil {
 			logger.Error("Server", "setAutoUpdateEnabled", err)
 		}
 	}

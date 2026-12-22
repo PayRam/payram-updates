@@ -74,7 +74,7 @@ func runServe() {
 
 func runInit() {
 	initCmd := flag.NewFlagSet("init", flag.ExitOnError)
-	noAutoUpdate := initCmd.Bool("no-autoupdate", false, "Disable auto-updates without prompting")
+	noAutoUpdate := initCmd.Bool("no-autoupdate", false, "Do not ask about automatic updates: off, or as they were set before")
 	initCmd.Parse(os.Args[2:])
 
 	reader := bufio.NewReader(os.Stdin)
@@ -96,7 +96,14 @@ func runInit() {
 	}
 
 	settings := &autoupdate.Settings{Initialized: true}
-	if !*noAutoUpdate {
+	if *noAutoUpdate {
+		// No one is asked, so a choice made earlier stays.
+		if path, err := autoupdate.DefaultPath(); err == nil {
+			if existing, err := autoupdate.Load(path); err == nil {
+				settings.AutoUpdateEnabled = existing.AutoUpdateEnabled
+			}
+		}
+	} else {
 		settings.AutoUpdateEnabled = promptYesNo(reader, "Install new PayRam releases automatically, about a day after they come out?", false)
 	}
 

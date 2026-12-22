@@ -6,9 +6,12 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/payram/payram-updater/internal/atomicfile"
+	"github.com/payram/payram-updater/internal/jobs"
+	"github.com/payram/payram-updater/internal/policy"
 )
 
 // State is what the updater remembers between checks, so a restart neither
@@ -25,8 +28,96 @@ type State struct {
 	DelayShare float64 `json:"delayShare,omitempty"`
 	// Attempts counts the automatic updates started to Target.
 	Attempts int `json:"attempts,omitempty"`
+	// Paused are the releases that are not installed by themselves any more:
+	// they were switched back, or the merchant went back from them.
+	Paused []string `json:"paused,omitempty"`
+	// NeedsPerson: an update ended in a way a person must look at. Kept here
+	// and not read from the last job, which the next job overwrites.
+	NeedsPerson bool `json:"needsPerson,omitempty"`
+	// HighestRun is the newest release seen running. A lower one running
+	// means somebody went back on purpose, by whatever way.
+	HighestRun string `json:"highestRun,omitempty"`
 	// Sequence is the highest signed policy sequence seen.
 	Sequence int64 `json:"sequence,omitempty"`
+}
+
+// WithoutWait forgets which release was waited for, and keeps what must
+// outlive it.
+func (s State) WithoutWait() State {
+	return State{Paused: s.Paused, NeedsPerson: s.NeedsPerson, HighestRun: s.HighestRun, Sequence: s.Sequence}
+}
+
+// AfterUpdate is the state once an update has ended, whoever started it. The
+// daemon calls it for every update it runs, and Decide for the last one (it
+// may have been run by an older updater): applying it twice changes nothing.
+func (s State) AfterUpdate(job *jobs.Job) State {
+	if job == nil || job.State != jobs.JobStateFailed {
+		return s
+	}
+	switch {
+	case !runsPreviousVersion(job):
+		s.NeedsPerson = true
+	case !retryable[job.FailureCode]:
+		// An update to 3.16.0 that has to pass 3.15.0 first fails at 3.15.0:
+		// both are left alone, or the next check would try again.
+		s = s.pause(job.RequestedTarget).pause(job.ResolvedTarget)
+	}
+	return s
+}
+
+// AfterSuccess is the state once an update has succeeded. Only one that a
+// person started clears NeedsPerson.
+func (s State) AfterSuccess(job *jobs.Job) State {
+	if job.Source != jobs.SourceAutomatic {
+		s.NeedsPerson = false
+		s.Paused = slices.DeleteFunc(slices.Clone(s.Paused), func(v string) bool { return sameVersion(v, job.ResolvedTarget) })
+	}
+	s.HighestRun = newer(s.HighestRun, job.ResolvedTarget)
+	return s
+}
+
+func (s State) pause(version string) State {
+	if _, err := policy.ParseVersion(version); err != nil || s.isPaused(version) {
+		return s
+	}
+	s.Paused = append(slices.Clone(s.Paused), version)
+	return s
+}
+
+func (s State) isPaused(version string) bool {
+	return slices.ContainsFunc(s.Paused, func(v string) bool { return sameVersion(v, version) })
+}
+
+// seenRunning takes note of the version PayRam runs now.
+func (s State) seenRunning(current string) State {
+	running, err := policy.ParseVersion(current)
+	if err != nil {
+		return s
+	}
+	if highest, err := policy.ParseVersion(s.HighestRun); err == nil && running.LessThan(highest) {
+		s = s.pause(s.HighestRun)
+	}
+	s.HighestRun = current
+	// What is not newer than the running release no longer matters.
+	s.Paused = slices.DeleteFunc(slices.Clone(s.Paused), func(v string) bool {
+		paused, err := policy.ParseVersion(v)
+		return err != nil || !running.LessThan(paused)
+	})
+	if len(s.Paused) == 0 {
+		s.Paused = nil
+	}
+	return s
+}
+
+func newer(a, b string) string {
+	va, err := policy.ParseVersion(a)
+	if err != nil {
+		return b
+	}
+	if vb, err := policy.ParseVersion(b); err == nil && vb.GreaterThan(va) {
+		return b
+	}
+	return a
 }
 
 // StatePath is the state's file in the updater's state directory.

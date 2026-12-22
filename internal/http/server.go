@@ -419,7 +419,7 @@ func (s *Server) executeUpgrade(job *jobs.Job, plan *UpgradePlan) {
 	})
 	defer func() {
 		s.recordOutcome(job)
-		s.forgetAutoUpdateDecision()
+		s.noteUpdateEnded(job)
 	}()
 
 	// A bug must not leave PayRam half-switched.

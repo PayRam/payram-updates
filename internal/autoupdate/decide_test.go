@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -161,7 +162,7 @@ func TestDecide_OwnerOffAlwaysWins(t *testing.T) {
 		t.Fatalf("on: %+v", d)
 	}
 	in.Enabled = false
-	if d := Decide(in); d.Status != StatusOff || d.State != in.State {
+	if d := Decide(in); d.Status != StatusOff || !reflect.DeepEqual(d.State, in.State) {
 		t.Fatalf("off: %+v", d)
 	}
 }
@@ -256,14 +257,14 @@ func TestDecide_AfterAFailure(t *testing.T) {
 
 func TestStateFile(t *testing.T) {
 	path := StatePath(filepath.Join(t.TempDir(), "state"))
-	if got := LoadState(path); got != (State{}) {
+	if got := LoadState(path); !reflect.DeepEqual(got, State{}) {
 		t.Fatalf("no file: %+v", got)
 	}
-	want := State{Target: "3.15.0", AllowedSince: start, DelayShare: 0.25, Attempts: 1, Sequence: 9}
+	want := State{Target: "3.15.0", AllowedSince: start, DelayShare: 0.25, Attempts: 1, Sequence: 9, Paused: []string{"3.14.1"}, NeedsPerson: true, HighestRun: "3.14.0"}
 	if err := SaveState(path, want); err != nil {
 		t.Fatal(err)
 	}
-	if got := LoadState(path); got != want {
+	if got := LoadState(path); !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v, want %+v", got, want)
 	}
 	if info, _ := os.Stat(path); info.Mode().Perm() != 0o600 {
@@ -272,24 +273,107 @@ func TestStateFile(t *testing.T) {
 	if err := os.WriteFile(path, []byte("{half"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := LoadState(path); got != (State{}) {
+	if got := LoadState(path); !reflect.DeepEqual(got, State{}) {
 		t.Fatalf("a damaged file: %+v", got)
 	}
 }
 
-// An updater up to v0.4.1 refuses to start on a file with automatic updates
-// on and no interval, so one is always written.
-func TestSettingsStayReadableByOlderUpdaters(t *testing.T) {
+// With a breakpoint on the way the job installs the breakpoint's version, not
+// the newest one: its failure must stop the next check all the same.
+func TestDecide_FailureAtABreakpointIsNotRepeated(t *testing.T) {
+	info := map[string]string{"3.16.0": allowed, "3.15.1": allowed, "3.15.0": allowed}
+	in := input(readPolicy(t, "3.16.0", info, `,"breakpoints":[{"version":"3.15.0"}]`))
+	in.State = State{Target: "3.16.0", AllowedSince: start.Add(-99 * time.Hour), Attempts: 1}
+	in.LastJob = failedJob("3.15.0", jobs.FailureUpgradeRolledBack, "HEALTHCHECK_FAILED", start.Add(-time.Hour))
+	in.LastJob.RequestedTarget = "3.16.0"
+	if d := Decide(in); d.Status != StatusPaused {
+		t.Fatalf("switched back at the breakpoint: %+v", d)
+	}
+	in.LastJob = failedJob("3.15.0", "DOCKER_PULL_FAILED", "", start.Add(-time.Hour))
+	if d := Decide(in); d.Status != StatusRetryScheduled {
+		t.Fatalf("download failed at the breakpoint: %+v", d)
+	}
+	// Still paused when a newer release has to pass the same breakpoint.
+	in.LastJob = failedJob("3.15.0", jobs.FailureUpgradeRolledBack, "HEALTHCHECK_FAILED", start.Add(-time.Hour))
+	in.Policy = readPolicy(t, "3.15.1", info, `,"breakpoints":[{"version":"3.15.0"}]`)
+	if d := Decide(in); d.Status != StatusPaused {
+		t.Fatalf("a newer release through the same breakpoint: %+v", d)
+	}
+}
+
+// Whatever ran in between, a release that was switched back stays paused.
+func TestDecide_ASwitchBackIsNotForgotten(t *testing.T) {
+	in := input(readPolicy(t, "3.15.0", map[string]string{"3.15.0": allowed}, ""))
+	in.State = State{Target: "3.15.0", AllowedSince: start.Add(-99 * time.Hour)}.
+		AfterUpdate(failedJob("3.15.0", jobs.FailureUpgradeRolledBack, "HEALTHCHECK_FAILED", start))
+	in.LastJob = failedJob("3.15.0", "DOCKER_PULL_FAILED", "", start.Add(-RetryAfter))
+	if d := Decide(in); d.Status != StatusPaused {
+		t.Fatalf("%+v", d)
+	}
+}
+
+// Going back to an older release on purpose is not undone a day later, by
+// whatever way it was done; the release after it installs again.
+func TestDecide_GoingBackOnPurposeStays(t *testing.T) {
+	fixedShare(t, 0)
+	all := map[string]string{"3.15.0": allowed, "3.15.1": allowed}
+	in := input(readPolicy(t, "3.15.0", all, ""))
+	in.CurrentVersion = "3.15.0-arm64"
+	in.State = Decide(in).State
+
+	in.CurrentVersion = "3.14.0"
+	for range 3 {
+		in.Now = in.Now.Add(48 * time.Hour)
+		d := Decide(in)
+		if d.Status != StatusPaused || !strings.Contains(d.Reason, "3.15.0") {
+			t.Fatalf("back on 3.14.0: %+v", d)
+		}
+		in.State = d.State
+	}
+	in.Policy = readPolicy(t, "3.15.1", all, "")
+	if d := Decide(in); d.Status != StatusWaiting {
+		t.Fatalf("the next release: %+v", d)
+	}
+}
+
+func TestDecide_TwoEntriesForOneReleaseAreManual(t *testing.T) {
+	for range 50 { // the order Go reads a map in differs from run to run
+		p := readPolicy(t, "3.15.0", map[string]string{"3.15.0": `{"auto_update":"manual"}`, "v3.15.0": allowed, "3.15.0-arm64": allowed}, "")
+		if d := Decide(input(p)); d.Status != StatusManualRequired {
+			t.Fatalf("%+v", d)
+		}
+	}
+}
+
+// Going back to an updater up to v0.4.1 must not start its loop, which
+// installs at first sight and checks no signature; and that updater refuses to
+// start without an interval.
+func TestSettingsFileIsSafeForOlderUpdaters(t *testing.T) {
 	path := filepath.Join(t.TempDir(), SettingsFile)
 	if err := Save(path, &Settings{AutoUpdateEnabled: true, Initialized: true}); err != nil {
 		t.Fatal(err)
 	}
 	got, err := Load(path)
-	if err != nil || !got.AutoUpdateEnabled || !got.Initialized || got.AutoUpdateIntervalHours < 1 {
+	if err != nil || !got.AutoUpdateEnabled || !got.Initialized {
 		t.Fatalf("%+v, %v", got, err)
 	}
+	var older struct {
+		AutoUpdateEnabled       bool `json:"autoUpdateEnabled"`
+		AutoUpdateIntervalHours int  `json:"autoUpdateIntervalHours"`
+	}
+	data, _ := os.ReadFile(path)
+	if json.Unmarshal(data, &older) != nil || older.AutoUpdateEnabled || older.AutoUpdateIntervalHours < 1 {
+		t.Fatalf("an older updater reads %+v", older)
+	}
 	// setup_payram_updater.sh looks for this exact text.
-	if data, _ := os.ReadFile(path); !strings.Contains(string(data), `"initialized": true`) {
+	if !strings.Contains(string(data), `"initialized": true`) {
 		t.Fatalf("the installer would initialize again:\n%s", data)
+	}
+	// Whoever turned it on in an older updater keeps it.
+	if err := os.WriteFile(path, []byte(`{"autoUpdateEnabled":true,"autoUpdateIntervalHours":6,"initialized":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := Load(path); err != nil || !got.AutoUpdateEnabled {
+		t.Fatalf("an older file: %+v, %v", got, err)
 	}
 }

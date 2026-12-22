@@ -80,9 +80,11 @@ func (m *ReleaseInfoMap) UnmarshalJSON(data []byte) error {
 			hours = min(max(*entry.WaitHours, minWaitHours), maxWaitHours)
 		}
 		published, _ := time.Parse(time.RFC3339, entry.PublishedAt)
+		// Two entries for one release ("3.15.0" and "v3.15.0"): a person decides.
+		_, twice := out[normalizeVersion(version)]
 		out[normalizeVersion(version)] = ReleaseInfo{
 			PublishedAt:  published,
-			AutoUpdate:   entry.AutoUpdate == autoUpdateAllowed,
+			AutoUpdate:   entry.AutoUpdate == autoUpdateAllowed && !twice,
 			ManualReason: plainText(entry.ManualReason),
 			Wait:         time.Duration(hours * float64(time.Hour)),
 			Summary:      plainText(entry.Summary),
@@ -144,6 +146,28 @@ func (p *Policy) StopPointBetween(current, target, updaterVersion string) *StopP
 		}
 		if first == nil || v.LessThan(firstVersion) {
 			first, firstVersion = &p.StopPoints[i], v
+		}
+	}
+	return first
+}
+
+// BreakpointBetween returns the lowest breakpoint an update from current to
+// target has to pass, or nil.
+func (p *Policy) BreakpointBetween(current, target string) *Breakpoint {
+	cur, err1 := ParseVersion(current)
+	tgt, err2 := ParseVersion(target)
+	if err1 != nil || err2 != nil {
+		return nil
+	}
+	var first *Breakpoint
+	var firstVersion *goversion.Version
+	for i := range p.Breakpoints {
+		v, err := ParseVersion(p.Breakpoints[i].Version)
+		if err != nil || !cur.LessThan(v) || tgt.LessThan(v) {
+			continue
+		}
+		if first == nil || v.LessThan(firstVersion) {
+			first, firstVersion = &p.Breakpoints[i], v
 		}
 	}
 	return first

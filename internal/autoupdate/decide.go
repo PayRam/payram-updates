@@ -34,7 +34,8 @@ const (
 	// StatusUntrusted: the update policy is not signed by PayRam, or is older
 	// than one seen before.
 	StatusUntrusted Status = "untrusted_policy"
-	// StatusCheckFailed: the policy or PayRam's version could not be read.
+	// StatusCheckFailed: the policy or PayRam's version could not be read, or
+	// the update could not be prepared.
 	StatusCheckFailed Status = "check_failed"
 )
 
@@ -143,9 +144,10 @@ func Decide(in Input) Decision {
 		d.Status, d.Reason = StatusCheckFailed, "The updater could not tell which version PayRam runs, or which one is newest."
 		return d
 	}
+	d.State = d.State.seenRunning(in.CurrentVersion).AfterUpdate(in.LastJob)
 	if !current.LessThan(latest) {
 		d.Status = StatusUpToDate
-		d.State = State{Sequence: d.State.Sequence}
+		d.State = d.State.WithoutWait()
 		return d
 	}
 	d.Target = target
@@ -154,12 +156,24 @@ func Decide(in Input) Decision {
 		// Forgetting when it was first allowed means that a release pulled
 		// back and allowed again waits its full time again.
 		d.Status, d.Reason = StatusManualRequired, reason
-		d.State = State{Sequence: d.State.Sequence}
+		d.State = d.State.WithoutWait()
 		return d
+	}
+	// What this update installs first: the next breakpoint on the way, if any.
+	next := target
+	if breakpoint := in.Policy.BreakpointBetween(in.CurrentVersion, target); breakpoint != nil {
+		next = breakpoint.Version
+	}
+	switch {
+	case d.State.NeedsPerson:
+		return d.paused("The last update needs a person to look at it. Automatic updates start again after an update you start yourself succeeds.")
+	case d.State.isPaused(target), d.State.isPaused(next):
+		return d.paused(fmt.Sprintf("PayRam went back from %s, or could not switch to it, so it is not installed by itself again. You can start it yourself; the next release is automatic again.", next))
 	}
 
 	if !sameVersion(d.State.Target, target) {
-		d.State = State{Target: target, AllowedSince: in.Now, DelayShare: randomShare(), Sequence: d.State.Sequence}
+		d.State = d.State.WithoutWait()
+		d.State.Target, d.State.AllowedSince, d.State.DelayShare = target, in.Now, randomShare()
 	}
 	if d.State.AllowedSince.IsZero() || d.State.AllowedSince.After(in.Now) {
 		d.State.AllowedSince = in.Now // the clock was set back
@@ -168,25 +182,16 @@ func Decide(in Input) Decision {
 	d.InstallAt = d.State.AllowedSince.Add(wait + time.Duration(d.State.DelayShare*float64(min(wait/4, maxExtraDelay))))
 	d.Status = StatusWaiting
 
-	if last := in.LastJob; last != nil {
-		same := sameVersion(jobTarget(last), target)
-		failed := last.State == jobs.JobStateFailed
-		switch {
-		case failed && !runsPreviousVersion(last):
-			return d.paused("The last update needs a person to look at it. Automatic updates start again after an update you start yourself succeeds.")
-		case !same:
-			// Another release's result says nothing about this one.
-		case d.State.Attempts >= maxAttempts:
-			return d.paused(fmt.Sprintf("The update to %s was tried twice and PayRam still runs %s, so it is not tried again by itself. You can start it yourself once the cause is fixed.", target, in.CurrentVersion))
-		case failed && retryable[last.FailureCode]:
-			if retryAt := last.UpdatedAt.Add(RetryAfter); retryAt.After(d.InstallAt) {
-				d.InstallAt = retryAt
-			}
-			d.Status = StatusRetryScheduled
-			d.Reason = fmt.Sprintf("The update to %s failed and PayRam was not changed. It is tried once more.", target)
-		case failed:
-			return d.paused(fmt.Sprintf("The update to %s failed and PayRam runs its previous version. It is not tried again by itself; the next release is.", target))
+	if d.State.Attempts >= maxAttempts {
+		return d.paused(fmt.Sprintf("The update to %s was tried twice and PayRam still runs %s, so it is not tried again by itself. You can start it yourself once the cause is fixed.", target, in.CurrentVersion))
+	}
+	if last := in.LastJob; last != nil && last.State == jobs.JobStateFailed && (sameVersion(jobTarget(last), target) || sameVersion(jobTarget(last), next)) {
+		// Only a failure that changed nothing gets here.
+		if retryAt := last.UpdatedAt.Add(RetryAfter); retryAt.After(d.InstallAt) {
+			d.InstallAt = retryAt
 		}
+		d.Status = StatusRetryScheduled
+		d.Reason = fmt.Sprintf("The update to %s failed and PayRam was not changed. It is tried once more.", target)
 	}
 
 	if !in.Now.Before(d.InstallAt) {
