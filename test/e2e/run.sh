@@ -571,24 +571,37 @@ scenario_auto_remove_refused() {
   $REAL_DOCKER rm -f $NAME >/dev/null 2>&1
 }
 
-# The failed new version migrated the database AND started a sweep (a lock
-# row PayRam writes before it broadcasts one) while it ran: restoring would
-# forget it, so the updater neither restores nor switches back. PayRam stays
+# A sweep the failed new version started (the lock row PayRam writes before it
+# broadcasts one) does not stop the way back: the blockchain has it.
+scenario_sweep_is_restored() {
+  fresh_payram ${OLD}${ARCH} || return
+  HC=60 start_updater
+  run_update 99.0.1
+  if wait_job_state VERIFYING 900; then sleep 20; else fail "never reached VERIFYING"; return; fi
+  sql "insert into generic_data_stores (created_at, updated_at, type, valid_till, data, status) values (now(), now(), 'sweep_initiated', now() + interval '9 hours', '{\"address\":\"0xe2e\",\"txHash\":\"0xe2e\"}', 'active')" >/dev/null \
+    && pass "a sweep was started by the new version (simulated)" || fail "could not insert the sweep lock: $(sql 'select 1')"
+  wait_job_done 900
+  expect_job FAILED UPGRADE_ROLLED_BACK_RESTORED HEALTHCHECK_FAILED
+  expect_payram ${OLD}${ARCH}
+}
+
+# The failed new version migrated the database AND sent gas to a deposit
+# address while it ran: restoring would forget it, so the updater neither restores nor switches back. PayRam stays
 # on the new version; the old one stays aside, stopped.
 scenario_money_moved_not_restored() {
   fresh_payram ${OLD}${ARCH} || return
   HC=120 start_updater
   run_update 99.0.1
   if wait_job_state VERIFYING 900; then sleep 20; else fail "never reached VERIFYING"; return; fi
-  sql "insert into generic_data_stores (created_at, updated_at, type, valid_till, data, status) values (now(), now(), 'sweep_initiated', now() + interval '9 hours', '{\"address\":\"0xe2e\",\"txHash\":\"0xe2e\"}', 'active')" >/dev/null \
-    && pass "a sweep was started by the new version (simulated)" || fail "could not insert the sweep lock: $(sql 'select 1')"
+  sql "insert into internal_blockchain_transactions (created_at, updated_at, blockchain_code, tx_hash, unique_tx_hash, blockchain_id) select now(), now(), code, '0xe2e', '0xe2e', id from blockchains limit 1" >/dev/null \
+    && pass "gas was sent by the new version (simulated)" || fail "could not insert the gas transfer: $(sql 'select 1')"
   wait_job_done 1500
   expect_job FAILED UPGRADE_MONEY_MOVED_NOT_RESTORED HEALTHCHECK_FAILED
   [ "$($REAL_DOCKER inspect -f '{{.Config.Image}}|{{.State.Running}}' $NAME)" = "$IMAGE_REPO:99.0.1${ARCH}|true" ] \
     && pass "$NAME was left on the new version, running" || fail "$NAME: $($REAL_DOCKER inspect -f '{{.Config.Image}}|{{.State.Status}}' $NAME)"
   [ "$($REAL_DOCKER inspect -f '{{.State.Running}}|{{.HostConfig.RestartPolicy.Name}}' $NAME-previous)" = "false|no" ] \
     && pass "$NAME-previous kept stopped with restart=no" || fail "$NAME-previous: $($REAL_DOCKER inspect -f '{{.State.Status}}|{{.HostConfig.RestartPolicy.Name}}' $NAME-previous)"
-  [ "$(sql "select count(*) from generic_data_stores where data like '%0xe2e%'")" = 1 ] && pass "the sweep record was not restored away" || fail "sweep record gone"
+  [ "$(sql "select count(*) from internal_blockchain_transactions where tx_hash = '0xe2e'")" = 1 ] && pass "the gas transfer was not restored away" || fail "gas transfer gone"
   [ "$(sql 'select id from e2e_marker limit 1')" = "42" ] && pass "database marker row intact" || fail "marker row"
   local stopped; stopped=$($REAL_DOCKER exec $NAME supervisorctl status 2>/dev/null | grep -v -E 'postgres|redis' | grep -c -E 'STOPPED')
   [ "$stopped" = 0 ] && pass "the new version's programs run again (left as it was)" || fail "$stopped programs still stopped"
@@ -852,7 +865,7 @@ ensure_test_images
 [ $# -eq 0 ] && set -- rollback_after_migrations container_exits power_cut_after_restore exits_after_migrating pull_fails concurrent_click manual_mode_token backup_fails \
   happy_upgrade db_only_restore killed_mid_update sigterm_mid_update start_fails full_recovery \
   interrupted_old_updater_job setup_script_install https_only_install auto_remove_refused \
-  money_moved_not_restored keys_in_file automatic_update automatic_update_switches_back \
+  money_moved_not_restored sweep_is_restored keys_in_file automatic_update automatic_update_switches_back \
   second_download_fails automatic_update_one_step_at_a_time
 for s in "$@"; do
   ensure_test_images

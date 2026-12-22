@@ -58,7 +58,7 @@ const (
 	FailureUpgradeRolledBackRestored = "UPGRADE_ROLLED_BACK_RESTORED"
 	// FailureUpgradeMoneyMoved: the new version failed after it had changed
 	// the database AND, since the backup, requested, signed or sent a payout,
-	// started a sweep, sent gas, deployed a deposit wallet or handed out a
+	// signed a Bitcoin sweep, sent gas, deployed a deposit wallet or handed out a
 	// payment address. Restoring the backup would forget that (a payout could
 	// be sent twice, a customer's payment go unseen), and the previous version
 	// cannot run on the changed database, so neither was done: PayRam was
@@ -136,7 +136,7 @@ type DatabaseState struct {
 	// adding its ID.
 	SchemaDigest string `json:"schemaDigest"`
 	// MoneyRecords holds, per table, a digest of PayRam's records of money it
-	// moved or may move: payouts requested, signed or sent, sweeps started,
+	// moved or may move: payouts requested, signed or sent, Bitcoin sweeps,
 	// gas sent, deposit wallets deployed, payment addresses handed out (see
 	// backup.ReadDatabaseState). A table missing from the map has no rows.
 	MoneyRecords map[string]string `json:"moneyRecords"`

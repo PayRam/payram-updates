@@ -241,8 +241,9 @@ updater first looks at what the new version did to the database:
   started: PayRam is switched back to the previous version, and every payment
   recorded during the update is kept;
 - it migrated the database and moved no money since the pre-update backup
-  (no payout requested, signed or sent, no sweep started, no gas sent, no
-  deposit wallet deployed, no payment address handed out): the backup is
+  (no payout requested, signed or sent, no Bitcoin sweep signed, no gas sent,
+  no deposit wallet deployed, no payment address handed out; other sweeps go
+  to your own wallet and are found again on the blockchain): the backup is
   restored, then PayRam is switched back. What PayRam recorded while the
   failed version ran is removed; PayRam re-reads the blockchain from the
   backup's point, so deposits made meanwhile are found again (their webhooks

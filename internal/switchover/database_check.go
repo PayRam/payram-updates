@@ -128,11 +128,11 @@ const (
 	// database as it is.
 	DatabaseFitsPrevious DatabaseVerdictKind = iota
 	// DatabaseNeedsRestore: the new version changed the database and sent
-	// no payout or sweep since the backup: restore the backup, then switch
+	// no payout since the backup: restore the backup, then switch
 	// back.
 	DatabaseNeedsRestore
 	// DatabaseMoneyMoved: the new version changed the database and a payout
-	// or sweep was signed or sent since the backup. Restoring would forget
+	// or another payment was signed or sent since the backup. Restoring would forget
 	// it (and could send it again); the previous version cannot run on the
 	// changed database. Neither may happen: PayRam stays on the new version.
 	DatabaseMoneyMoved
@@ -167,7 +167,7 @@ type DatabaseVerdict struct {
 // holds now:
 //   - no migration added or removed and no table or column changed: the
 //     previous version runs on it as it is;
-//   - changed, and the payouts and sweeps that were signed or sent are
+//   - changed, and the payouts and other payments that were signed or sent are
 //     exactly those the backup has: restore the backup first;
 //   - changed, and they differ (one was signed, sent or replaced since the
 //     backup): never restore, never switch back;
@@ -193,7 +193,7 @@ func JudgeDatabase(beforeSwitch, atBackup, now *jobs.DatabaseState) DatabaseVerd
 		return DatabaseVerdict{Kind: DatabaseMoneyMoved, Changes: changes, MoneyTables: moved,
 			Reason: "the new version changed the database (" + changes + "), and after the backup was taken it " + strings.Join(backup.DescribeMoneyRecords(moved), ", ")}
 	}
-	return DatabaseVerdict{Kind: DatabaseNeedsRestore, Changes: changes, Reason: "the new version changed the database (" + changes + "); it moved no money after the backup was taken (no payout, sweep, gas transfer, agent payment, deposit wallet or payment address)"}
+	return DatabaseVerdict{Kind: DatabaseNeedsRestore, Changes: changes, Reason: "the new version changed the database (" + changes + "); it moved no money after the backup was taken (no payout, gas transfer, agent payment, deposit wallet or payment address)"}
 }
 
 // ChangedMoneyRecords lists, sorted, the money tables whose records differ

@@ -336,7 +336,7 @@ func (s *Server) putPayramBack(ctx context.Context, sw *switchover.Switch, job *
 			safety = fmt.Sprintf(" The database as the new version left it is saved in %s.", job.SafetyBackupPath)
 		}
 		s.finishFailed(job, jobs.FailureUpgradeRolledBackRestored, causeCode, fmt.Sprintf(
-			"The update to %s did not complete (%s). The new version had already changed the database, so the updater restored the backup taken at %s and switched PayRam back to %s, which is running. %s It had sent no payout or sweep and handed out no payment address since the backup, so nothing can be paid twice and every deposit is found again. An invoice created since then has to be created again.%s The new version's container is kept as %s for PayRam support.",
+			"The update to %s did not complete (%s). The new version had already changed the database, so the updater restored the backup taken at %s and switched PayRam back to %s, which is running. %s It had sent no payout and handed out no payment address since the backup, so nothing can be paid twice and every deposit is found again. An invoice created since then has to be created again.%s The new version's container is kept as %s for PayRam support.",
 			target, reason, formatBackupTime(job.BackupTakenAt), from, dataRemovedByRestore, safety, failedName)+databasePort)
 	case changed:
 		why := "The new version did not change the database's structure"
