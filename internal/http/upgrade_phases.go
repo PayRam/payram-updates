@@ -582,34 +582,14 @@ func (s *Server) preflightChecks(ctx context.Context, job *jobs.Job, containerNa
 	s.jobStore.AppendLog("Pre-flight: Querying database size...")
 	var backupSpaceGB float64 = 2.0 // Default fallback if query fails
 
-	inspector := backup.NewDockerInspector(s.config.DockerBin, nil)
-	dbConfig, err := inspector.GetDBConfig(ctx, containerName)
-	if err == nil {
-		dbSizeChecker := diskspace.NewDBSizeChecker(s.config.DockerBin)
-
-		// Convert ContainerDBConfig to diskspace.DBConfig
-		diskspaceDBConfig := &diskspace.DBConfig{
-			Host:     dbConfig.Host,
-			Port:     dbConfig.Port,
-			Database: dbConfig.Database,
-			Username: dbConfig.Username,
-			Password: dbConfig.Password,
-		}
-
-		dbSizeBytes, queryErr := dbSizeChecker.GetDatabaseSize(ctx, containerName, diskspaceDBConfig)
-		if queryErr == nil && dbSizeBytes > 0 {
-			dbSizeGB := float64(dbSizeBytes) / (1024 * 1024 * 1024)
-			// Require 1.5x database size for backup (accounts for compression variation and safety margin)
-			backupSpaceGB = dbSizeGB * 1.5
-			if backupSpaceGB < 1.0 {
-				backupSpaceGB = 1.0 // Minimum 1GB
-			}
-			s.jobStore.AppendLog(fmt.Sprintf("Database size: %.2f GB, requiring %.2f GB backup space (1.5x for safety)", dbSizeGB, backupSpaceGB))
-		} else {
-			s.jobStore.AppendLog(fmt.Sprintf("Warning: Unable to query database size, assuming %.1f GB for backup space calculation", backupSpaceGB))
-		}
+	dbSizeBytes, err := s.containerBackupExec.DatabaseSize(ctx, containerName)
+	if err == nil && dbSizeBytes > 0 {
+		dbSizeGB := float64(dbSizeBytes) / (1024 * 1024 * 1024)
+		// Require 1.5x database size for backup (accounts for compression variation and safety margin)
+		backupSpaceGB = max(dbSizeGB*1.5, 1.0)
+		s.jobStore.AppendLog(fmt.Sprintf("Database size: %.2f GB, requiring %.2f GB backup space (1.5x for safety)", dbSizeGB, backupSpaceGB))
 	} else {
-		s.jobStore.AppendLog(fmt.Sprintf("Warning: Unable to detect database config, assuming %.1f GB for backup space calculation", backupSpaceGB))
+		s.jobStore.AppendLog(fmt.Sprintf("Warning: Unable to query database size, assuming %.1f GB for backup space calculation", backupSpaceGB))
 	}
 
 	// Check disk space requirements with dynamic backup space
