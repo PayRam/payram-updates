@@ -35,6 +35,7 @@ type fakeDatabase struct {
 	now        *jobs.DatabaseState
 	readErr    error
 	restoreErr error
+	onRestore  func()
 	programs   *fakePrograms
 	reads      int
 	restores   []string
@@ -77,6 +78,9 @@ func (f *fakeDatabase) RestoreBackup(_ context.Context, container, backupPath st
 		f.t.Errorf("restore through %s with alone=%v", container, alone)
 	}
 	f.restores = append(f.restores, container+":"+backupPath)
+	if f.onRestore != nil {
+		f.onRestore()
+	}
 	if f.restoreErr != nil {
 		return "", f.restoreErr
 	}
@@ -94,7 +98,7 @@ func failedUpdate(t *testing.T, now *jobs.DatabaseState) (*Switch, *fakeDocker, 
 		"payram":          {image: newImage, running: true, status: "running", restart: "unless-stopped"},
 	}
 	w, _, _ := newSwitch(d)
-	w.Timing.AloneRetry = time.Millisecond
+	w.Timing.RetryPause = time.Millisecond
 	programs := w.Programs.(*fakePrograms)
 	programs.running = map[string][]string{"payram": {"account-processor", "payram-core"}}
 	db := &fakeDatabase{t: t, docker: d, now: now, programs: programs}
@@ -464,6 +468,40 @@ func TestPrepareSwitchBack_ItIsSavedThatTheVersionRanBeforeAnythingChanges(t *te
 	}
 }
 
+// A Docker that restarted starts the failed version again: its start-up, with
+// its migrations, may run right over the check and the restore (seen on a real
+// server). It is stopped, and its database is judged on its own.
+func TestPrepareSwitchBack_AVersionDockerStartedAgainIsStoppedFirst(t *testing.T) {
+	for _, when := range []string{"before the check", "just before its restart policy went off"} {
+		t.Run(when, func(t *testing.T) {
+			w, d, db, programs, job := failedUpdate(t, migrated)
+			job.NewVersionStartedAt, d.containers["payram"].startedAt = "10:00", "10:00"
+			if when == "before the check" {
+				d.containers["payram"].startedAt = "10:05"
+			} else {
+				w.Docker = startsAgain{d}
+			}
+			outcome, _, _ := w.PrepareSwitchBack(context.Background(), job, func(DatabaseVerdict) bool { return true })
+			if outcome != SwitchBackAfterRestore || !strings.HasPrefix(strings.Join(db.restores, ""), "payram-updater-dbcheck:") {
+				t.Errorf("got %d, restored through %v, want the database on its own", outcome, db.restores)
+			}
+			if c := d.containers["payram"]; c.running || c.restart != "no" || len(programs.running["payram"]) == 0 {
+				t.Errorf("payram = %+v, programs %v: want it stopped, not worked in", c, programs.running)
+			}
+		})
+	}
+}
+
+// startsAgain is a Docker that restarted right before a policy was changed.
+type startsAgain struct{ *fakeDocker }
+
+func (s startsAgain) UpdateRestartPolicy(ctx context.Context, name, policy string) error {
+	if name == "payram" {
+		s.containers[name].startedAt = "10:05"
+	}
+	return s.fakeDocker.UpdateRestartPolicy(ctx, name, policy)
+}
+
 func TestPrepareSwitchBack_StartsAVersionAgainThatHadRestartedAndRan(t *testing.T) {
 	for restarts, wantRunning := range map[int]bool{1: true, 3: false} {
 		w, d, db, _, job := failedUpdate(t, nil)
@@ -571,4 +609,83 @@ func TestRestore_TurnsTheFailedVersionsRestartPolicyOffBeforeStoppingIt(t *testi
 		t.Fatalf("the failed container's restart policy must go off before it is stopped; calls: %v", d.calls)
 	}
 	assertPayramRuns(t, d, oldImage, "unless-stopped")
+}
+
+// Docker goes away for a moment (a restart, an update of its own) while PayRam
+// is being put back: giving up would leave PayRam down.
+func TestPrepareSwitchBack_TriesAgainOnceDockerIsBack(t *testing.T) {
+	setUp := func(t *testing.T, now *jobs.DatabaseState) (*Switch, *fakeDatabase, *jobs.Job, *int) {
+		w, _, db, _, job := failedUpdate(t, now)
+		waits := 0
+		w.WaitForDocker = func(context.Context) bool {
+			waits++
+			db.readErr = nil
+			return true
+		}
+		return w, db, job, &waits
+	}
+	t.Run("the database could not be read", func(t *testing.T) {
+		w, db, job, waits := setUp(t, atBackup)
+		db.readErr = errors.New("Cannot connect to the Docker daemon")
+		if outcome, _, err := w.PrepareSwitchBack(context.Background(), job, neverAsked(t)); outcome != SwitchBackAsIs || err != nil || *waits != 1 {
+			t.Fatalf("got %d %v after %d waits", outcome, err, *waits)
+		}
+	})
+	t.Run("the restore was cut off, and had committed", func(t *testing.T) {
+		w, db, job, _ := setUp(t, migrated)
+		asked := 0
+		db.restoreErr = &dbexec.RestoreError{Unchanged: false, Reason: "cut off"}
+		wait := w.WaitForDocker
+		w.WaitForDocker = func(ctx context.Context) bool { db.now = atBackup; return wait(ctx) }
+		outcome, _, err := w.PrepareSwitchBack(context.Background(), job, func(DatabaseVerdict) bool { asked++; return true })
+		if outcome != SwitchBackAfterRestore || err != nil || len(db.restores) != 1 || asked != 1 {
+			t.Fatalf("got %d %v, restores %v, asked %d", outcome, err, db.restores, asked)
+		}
+	})
+	t.Run("a restore that fails by itself is not repeated", func(t *testing.T) {
+		w, db, job, waits := setUp(t, migrated)
+		db.restoreErr = &dbexec.RestoreError{Unchanged: true, Reason: "disk full"}
+		outcome, _, _ := w.PrepareSwitchBack(context.Background(), job, func(DatabaseVerdict) bool { return true })
+		if outcome != StayRestoreFailed || len(db.restores) != 1 || *waits != 0 {
+			t.Fatalf("got %d, restores %v, %d waits", outcome, db.restores, *waits)
+		}
+	})
+	t.Run("the restore's container went away, and it works the second time", func(t *testing.T) {
+		w, db, job, _ := setUp(t, migrated)
+		db.onRestore = func() { db.docker.containers["payram"].running = false }
+		asked := 0
+		db.restoreErr = &dbexec.RestoreError{Unchanged: true, Reason: "no container"}
+		wait := w.WaitForDocker
+		w.WaitForDocker = func(ctx context.Context) bool { db.restoreErr, db.onRestore = nil, nil; return wait(ctx) }
+		outcome, _, err := w.PrepareSwitchBack(context.Background(), job, func(DatabaseVerdict) bool { asked++; return true })
+		if outcome != SwitchBackAfterRestore || err != nil || len(db.restores) != 2 || asked != 1 {
+			t.Fatalf("got %d %v, restores %v, asked %d", outcome, err, db.restores, asked)
+		}
+	})
+	t.Run("money moved is final, and so is what never works", func(t *testing.T) {
+		w, db, job, waits := setUp(t, atBackup)
+		db.readErr = errors.New("psql: permission denied")
+		w.WaitForDocker = func(context.Context) bool { *waits++; return true }
+		if outcome, _, _ := w.PrepareSwitchBack(context.Background(), job, neverAsked(t)); outcome != StayUnchecked || *waits != switchBackTries-1 {
+			t.Fatalf("got %d after %d waits", outcome, *waits)
+		}
+	})
+	t.Run("the updater is stopping", func(t *testing.T) {
+		w, db, job, _ := setUp(t, atBackup)
+		db.readErr = errors.New("Cannot connect to the Docker daemon")
+		w.WaitForDocker = func(context.Context) bool { return false }
+		if outcome, _, _ := w.PrepareSwitchBack(context.Background(), job, neverAsked(t)); outcome != StayUnchecked {
+			t.Fatalf("got %d", outcome)
+		}
+	})
+	t.Run("the check container could not be removed at first", func(t *testing.T) {
+		w, _, job, waits := setUp(t, atBackup)
+		docker := w.Docker.(*fakeDocker)
+		docker.containers["payram"].status, docker.containers["payram"].running = "exited", false
+		w.Docker = keepsAlone{docker}
+		w.WaitForDocker = func(context.Context) bool { *waits++; w.Docker = docker; return true }
+		if outcome, _, _ := w.PrepareSwitchBack(context.Background(), job, neverAsked(t)); outcome != SwitchBackAsIs || *waits != 1 {
+			t.Fatalf("got %d after %d waits", outcome, *waits)
+		}
+	})
 }

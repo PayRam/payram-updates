@@ -55,10 +55,6 @@ func AloneName(name string) string { return name + "-updater-dbcheck" }
 // for a while.
 func (w *Switch) removeAlone(ctx context.Context, name string) error {
 	const tries = 6
-	pause := w.Timing.AloneRetry
-	if pause <= 0 {
-		pause = 10 * time.Second
-	}
 	var err error
 	for try := 1; try <= tries; try++ {
 		if err = w.removeAloneOnce(ctx, name); err == nil {
@@ -66,7 +62,7 @@ func (w *Switch) removeAlone(ctx context.Context, name string) error {
 		}
 		if try < tries {
 			w.logf("Warning: %v; trying again", err)
-			time.Sleep(pause)
+			time.Sleep(w.retryPause())
 		}
 	}
 	return err
@@ -352,8 +348,10 @@ func (w *Switch) CheckDatabase(ctx context.Context, job *jobs.Job) DatabaseVerdi
 		return unreadable(name, "the updater has no access to the database")
 	}
 	// One that has restarted even once can die again at any moment, and Docker
-	// would start it on the database just restored: it counts as not running.
-	running := state.Running && state.Status != "restarting" && state.RestartCount == 0
+	// would start it on the database just restored; and one started again by a
+	// Docker that itself restarted may be in the middle of its start-up, whose
+	// migrations would run over the restore. Both count as not running.
+	running := state.Running && state.Status != "restarting" && state.RestartCount == 0 && state.StartedAt == job.NewVersionStartedAt
 	if running {
 		// Nor may one that dies during the check come back by itself
 		// (LeaveFailedVersion undoes this). Saved first: after a power cut
@@ -365,6 +363,14 @@ func (w *Switch) CheckDatabase(ctx context.Context, job *jobs.Job) DatabaseVerdi
 		if err := w.Docker.UpdateRestartPolicy(ctx, name, "no"); err != nil {
 			return unreadable(name, "the new version's container could not be kept from restarting (%s)", shortError(err))
 		}
+		// From here Docker does not start it again; it may have just before.
+		if now, err := w.Docker.State(ctx, name); err != nil {
+			return unreadable(name, "the new version's container could not be read (%s)", shortError(err))
+		} else if now.StartedAt != state.StartedAt || !now.Running {
+			running, state = false, now
+		}
+	}
+	if running {
 		if err := w.stopFailedVersionPrograms(ctx, job, name); err != nil {
 			// A container in a restart loop answers "is restarting".
 			now, stateErr := w.Docker.State(ctx, name)
@@ -545,9 +551,14 @@ const (
 // stays where the outcome says. The error is the restore's, when it failed.
 func (w *Switch) PrepareSwitchBack(ctx context.Context, job *jobs.Job, ask func(DatabaseVerdict) bool) (SwitchBackOutcome, DatabaseVerdict, error) {
 	outcome, verdict, err := w.prepareSwitchBack(ctx, job, ask)
-	if removeErr := w.removeAlone(ctx, job.ContainerName); removeErr != nil {
+	isGoingBack := outcome == SwitchBackAsIs || outcome == SwitchBackAfterRestore
+	removeErr := w.removeAlone(ctx, job.ContainerName)
+	for try := 1; removeErr != nil && isGoingBack && w.TryAgain(ctx, try, shortError(removeErr)); try++ {
+		removeErr = w.removeAlone(ctx, job.ContainerName)
+	}
+	if removeErr != nil {
 		w.logf("Warning: %v", removeErr)
-		if outcome == SwitchBackAsIs || outcome == SwitchBackAfterRestore {
+		if isGoingBack {
 			// The previous version would start a second database on the same files.
 			verdict.Reason = shortError(removeErr)
 			return StayUnchecked, verdict, nil
@@ -585,53 +596,99 @@ func (w *Switch) StartAgainAfterCheck(ctx context.Context, job *jobs.Job, contai
 }
 
 func (w *Switch) prepareSwitchBack(ctx context.Context, job *jobs.Job, ask func(DatabaseVerdict) bool) (SwitchBackOutcome, DatabaseVerdict, error) {
-	verdict := w.CheckDatabase(ctx, job)
-	switch verdict.Kind {
-	case DatabaseFitsPrevious:
-		if job.DatabaseCheck == jobs.DatabaseCheckRestored {
+	agreed := false
+	for try := 1; ; try++ {
+		verdict := w.CheckDatabase(ctx, job)
+		switch verdict.Kind {
+		case DatabaseFitsPrevious:
+			if job.DatabaseCheck == jobs.DatabaseCheckRestored {
+				return SwitchBackAfterRestore, verdict, nil
+			}
+			return SwitchBackAsIs, verdict, nil
+		case DatabaseMoneyMoved:
+			w.LeaveFailedVersion(ctx, job, verdict.Container)
+			return StayMoneyMoved, verdict, nil
+		case DatabaseUnreadable:
+			if w.TryAgain(ctx, try, verdict.Reason) {
+				continue
+			}
+			if job.DatabaseCheck == jobs.DatabaseCheckRestoring {
+				// The updater stopped during a restore, and how far it got cannot
+				// be told: neither version may run on that.
+				if verdict.Container != "" {
+					if err := w.StopFailedVersion(ctx, verdict.Container); err != nil {
+						w.logf("Warning: %v", err)
+					}
+				}
+				return StopRestoreUncertain, verdict, errors.New(verdict.Reason)
+			}
+			w.LeaveFailedVersion(ctx, job, verdict.Container)
+			return StayUnchecked, verdict, nil
+		}
+
+		if !agreed && !ask(verdict) {
+			if err := w.StopFailedVersion(ctx, verdict.Container); err != nil {
+				w.logf("Warning: %v", err)
+			}
+			return StayDeclined, verdict, nil
+		}
+		agreed = true
+		err := w.RestoreDatabase(ctx, job, verdict.ReadThrough)
+		if err == nil {
 			return SwitchBackAfterRestore, verdict, nil
 		}
-		return SwitchBackAsIs, verdict, nil
-	case DatabaseMoneyMoved:
-		w.LeaveFailedVersion(ctx, job, verdict.Container)
-		return StayMoneyMoved, verdict, nil
-	case DatabaseUnreadable:
-		if job.DatabaseCheck == jobs.DatabaseCheckRestoring {
-			// The updater stopped during a restore, and how far it got cannot
-			// be told: neither version may run on that.
-			if verdict.Container != "" {
-				if err := w.StopFailedVersion(ctx, verdict.Container); err != nil {
-					w.logf("Warning: %v", err)
-				}
-			}
-			return StopRestoreUncertain, verdict, errors.New(verdict.Reason)
-		}
-		w.LeaveFailedVersion(ctx, job, verdict.Container)
-		return StayUnchecked, verdict, nil
-	}
-
-	if !ask(verdict) {
-		if err := w.StopFailedVersion(ctx, verdict.Container); err != nil {
-			w.logf("Warning: %v", err)
-		}
-		return StayDeclined, verdict, nil
-	}
-	if err := w.RestoreDatabase(ctx, job, verdict.ReadThrough); err != nil {
 		w.logf("The restore failed: %s", shortError(err))
 		var restoreErr *dbexec.RestoreError
-		if errors.As(err, &restoreErr) && !restoreErr.Unchanged {
+		isUncertain := errors.As(err, &restoreErr) && !restoreErr.Unchanged
+		if !isUncertain {
+			job.DatabaseCheck = jobs.DatabaseCheckNone
+			if saveErr := w.save(job); saveErr != nil {
+				w.logf("Warning: %v", saveErr)
+			}
+		}
+		// The next check sees what the database holds, as it does for an updater
+		// that starts again after a power cut. A restore that failed by itself
+		// (not because its container went away) would only fail again.
+		through, stateErr := w.Docker.State(ctx, verdict.ReadThrough)
+		if (isUncertain || stateErr != nil || !through.Running) && w.TryAgain(ctx, try, shortError(err)) {
+			continue
+		}
+		if isUncertain {
 			// Neither version may run on a database in an unknown state.
 			if stopErr := w.StopFailedVersion(ctx, verdict.Container); stopErr != nil {
 				w.logf("Warning: %v", stopErr)
 			}
 			return StopRestoreUncertain, verdict, err
 		}
-		job.DatabaseCheck = jobs.DatabaseCheckNone
-		if saveErr := w.save(job); saveErr != nil {
-			w.logf("Warning: %v", saveErr)
-		}
 		w.LeaveFailedVersion(ctx, job, verdict.Container)
 		return StayRestoreFailed, verdict, err
 	}
-	return SwitchBackAfterRestore, verdict, nil
+}
+
+// switchBackTries is how often a step of the way back is tried: giving up
+// leaves PayRam down, and Docker can go away for a moment (a restart, an
+// update of its own) in the middle of any of them.
+const switchBackTries = 3
+
+// TryAgain waits for Docker after try number try of a step failed with why, and
+// reports whether the step may be tried once more. Only for steps that can be
+// repeated: the check, the restore, FitRestoredDatabase and Restore, which an
+// updater that starts again repeats as well.
+func (w *Switch) TryAgain(ctx context.Context, try int, why string) bool {
+	if try >= switchBackTries || w.WaitForDocker == nil {
+		return false
+	}
+	w.logf("That did not work (%s); waiting for Docker, then trying again", why)
+	if !w.WaitForDocker(ctx) {
+		return false
+	}
+	time.Sleep(w.retryPause())
+	return true
+}
+
+func (w *Switch) retryPause() time.Duration {
+	if w.Timing.RetryPause > 0 {
+		return w.Timing.RetryPause
+	}
+	return 10 * time.Second
 }

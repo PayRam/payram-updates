@@ -67,8 +67,8 @@ type Timing struct {
 	// MaxRestarts is how many times the container may restart while
 	// starting before it is judged broken.
 	MaxRestarts int
-	// AloneRetry is the pause between tries to remove StartAlone's container.
-	AloneRetry time.Duration
+	// RetryPause is the pause before a step of the way back is tried again.
+	RetryPause time.Duration
 }
 
 // DefaultTiming is used for every zero field of Switch.Timing.
@@ -104,6 +104,10 @@ type Switch struct {
 	// was never stopped; CheckDatabase stops the new version's while it
 	// reads the database. Nil: programs are never stopped or started.
 	Programs Programs
+	// WaitForDocker returns once Docker answers, or false when the updater is
+	// stopping. With it, a step of the way back that failed is tried again
+	// (TryAgain). Nil: every step has one try.
+	WaitForDocker func(ctx context.Context) bool
 	// Database reaches PayRam's database for CheckDatabase and
 	// RestoreDatabase. Nil: the database cannot be checked.
 	Database Database
@@ -310,6 +314,13 @@ func (w *Switch) Cutover(ctx context.Context, job *jobs.Job, currentImage, curre
 	if err := w.Docker.Start(ctx, name); err != nil {
 		return &StepError{Code: "DOCKER_ERROR", Message: fmt.Sprintf("The new version's container did not start: %s", shortError(err)), Changed: true}
 	}
+	// Not known (an error here) counts as started again later: the safe side.
+	if state, err := w.Docker.State(ctx, name); err == nil {
+		job.NewVersionStartedAt = state.StartedAt
+		if err := w.save(job); err != nil {
+			w.logf("Warning: %v", err)
+		}
+	}
 	return nil
 }
 
@@ -411,6 +422,9 @@ func (w *Switch) WaitHealthy(ctx context.Context, name string, probe Prober, exp
 			}
 			misses++
 			if misses >= 3 {
+				if _, stateErr := w.Docker.State(ctx, name); stateErr != nil {
+					return nil, &StepError{Code: "DOCKER_ERROR", Message: fmt.Sprintf("Docker went away while PayRam was being checked: %s", shortError(stateErr))}
+				}
 				return nil, &StepError{Code: "HEALTHCHECK_FAILED", Message: fmt.Sprintf("PayRam answered once, then stopped answering (%s)", describeHealth(answer, err))}
 			}
 		}

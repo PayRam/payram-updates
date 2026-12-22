@@ -251,6 +251,13 @@ func (s *Server) failStep(ctx context.Context, sw *switchover.Switch, job *jobs.
 	s.putPayramBack(ctx, sw, job, code, reason, changed)
 }
 
+// isDockerError reports whether a step failed because of what Docker said about
+// a container, not because of PayRam's answer.
+func isDockerError(err error) bool {
+	var stepErr *switchover.StepError
+	return errors.As(err, &stepErr) && stepErr.Code == "DOCKER_ERROR"
+}
+
 // stageReachedCutover reports whether the switch may have stopped PayRam.
 func stageReachedCutover(stage jobs.SwitchStage) bool {
 	switch stage {
@@ -290,7 +297,13 @@ func (s *Server) putPayramBack(ctx context.Context, sw *switchover.Switch, job *
 			return
 		}
 		s.setProgress(job, jobs.JobStateVerifying, fmt.Sprintf("Putting PayRam %s back", from))
-		if err := sw.Restore(ctx, job); err != nil {
+		err := sw.Restore(ctx, job)
+		// Not once a locked container was being replaced (Undone): half of that
+		// cannot be told from all of it.
+		for try := 1; err != nil && sw.Undone() == nil && sw.TryAgain(ctx, try, err.Error()); try++ {
+			err = sw.Restore(ctx, job)
+		}
+		if err != nil {
 			if restored {
 				s.finishFailed(job, jobs.FailureRollbackFailed, causeCode, fmt.Sprintf(
 					"The update to %s failed (%s). The backup taken at %s was restored, so the database matches %s again, but PayRam could not be switched back to %s automatically: %v. PayRam may be down. Start %s (not the new version) by following the recovery steps, or contact PayRam support with the updater log.",
@@ -303,7 +316,18 @@ func (s *Server) putPayramBack(ctx context.Context, sw *switchover.Switch, job *
 			return
 		}
 		probe := s.newProbe(job.CoreBaseURL, job.ContainerName, s.shouldUseLegacyForTarget(s.currentPolicyInit, job.FromVersion))
-		if _, err := sw.WaitHealthy(ctx, job.ContainerName, probe, ""); err != nil {
+		_, err = sw.WaitHealthy(ctx, job.ContainerName, probe, "")
+		// Docker going away now takes PayRam with it, and starts it again when it
+		// is back. No answer within the whole window is final.
+		for try := 1; isDockerError(err) && sw.TryAgain(ctx, try, err.Error()); try++ {
+			// Docker does not start one whose restart policy is "no" (nothing
+			// happens when it runs already).
+			if startErr := sw.Docker.Start(ctx, job.ContainerName); startErr != nil {
+				s.jobStore.AppendLog(fmt.Sprintf("Warning: %v", startErr))
+			}
+			_, err = sw.WaitHealthy(ctx, job.ContainerName, probe, "")
+		}
+		if err != nil {
 			name := recovery.ShellQuote(job.ContainerName)
 			switch {
 			case restored:
@@ -397,6 +421,10 @@ func (s *Server) newSwitch() *switchover.Switch {
 		Programs: supervisorPrograms{s: s},
 		Database: switchDatabase{containers: s.containerBackupExec, restorer: s.backupManager, docker: s.dockerRunner},
 		Exec:     s.dockerRunner,
+		WaitForDocker: func(ctx context.Context) bool {
+			job, err := s.jobStore.LoadLatest()
+			return err == nil && job != nil && s.waitForDocker(ctx, job)
+		},
 		RecreateSpec: func(ctx context.Context, name string) (*container.ContainerSpec, error) {
 			return container.NewInspector(s.config.DockerBin, logger.StdLogger()).SameSpec(ctx, name)
 		},
