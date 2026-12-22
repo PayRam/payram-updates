@@ -94,7 +94,7 @@ sleep 10; update_to 99.0.1; check "it was checking the new version" wait_verifyi
 as_before 3.14.0
 
 step "Docker is away while the updater puts PayRam back"
-sleep 10; update_to 99.0.1; check "it was checking the new version" wait_verifying; for _ in $(seq 200); do journalctl -u payram-updater -n 40 --no-pager -o cat | grep -q "Checking whether the new version\|starting only its database\|Reading the database" && break; sleep 1; done
+sleep 10; update_to 99.0.1; check "it was checking the new version" wait_verifying; for _ in $(seq 600); do job message | grep -q "Checking whether the new version" && break; sleep 0.3; done; check "it was putting PayRam back" bash -c "curl -s $api/upgrade/status | grep -q 'Checking whether the new version'"
 systemctl stop docker.socket docker; sleep 60; systemctl start docker; wait_job 180; echo "     $(job state) $(job failureCode) $(job causeCode)"; job message | cut -c1-500 | sed "s/^/     /"
 as_before 3.14.0
 
