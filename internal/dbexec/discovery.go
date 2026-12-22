@@ -113,6 +113,14 @@ func DiscoverDBContext(ctx context.Context, executor CommandExecutor, opts Disco
 		} else {
 			opts.Logger.Printf("Database is external: %s", dbConfig.Host)
 		}
+		caFile := ""
+		if mode == DBModeExternal {
+			var note string
+			caFile, note = ResolveHostSSLRootCert(ctx, executor, "docker", discoveredName, dbConfig.SSLMode)
+			if note != "" {
+				opts.Logger.Printf("Warning: %s", note)
+			}
+		}
 
 		return DBContext{
 			Mode:          mode,
@@ -120,12 +128,13 @@ func DiscoverDBContext(ctx context.Context, executor CommandExecutor, opts Disco
 			ContainerName: containerName,
 			AppContainer:  discoveredName,
 			Creds: DBCreds{
-				Host:     dbConfig.Host,
-				Port:     dbConfig.Port,
-				Database: dbConfig.Database,
-				Username: dbConfig.Username,
-				Password: dbConfig.Password,
-				SSLMode:  dbConfig.SSLMode,
+				Host:        dbConfig.Host,
+				Port:        dbConfig.Port,
+				Database:    dbConfig.Database,
+				Username:    dbConfig.Username,
+				Password:    dbConfig.Password,
+				SSLMode:     dbConfig.SSLMode,
+				SSLRootCert: caFile,
 			},
 		}, nil
 	}

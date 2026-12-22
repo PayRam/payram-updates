@@ -117,17 +117,37 @@ func InstallKeyPath(env []string) string { return path.Join(KeysDir(env), Instal
 // gone with the old container, so the key must keep travelling in the
 // environment then.
 func KeysOnMount(state *RuntimeState, dir string) bool {
-	dir = path.Clean(dir)
-	for _, mount := range state.Mounts {
+	return mountHolding(state.Mounts, dir) != nil
+}
+
+// mountHolding is the mount a container path lies in (the deepest one when
+// mounts nest), nil when it is in the container's own writable layer.
+func mountHolding(mounts []Mount, p string) *Mount {
+	p = path.Clean(p)
+	var found *Mount
+	for i, mount := range mounts {
 		dest := path.Clean(mount.Destination)
 		if mount.Destination == "" || dest == "/" {
 			continue
 		}
-		if dir == dest || strings.HasPrefix(dir, dest+"/") {
-			return true
+		if p == dest || strings.HasPrefix(p, dest+"/") {
+			if found == nil || len(dest) > len(path.Clean(found.Destination)) {
+				found = &mounts[i]
+			}
 		}
 	}
-	return false
+	return found
+}
+
+// HostPath is where a container path is on the host, through the mount it
+// lies in. false when it is in no mount, or the mount has no host path.
+func HostPath(mounts []Mount, p string) (string, bool) {
+	mount := mountHolding(mounts, p)
+	if mount == nil || mount.Source == "" {
+		return "", false
+	}
+	rest := strings.TrimPrefix(path.Clean(p), path.Clean(mount.Destination))
+	return path.Join(mount.Source, rest), true
 }
 
 // keysExecTimeout bounds each command run in the container to look at its keys.

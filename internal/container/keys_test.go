@@ -388,3 +388,43 @@ func TestBundledDatabase_MatchesCore(t *testing.T) {
 		}
 	}
 }
+
+// A container path is found on the host through the deepest mount it lies in.
+func TestHostPath(t *testing.T) {
+	mounts := []Mount{
+		{Type: "bind", Source: "/home/op/.payram-core", Destination: "/root/payram"},
+		{Type: "bind", Source: "/srv/logs", Destination: "/root/payram/log"},
+		{Type: "volume", Destination: "/var/lib/payram/db/postgres"},
+	}
+	cases := []struct {
+		in, want string
+		ok       bool
+	}{
+		{"/root/payram/tls/db-ca.crt", "/home/op/.payram-core/tls/db-ca.crt", true},
+		{"/root/payram", "/home/op/.payram-core", true},
+		{"/root/payram/log/app.log", "/srv/logs/app.log", true},
+		{"/root/payram-other/x", "", false},
+		{"/etc/ssl/cert.pem", "", false},
+		{"/var/lib/payram/db/postgres/x", "", false}, // a volume with no host path
+	}
+	for _, tc := range cases {
+		got, ok := HostPath(mounts, tc.in)
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("HostPath(%q) = %q, %v; want %q, %v", tc.in, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+// The database CA certificate: the container's PGSSLROOTCERT, else the data
+// folder's tls/db-ca.crt (payram-core's rule).
+func TestDatabaseCAPath(t *testing.T) {
+	if got := DatabaseCAPath(nil); got != "/root/payram/tls/db-ca.crt" {
+		t.Errorf("default: %q", got)
+	}
+	if got := DatabaseCAPath([]string{"PAYRAM_DATA_DIR=/data/payram/"}); got != "/data/payram/tls/db-ca.crt" {
+		t.Errorf("data dir: %q", got)
+	}
+	if got := DatabaseCAPath([]string{"PAYRAM_DATA_DIR=/data", "PGSSLROOTCERT=/data/rds.pem"}); got != "/data/rds.pem" {
+		t.Errorf("PGSSLROOTCERT: %q", got)
+	}
+}

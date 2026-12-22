@@ -156,6 +156,14 @@ func (e *ContainerBackupExecutor) resolveDatabase(ctx context.Context, container
 		docker.DockerBin = e.DockerBin
 		return db, docker, dbConfig, nil
 	}
+	caFile, note := dbexec.ResolveHostSSLRootCert(ctx, e.DockerInspector.Executor, e.DockerBin, containerName, dbConfig.SSLMode)
+	if note != "" {
+		e.Logger.Printf("Warning: %s", note)
+	}
+	if caFile != "" {
+		e.Logger.Printf("Database TLS: %s, CA certificate %s", dbConfig.SSLMode, caFile)
+	}
+	db.Creds.SSLRootCert = caFile
 	host := dbexec.NewHostPGExecutor(e.runner(), e.Logger)
 	host.UseToolsNextTo(e.PGDumpBin)
 	return db, host, dbConfig, nil
