@@ -314,6 +314,13 @@ func (w *Switch) Cutover(ctx context.Context, job *jobs.Job, currentImage, curre
 	if err := w.Docker.Start(ctx, name); err != nil {
 		return &StepError{Code: "DOCKER_ERROR", Message: fmt.Sprintf("The new version's container did not start: %s", shortError(err)), Changed: true}
 	}
+	// Not known (an error here) counts as started again later: the safe side.
+	if state, err := w.Docker.State(ctx, name); err == nil {
+		job.NewVersionStartedAt = state.StartedAt
+		if err := w.save(job); err != nil {
+			w.logf("Warning: %v", err)
+		}
+	}
 	return nil
 }
 

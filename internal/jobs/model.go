@@ -219,6 +219,9 @@ type Job struct {
 	// SwitchedAt is when the new container was started; the health check's
 	// window runs from here, also for an updater restarted mid-check.
 	SwitchedAt time.Time `json:"switchedAt,omitempty"`
+	// NewVersionStartedAt is Docker's time of that start. Another time later
+	// means the container was started again (dockerexec.ContainerState.StartedAt).
+	NewVersionStartedAt string `json:"newVersionStartedAt,omitempty"`
 
 	// PreviousPublishesDatabase: the previous container publishes the
 	// bundled database's port (5432) on the host; a switch back keeps that.
