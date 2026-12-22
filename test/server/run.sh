@@ -4,6 +4,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 export TERM=xterm
+command_not_found_handle() { echo "FAIL no such command: $1"; touch /tmp/built/broken; return 127; }
 failed=0; api=http://127.0.0.1:2567; state=/var/lib/payram-updater; policy=/tmp/built/policy.json
 step() { echo "--- $1"; }
 check() { local what="$1"; shift; if "$@" >/dev/null 2>&1; then echo "ok   $what"; else echo "FAIL $what"; failed=1; fi; }
@@ -14,7 +15,11 @@ query() { docker exec -u postgres payram psql -d payram -Atc "$1" 2>/dev/null ||
 job() { curl -s $api/upgrade/status | python3 -c 'import json,sys; print(json.load(sys.stdin).get(sys.argv[1]) or "")' "$1"; }
 wait_job() { for _ in $(seq "${1:-90}"); do case "$(job state)" in READY|FAILED) return 0 ;; esac; sleep 5; done; return 1; }
 wait_verifying() { for _ in $(seq 180); do case "$(job state)" in VERIFYING) sleep 15; return 0 ;; FAILED|READY) job message; return 1 ;; esac; sleep 1; done; return 1; }
-update_to() { curl -s -m 30 -X POST $api/upgrade/run -H 'Content-Type: application/json' -d "{\"requestedTarget\":\"$1\"}" >/dev/null; sleep 2; }
+update_to() { # a step may not pass on the update before it
+  local before; before="$(job jobId)"
+  curl -s -m 30 -X POST $api/upgrade/run -H 'Content-Type: application/json' -d "{\"requestedTarget\":\"$1\"}" >/dev/null; sleep 2
+  check "a new update started" test "$(job jobId)" != "$before"
+}
 one_payram() { [ "$(docker ps --filter publish=80 --format '{{.Names}}')" = payram ]; }
 # as_before VERSION: PayRam runs that version, alone, with its data.
 as_before() { check "PayRam is healthy" healthy; check "on $1" version_is "$1"; check "with its data" test "$(query 'select id from marker')" = 42
@@ -86,6 +91,13 @@ step "Docker restarts in the middle"
 update_to 99.0.1; check "it was checking the new version" wait_verifying; systemctl restart docker; sleep 5; wait_job; ended UPGRADE_ROLLED_BACK
 as_before 3.14.0
 
+# docker_away_at TEXT TARGET: Docker goes away for a minute once the update says TEXT.
+docker_away_at() {
+  sleep 10; update_to "$2"; check "it was checking the new version" wait_verifying
+  local seen=no; for _ in $(seq 1500); do case "$(job message)" in *"$1"*) seen=yes; break ;; esac; sleep 0.1; done
+  systemctl stop docker.socket docker; check "Docker went away at \"$1\"" test "$seen" = yes
+  sleep 60; systemctl start docker; wait_job 180
+}
 step "Docker is away while the updater looks at the database"
 docker_away_at "Checking whether the new version" 99.0.1; ended UPGRADE_ROLLED_BACK
 as_before 3.14.0
@@ -130,4 +142,5 @@ PAYRAM_AUTO_UPDATE=yes bash scripts-next/setup_payram.sh --mainnet --unattended 
 check "it succeeds" test "$code" = 0; [ "$code" = 0 ] || tail -25 next.log
 check "PayRam is healthy" healthy; grep -i "automatic updates" next.log | sed 's/\x1b\[[0-9;]*m//g; s/^/     /'
 check "it does not say they are on" bash -c "! grep -q '✅ Automatic updates are on' next.log"
+[ -e /tmp/built/broken ] && failed=1
 exit "$failed"
