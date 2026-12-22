@@ -69,6 +69,7 @@ as_before 3.14.0
 check "the history says it was automatic" bash -c "curl -s '$api/history?type=upgrade' | grep -q '\"source\":\"automatic\"'"
 
 step "broken releases, from a registry of this server"
+docker inspect -f '{{.Config.Image}}' payram > /tmp/built/good-image
 docker run -d --name registry --restart always -p 127.0.0.1:5000:5000 registry:2 >/dev/null; sleep 3
 printf '%s\n' "FROM payramapp/payram:3.14.0" 'RUN sed -i "s#location /api/v1/ {#location /api/v1-disabled/ {#" /etc/nginx/payram-locations.conf' | docker build -q -t localhost:5000/payram:99.0.1 - >/dev/null
 docker push -q localhost:5000/payram:99.0.1 >/dev/null; docker rmi localhost:5000/payram:99.0.1 >/dev/null
@@ -106,6 +107,13 @@ as_before 3.14.0
 
 step "Docker is away while the old version is switched back"
 docker_away_at "Putting PayRam" 99.0.1; ended UPGRADE_ROLLED_BACK
+as_before 3.14.0
+
+step "Docker is away right after the old version was started again"
+sleep 10; update_to 99.0.1; check "it was checking the new version" wait_verifying
+seen=no; for _ in $(seq 1500); do [ "$(docker inspect -f '{{.Config.Image}} {{.State.Running}}' payram 2>/dev/null)" = "$(cat /tmp/built/good-image) true" ] && { seen=yes; break; }; sleep 0.1; done
+systemctl stop docker.socket docker; check "the old version had just started" test "$seen" = yes
+sleep 60; systemctl start docker; wait_job 180; ended UPGRADE_ROLLED_BACK
 as_before 3.14.0
 
 step "Docker is away, and the backup has to be restored"
