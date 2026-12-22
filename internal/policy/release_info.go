@@ -179,6 +179,35 @@ func (p *Policy) BreakpointBetween(current, target string) *Breakpoint {
 	return first
 }
 
+// HighestReleaseBelow returns the newest published release older than version,
+// or nil: the stepping stone before a breakpoint or a stop point.
+func (p *Policy) HighestReleaseBelow(version *goversion.Version) *goversion.Version {
+	var highest *goversion.Version
+	for _, release := range p.Releases {
+		v, err := ParseVersion(release)
+		if err == nil && v.LessThan(version) && (highest == nil || v.GreaterThan(highest)) {
+			highest = v
+		}
+	}
+	return highest
+}
+
+// NextStep is the one release an update from current towards target installs
+// first: the stepping stone before the next breakpoint, the breakpoint itself
+// when PayRam is on the stepping stone, or target when there is none on the way.
+func (p *Policy) NextStep(current, target string) string {
+	breakpoint := p.BreakpointBetween(current, target)
+	if breakpoint == nil {
+		return target
+	}
+	cur, _ := ParseVersion(current)
+	at, _ := ParseVersion(breakpoint.Version)
+	if stone := p.HighestReleaseBelow(at); stone != nil && stone.GreaterThan(cur) {
+		return stone.Original()
+	}
+	return breakpoint.Version
+}
+
 // ParseVersion reads a release version; "v3.9.0" and the arm64 build
 // "3.9.0-arm64" read as 3.9.0.
 func ParseVersion(version string) (*goversion.Version, error) {

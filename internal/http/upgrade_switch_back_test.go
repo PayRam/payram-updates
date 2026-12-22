@@ -172,7 +172,6 @@ func (switchPrograms) Stop(context.Context, string, []string) error  { return ni
 func (switchPrograms) Start(context.Context, string, []string) error { return nil }
 
 type switchBackDatabase struct {
-	external   bool // the database is not inside PayRam's container
 	mu         sync.Mutex
 	now        *jobs.DatabaseState
 	readErr    error
@@ -180,15 +179,13 @@ type switchBackDatabase struct {
 	restores   int
 }
 
-func (f *switchBackDatabase) IsBundled(context.Context, string) (bool, error) {
-	return !f.external, nil
-}
+func (f *switchBackDatabase) StartAlone(context.Context, string, string) error { return nil }
 func (f *switchBackDatabase) ReadState(context.Context, string) (*jobs.DatabaseState, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.now, f.readErr
 }
-func (f *switchBackDatabase) RestoreBackup(context.Context, string, string) (string, error) {
+func (f *switchBackDatabase) RestoreBackup(context.Context, string, string, bool) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.restores++

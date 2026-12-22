@@ -63,7 +63,7 @@ write_config() {
   # check, 99.0.2 exits on start, 99.0.9 does not exist anywhere.
   cat > "$E/policy.json" <<JSON
 {"schema_version":1,"latest":"$NEW","updater_api_init_version":"1.9.6","arch_support":{"arm64":"1.9.1"},"breakpoints":[],
- "releases":["99.0.9","99.0.2","99.0.1","$NEW","$OLD"]}
+ "releases":["99.0.9","99.0.3","99.0.2","99.0.1","$NEW","$OLD"]}
 JSON
   cat > "$E/manifest.json" <<'JSON'
 {"image":{"repo":"payramapp/payram"},"health_check":{"endpoint":"/api/v1/health"}}
@@ -281,21 +281,32 @@ scenario_rollback_after_migrations() {
   grep -q "restored the backup taken at" "$E/last-status.json" && pass "message says the backup was restored" || fail "message: $(field message < "$E/last-status.json")"
 }
 
-# A build that exits at once leaves its database unreadable (the bundled
-# database lives in that container), so whether it migrated cannot be told:
-# the updater neither restores nor switches back, and says so.
+# A build that exits at once: its database is started on its own, found
+# unchanged, and PayRam is switched back.
 scenario_container_exits() {
   HC=600 start_updater
   local start=$SECONDS
   run_update 99.0.2
   wait_job_done 900
-  expect_job FAILED UPGRADE_DATABASE_UNCHECKED DOCKER_ERROR
+  expect_job FAILED UPGRADE_ROLLED_BACK DOCKER_ERROR
   [ $((SECONDS - start)) -lt 420 ] && pass "an exiting container fails fast ($((SECONDS - start))s, not the 600s timeout)" || fail "took $((SECONDS - start))s"
-  for c in $NAME $NAME-previous; do
-    [ "$($REAL_DOCKER inspect -f '{{.State.Running}}' $c 2>/dev/null)" = false ] && pass "$c is stopped" || fail "$c: $($REAL_DOCKER inspect -f '{{.State.Status}}' $c 2>&1)"
-  done
-  [ "$($REAL_DOCKER inspect -f '{{.HostConfig.RestartPolicy.Name}}' $NAME-previous)" = no ] && pass "the previous version cannot start by itself" || fail "$NAME-previous may restart"
-  fresh_payram ${OLD}${ARCH}   # the next scenarios start from a running $OLD
+  expect_container $NAME-database no
+  expect_payram ${OLD}${ARCH}
+}
+
+# A build that starts, migrates the database and then dies, database and all:
+# the backup is restored through the database alone, and PayRam is back.
+scenario_exits_after_migrating() {
+  fresh_payram ${OLD}${ARCH} || return
+  local before; before=$(sql "select string_agg(id, ',' order by id) from migrations")
+  HC=600 start_updater
+  run_update 99.0.3
+  wait_job_done 1500
+  expect_job FAILED UPGRADE_ROLLED_BACK_RESTORED DOCKER_ERROR
+  expect_container $NAME-database no
+  expect_payram ${OLD}${ARCH}
+  [ "$(sql "select string_agg(id, ',' order by id) from migrations")" = "$before" ] \
+    && pass "the database has $OLD's migrations again" || fail "migrations differ from before the update"
 }
 
 scenario_pull_fails() {
@@ -532,6 +543,8 @@ ensure_test_images() {
   # Built from the new release: 99.0.1 runs its migrations but the API is
   # unreachable through nginx; 99.0.2 exits as soon as it starts.
   $REAL_DOCKER image inspect $IMAGE_REPO:99.0.1${ARCH} >/dev/null 2>&1 || printf '%s\n' "FROM payramapp/payram:${NEW}${ARCH}" 'RUN sed -i "s#location /api/v1/ {#location /api/v1-disabled/ {#" /etc/nginx/payram-locations.conf' | $REAL_DOCKER build -q -t $IMAGE_REPO:99.0.1${ARCH} - >/dev/null
+  # 99.0.3 answers no health check, migrates, and is killed 25 s after its start.
+  $REAL_DOCKER image inspect $IMAGE_REPO:99.0.3${ARCH} >/dev/null 2>&1 || printf '%s\n' "FROM payramapp/payram:${NEW}${ARCH}" 'RUN sed -i "s#location /api/v1/ {#location /api/v1-disabled/ {#" /etc/nginx/payram-locations.conf' 'ENTRYPOINT ["sh", "-c", "/startup.sh & sleep 25; kill -9 -1; exit 3"]' | $REAL_DOCKER build -q -t $IMAGE_REPO:99.0.3${ARCH} - >/dev/null
   $REAL_DOCKER image inspect $IMAGE_REPO:99.0.2${ARCH} >/dev/null 2>&1 || printf '%s\n' "FROM payramapp/payram:${NEW}${ARCH}" 'ENTRYPOINT ["sh", "-c", "echo broken build; exit 3"]' | $REAL_DOCKER build -q -t $IMAGE_REPO:99.0.2${ARCH} - >/dev/null
 }
 
@@ -717,10 +730,21 @@ scenario_automatic_update_switches_back() {
   expect_auto paused 99.0.1
 }
 
-# A stepping stone is reached ($NEW), then the version behind it cannot be
-# downloaded: PayRam stays on the stepping stone, unharmed, and that is what
-# the update says (it used to say the database could not be checked).
-scenario_automatic_update_second_download_fails() {
+# Through a stepping stone ($NEW) to a version that cannot be downloaded.
+# From the button both steps are one job: PayRam stays on the stepping stone,
+# unharmed, and that is what the update says. By itself it goes one step at a
+# time, with a backup before each.
+scenario_second_download_fails() {
+  fresh_payram ${OLD}${ARCH} || return
+  auto_policy 1 99.0.9 allowed 99.0.9
+  HC=600 start_updater
+  run_update latest
+  wait_job_done 1500
+  expect_job FAILED DOCKER_PULL_FAILED
+  expect_payram ${NEW}${ARCH}
+}
+
+scenario_automatic_update_one_step_at_a_time() {
   fresh_payram ${OLD}${ARCH} || return
   auto_policy 1 99.0.9 allowed 99.0.9
   HC=600 start_updater
@@ -728,6 +752,12 @@ scenario_automatic_update_second_download_fails() {
   stop_updater; two_days_pass
   HC=600 start_updater
   wait_job_done 1500
+  expect_job READY
+  expect_payram ${NEW}${ARCH}
+  local first; first=$(status | field jobId)
+  HC=600 start_updater   # the next hourly check
+  for _ in $(seq 1 60); do [ "$(status | field jobId)" != "$first" ] && break; sleep 1; done
+  wait_job_done 300
   expect_job FAILED DOCKER_PULL_FAILED
   expect_payram ${NEW}${ARCH}
   expect_auto retry_scheduled 99.0.9
@@ -735,10 +765,11 @@ scenario_automatic_update_second_download_fails() {
 
 write_config
 ensure_test_images
-[ $# -eq 0 ] && set -- rollback_after_migrations container_exits pull_fails concurrent_click manual_mode_token backup_fails \
+[ $# -eq 0 ] && set -- rollback_after_migrations container_exits exits_after_migrating pull_fails concurrent_click manual_mode_token backup_fails \
   happy_upgrade db_only_restore killed_mid_update sigterm_mid_update start_fails full_recovery \
   interrupted_old_updater_job setup_script_install https_only_install auto_remove_refused \
-  money_moved_not_restored keys_in_file automatic_update automatic_update_switches_back automatic_update_second_download_fails
+  money_moved_not_restored keys_in_file automatic_update automatic_update_switches_back \
+  second_download_fails automatic_update_one_step_at_a_time
 for s in "$@"; do
   ensure_test_images
   write_config

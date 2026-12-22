@@ -199,6 +199,9 @@ func (w *Switch) save(job *jobs.Job) error {
 // not running is removed (all PayRam data lives in volumes, not containers).
 // A leftover that is running is unexpected; the update is refused.
 func (w *Switch) ClearLeftovers(ctx context.Context, name string) error {
+	if err := w.removeAlone(ctx, name); err != nil {
+		return &StepError{Code: "DOCKER_ERROR", Message: fmt.Sprintf("A container an earlier update left behind is in the way: %v", err)}
+	}
 	for _, leftover := range []string{NextName(name), FailedName(name), PreparedName(name), PreviousName(name)} {
 		state, err := w.Docker.State(ctx, leftover)
 		if err != nil {
@@ -478,6 +481,9 @@ func (w *Switch) Restore(ctx context.Context, job *jobs.Job) error {
 	job.SwitchStage = jobs.SwitchStageReverting
 	if err := w.save(job); err != nil {
 		w.logf("Warning: %v", err)
+	}
+	if err := w.removeAlone(ctx, name); err != nil {
+		return err
 	}
 
 	prevState, err := w.Docker.State(ctx, previous)

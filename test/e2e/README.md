@@ -32,7 +32,8 @@ update flow (`internal/switchover`, `internal/http/upgrade_*.go`) changes.
 | Scenario | Starts on | Does | Expects |
 |---|---|---|---|
 | `rollback_after_migrations` | fresh `E2E_OLD` | update to a build that migrates the database, then never answers | backup restored, then switched back (`UPGRADE_ROLLED_BACK_RESTORED` / `HEALTHCHECK_FAILED`); the old version runs on its own migrations again; the migrated database was saved first |
-| `container_exits` | old | update to a build that exits at once | well before the health timeout: `UPGRADE_DATABASE_UNCHECKED` (the bundled database cannot be read in a stopped container, so neither restored nor switched back); both versions stopped |
+| `container_exits` | old | update to a build that exits at once | well before the health timeout: its database is started on its own, found unchanged, and PayRam is switched back (`UPGRADE_ROLLED_BACK` / `DOCKER_ERROR`) |
+| `exits_after_migrating` | fresh old | update to a build that migrates the database and is then killed | the backup is restored through the database alone, then switched back (`UPGRADE_ROLLED_BACK_RESTORED`) |
 | `pull_fails` | old | update to a version that cannot be downloaded | `DOCKER_PULL_FAILED`; the container was not touched |
 | `concurrent_click` | old | two Update requests at once | the second is refused (409); the first ends restored and switched back |
 | `manual_mode_token` | old | ask for manual mode without, then with, root's CLI token | refused (403), then allowed; token file mode 600 |
@@ -51,7 +52,8 @@ update flow (`internal/switchover`, `internal/http/upgrade_*.go`) changes.
 | `keys_in_file` | fresh `E2E_KEYS_VERSION` (v3.14 or later; skipped without it) | `backup create`, delete the key, `backup restore --mode db-only`; then, with `E2E_KEYS_NEXT`, update to it | install-key marker present and no `AES_KEY` in the environment; the keys are a separate `.keys.tar` next to the dump, mode 600, not in the dump; restore puts them back; the updated container has no `AES_KEY` and the same key |
 | `automatic_update` | fresh `E2E_OLD`, a policy signed by this run's own key | turn automatic updates on; then a manual mark, a changed file, an older file, an installer cut off while moving data back, and at last a good one; restart the updater in between, with two days passed | nothing starts before its time or from a policy that is marked manual, changed or older; then one update to `E2E_NEW` runs by itself; history says `automatic` and from which version |
 | `automatic_update_switches_back` | fresh old | an automatic update to a build that never answers | restored and switched back; `paused`, also after a restart |
-| `automatic_update_second_download_fails` | fresh old | an automatic update through a stepping stone (`E2E_NEW`) to a version that cannot be downloaded | PayRam runs the stepping stone; `DOCKER_PULL_FAILED`, tried once more a day later |
+| `second_download_fails` | fresh old | the button, through a stepping stone (`E2E_NEW`) to a version that cannot be downloaded | PayRam runs the stepping stone; `DOCKER_PULL_FAILED` |
+| `automatic_update_one_step_at_a_time` | fresh old | the same by itself | the stepping stone is one update, the next step another, with its own backup; tried once more a day later |
 
 `keys_in_file` needs a release image that keeps its keys in files; none was
 published when it was written, so it has not been run yet. Run it before the

@@ -19,16 +19,46 @@ import (
 // rules the pre-update backup used, so a check or a restore works on the
 // database that backup came from.
 type Database interface {
-	// IsBundled reports whether the database runs inside container, which
-	// then has to be running for the database to be read.
-	IsBundled(ctx context.Context, container string) (bool, error)
 	// ReadState reads what decides whether the database still suits the
 	// version that ran before the update (see jobs.DatabaseState).
 	ReadState(ctx context.Context, container string) (*jobs.DatabaseState, error)
 	// RestoreBackup replaces the database with the backup at backupPath,
 	// all or nothing, after dumping the database as it is to a safety
-	// backup, whose path it returns.
-	RestoreBackup(ctx context.Context, container, backupPath string) (string, error)
+	// backup, whose path it returns. alone: container is one StartAlone
+	// made, with no program to stop first.
+	RestoreBackup(ctx context.Context, container, backupPath string, alone bool) (string, error)
+	// StartAlone starts a container named alone on the files and settings of
+	// failed, a stopped container of the new version, that runs none of
+	// PayRam's programs: only the bundled database, when that is what PayRam
+	// uses. It returns once the database answers.
+	StartAlone(ctx context.Context, failed, alone string) error
+}
+
+// AloneName is the container StartAlone makes while the database of a stopped
+// new version is checked and restored. It never outlives the switch back: two
+// database servers must never run on the same files.
+func AloneName(name string) string { return name + "-database" }
+
+// removeAlone stops and removes that container; an error when it may still be
+// there.
+func (w *Switch) removeAlone(ctx context.Context, name string) error {
+	alone := AloneName(name)
+	state, err := w.Docker.State(ctx, alone)
+	if err != nil {
+		return fmt.Errorf("could not check container %s: %w", alone, err)
+	}
+	if !state.Exists {
+		return nil
+	}
+	if state.Running {
+		if err := w.Docker.Stop(ctx, alone); err != nil {
+			return fmt.Errorf("could not stop container %s: %w", alone, err)
+		}
+	}
+	if err := w.Docker.Remove(ctx, alone); err != nil {
+		return fmt.Errorf("could not remove container %s: %w", alone, err)
+	}
+	return nil
 }
 
 // DatabaseVerdictKind is what CheckDatabase decided.
@@ -57,6 +87,9 @@ type DatabaseVerdict struct {
 	Kind DatabaseVerdictKind
 	// Container is the new version's container, "" when there is none.
 	Container string
+	// ReadThrough is the container the database is reached through: Container,
+	// or the one StartAlone made when Container is stopped.
+	ReadThrough string
 	// Reason says what was found, for the log and the job's message.
 	Reason string
 	// Changes says how the new version changed the database ("" when it
@@ -101,7 +134,7 @@ func JudgeDatabase(beforeSwitch, atBackup, now *jobs.DatabaseState) DatabaseVerd
 		return DatabaseVerdict{Kind: DatabaseMoneyMoved, Changes: changes, MoneyTables: moved,
 			Reason: "the new version changed the database (" + changes + "), and after the backup was taken it " + strings.Join(backup.DescribeMoneyRecords(moved), ", ")}
 	}
-	return DatabaseVerdict{Kind: DatabaseNeedsRestore, Changes: changes, Reason: "the new version changed the database (" + changes + "); it moved no money after the backup was taken (no payout, sweep, gas transfer, deposit wallet or payment address)"}
+	return DatabaseVerdict{Kind: DatabaseNeedsRestore, Changes: changes, Reason: "the new version changed the database (" + changes + "); it moved no money after the backup was taken (no payout, sweep, gas transfer, agent payment, deposit wallet or payment address)"}
 }
 
 // ChangedMoneyRecords lists, sorted, the money tables whose records differ
@@ -231,6 +264,9 @@ func (w *Switch) CheckDatabase(ctx context.Context, job *jobs.Job) DatabaseVerdi
 		return DatabaseVerdict{Kind: DatabaseUnreadable, Container: container, Reason: fmt.Sprintf(format, args...)}
 	}
 
+	if err := w.removeAlone(ctx, job.ContainerName); err != nil { // left by an updater that stopped here
+		return unreadable("", "%s", shortError(err))
+	}
 	name, state, err := w.findFailedVersion(ctx, job.ContainerName)
 	if err != nil {
 		return unreadable("", "the containers could not be read (%s)", shortError(err))
@@ -256,11 +292,6 @@ func (w *Switch) CheckDatabase(ctx context.Context, job *jobs.Job) DatabaseVerdi
 	if w.Database == nil {
 		return unreadable(name, "the updater has no access to the database")
 	}
-	bundled, err := w.Database.IsBundled(ctx, name)
-	if err != nil {
-		return unreadable(name, "the database settings could not be read (%s)", shortError(err))
-	}
-
 	running := state.Running && state.Status != "restarting"
 	if running {
 		if err := w.stopFailedVersionPrograms(ctx, job, name); err != nil {
@@ -272,19 +303,22 @@ func (w *Switch) CheckDatabase(ctx context.Context, job *jobs.Job) DatabaseVerdi
 			running, state = false, now
 		}
 	}
+	readThrough := name
 	if !running {
 		// A container that is not running, or keeps restarting, is kept
 		// from starting again mid-check, and stays stopped afterwards.
 		if err := w.StopFailedVersion(ctx, name); err != nil {
 			return unreadable(name, "%s", shortError(err))
 		}
-		if bundled {
-			return unreadable(name, "the database runs inside the new version's container, which is not running (%s)", state.Status)
+		w.logf("The new version is not running (%s); starting only its database to check it", state.Status)
+		readThrough = AloneName(job.ContainerName)
+		if err := w.Database.StartAlone(ctx, name, readThrough); err != nil {
+			return unreadable(name, "the new version is not running (%s), and its database could not be started on its own (%s)", state.Status, shortError(err))
 		}
 	}
 
 	w.logf("Reading the database to see whether the new version changed it...")
-	now, err := w.Database.ReadState(ctx, name)
+	now, err := w.Database.ReadState(ctx, readThrough)
 	if err != nil {
 		return unreadable(name, "the database could not be read (%s)", shortError(err))
 	}
@@ -299,7 +333,7 @@ func (w *Switch) CheckDatabase(ctx context.Context, job *jobs.Job) DatabaseVerdi
 	if err := w.save(job); err != nil {
 		w.logf("Warning: %v", err)
 	}
-	verdict.Container = name
+	verdict.Container, verdict.ReadThrough = name, readThrough
 	w.logf("Database check: %s", verdict.Reason)
 	return verdict
 }
@@ -340,7 +374,7 @@ func (w *Switch) RestoreDatabase(ctx context.Context, job *jobs.Job, container s
 		w.logf("Warning: %v", err)
 	}
 	w.logf("Restoring the backup taken before the update (%s); one transaction, so any error leaves the database as it is", job.BackupPath)
-	safety, err := w.Database.RestoreBackup(ctx, container, job.BackupPath)
+	safety, err := w.Database.RestoreBackup(ctx, container, job.BackupPath, container == AloneName(job.ContainerName))
 	if err != nil {
 		return err
 	}
@@ -421,6 +455,19 @@ const (
 // happens only when ask (called with the verdict) says yes; otherwise PayRam
 // stays where the outcome says. The error is the restore's, when it failed.
 func (w *Switch) PrepareSwitchBack(ctx context.Context, job *jobs.Job, ask func(DatabaseVerdict) bool) (SwitchBackOutcome, DatabaseVerdict, error) {
+	outcome, verdict, err := w.prepareSwitchBack(ctx, job, ask)
+	if removeErr := w.removeAlone(ctx, job.ContainerName); removeErr != nil {
+		w.logf("Warning: %v", removeErr)
+		if outcome == SwitchBackAsIs || outcome == SwitchBackAfterRestore {
+			// The previous version would start a second database on the same files.
+			verdict.Reason = shortError(removeErr)
+			return StayUnchecked, verdict, nil
+		}
+	}
+	return outcome, verdict, err
+}
+
+func (w *Switch) prepareSwitchBack(ctx context.Context, job *jobs.Job, ask func(DatabaseVerdict) bool) (SwitchBackOutcome, DatabaseVerdict, error) {
 	verdict := w.CheckDatabase(ctx, job)
 	switch verdict.Kind {
 	case DatabaseFitsPrevious:
@@ -442,7 +489,7 @@ func (w *Switch) PrepareSwitchBack(ctx context.Context, job *jobs.Job, ask func(
 		}
 		return StayDeclined, verdict, nil
 	}
-	if err := w.RestoreDatabase(ctx, job, verdict.Container); err != nil {
+	if err := w.RestoreDatabase(ctx, job, verdict.ReadThrough); err != nil {
 		w.logf("The restore failed: %s", shortError(err))
 		var restoreErr *dbexec.RestoreError
 		if errors.As(err, &restoreErr) && !restoreErr.Unchanged {

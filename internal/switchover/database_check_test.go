@@ -27,7 +27,9 @@ var (
 
 // fakeDatabase is PayRam's database as seen through a container.
 type fakeDatabase struct {
-	bundled    bool
+	t          *testing.T
+	docker     *fakeDocker
+	aloneErr   error
 	now        *jobs.DatabaseState
 	readErr    error
 	restoreErr error
@@ -38,7 +40,17 @@ type fakeDatabase struct {
 	runningAtRead [][]string
 }
 
-func (f *fakeDatabase) IsBundled(context.Context, string) (bool, error) { return f.bundled, nil }
+// StartAlone makes the container a stopped new version's database is read in.
+func (f *fakeDatabase) StartAlone(_ context.Context, failed, alone string) error {
+	if f.docker.containers[failed].running || f.docker.containers["payram-previous"].running {
+		f.t.Errorf("a second database was started next to a running PayRam")
+	}
+	if f.aloneErr != nil {
+		return f.aloneErr
+	}
+	f.docker.containers[alone] = &fakeContainer{image: newImage, running: true, status: "running", restart: "no"}
+	return nil
+}
 
 func (f *fakeDatabase) ReadState(_ context.Context, container string) (*jobs.DatabaseState, error) {
 	f.reads++
@@ -52,7 +64,10 @@ func (f *fakeDatabase) ReadState(_ context.Context, container string) (*jobs.Dat
 	return f.now, nil
 }
 
-func (f *fakeDatabase) RestoreBackup(_ context.Context, container, backupPath string) (string, error) {
+func (f *fakeDatabase) RestoreBackup(_ context.Context, container, backupPath string, alone bool) (string, error) {
+	if alone != (container == "payram-database") {
+		f.t.Errorf("restore through %s with alone=%v", container, alone)
+	}
 	f.restores = append(f.restores, container+":"+backupPath)
 	if f.restoreErr != nil {
 		return "", f.restoreErr
@@ -73,7 +88,7 @@ func failedUpdate(t *testing.T, now *jobs.DatabaseState) (*Switch, *fakeDocker, 
 	w, _, _ := newSwitch(d)
 	programs := w.Programs.(*fakePrograms)
 	programs.running = map[string][]string{"payram": {"account-processor", "payram-core"}}
-	db := &fakeDatabase{bundled: true, now: now, programs: programs}
+	db := &fakeDatabase{t: t, docker: d, now: now, programs: programs}
 	w.Database = db
 
 	job := newJob()
@@ -283,45 +298,94 @@ func TestPrepareSwitchBack_NewVersionThatNeverStartedNeedsNoCheck(t *testing.T) 
 	}
 }
 
+// A new version that exits at start must not leave PayRam down: its database
+// is started alone, judged, and that container is gone before the previous
+// version starts on the same files.
 func TestPrepareSwitchBack_StoppedNewVersion(t *testing.T) {
-	t.Run("bundled database: it cannot be read, nothing is done", func(t *testing.T) {
-		w, d, db, _, job := failedUpdate(t, migrated)
-		d.containers["payram"] = &fakeContainer{image: newImage, status: "exited", restart: "unless-stopped"}
-
-		outcome, verdict, _ := w.PrepareSwitchBack(context.Background(), job, neverAsked(t))
-		if outcome != StayUnchecked || !strings.Contains(verdict.Reason, "not running") {
-			t.Fatalf("got %d %q", outcome, verdict.Reason)
+	stopped := func(t *testing.T, now *jobs.DatabaseState, status string) (*Switch, *fakeDocker, *fakeDatabase, *jobs.Job) {
+		w, d, db, _, job := failedUpdate(t, now)
+		d.containers["payram"] = &fakeContainer{image: newImage, status: status, restart: "unless-stopped"}
+		return w, d, db, job
+	}
+	gone := func(t *testing.T, d *fakeDocker) {
+		t.Helper()
+		if d.containers["payram-database"] != nil {
+			t.Fatal("the database-only container is still there")
 		}
-		if db.reads != 0 || len(db.restores) != 0 {
-			t.Fatalf("reads %d restores %v", db.reads, db.restores)
-		}
-		if c := d.containers["payram"]; c.running || c.restart != "no" {
-			t.Fatalf("payram = %+v, want it left stopped, unable to start by itself", c)
-		}
-		if c := d.containers["payram-previous"]; c.running {
-			t.Fatal("the previous version must not be started on an unchecked database")
-		}
-	})
-	t.Run("external database: read from the host, restored, switched back", func(t *testing.T) {
-		w, d, db, _, job := failedUpdate(t, migrated)
-		db.bundled = false
-		d.containers["payram"] = &fakeContainer{image: newImage, status: "restarting", restart: "unless-stopped"}
-
-		outcome, _, err := w.PrepareSwitchBack(context.Background(), job, func(DatabaseVerdict) bool { return true })
-		if err != nil || outcome != SwitchBackAfterRestore || len(db.restores) != 1 {
+	}
+	t.Run("it changed nothing: switched back", func(t *testing.T) {
+		w, d, db, job := stopped(t, atBackup, "exited")
+		outcome, _, err := w.PrepareSwitchBack(context.Background(), job, neverAsked(t))
+		if err != nil || outcome != SwitchBackAsIs || len(db.restores) != 0 {
 			t.Fatalf("got %d %v restores %v", outcome, err, db.restores)
 		}
+		gone(t, d)
 		if err := w.Restore(context.Background(), job); err != nil {
 			t.Fatal(err)
 		}
 		assertPayramRuns(t, d, oldImage, "unless-stopped")
 	})
+	t.Run("it migrated: restored through the database-only container, switched back", func(t *testing.T) {
+		w, d, db, job := stopped(t, migrated, "restarting")
+		outcome, _, err := w.PrepareSwitchBack(context.Background(), job, func(DatabaseVerdict) bool { return true })
+		if err != nil || outcome != SwitchBackAfterRestore || len(db.restores) != 1 || !strings.HasPrefix(db.restores[0], "payram-database:") {
+			t.Fatalf("got %d %v restores %v", outcome, err, db.restores)
+		}
+		gone(t, d)
+		if err := w.Restore(context.Background(), job); err != nil {
+			t.Fatal(err)
+		}
+		assertPayramRuns(t, d, oldImage, "unless-stopped")
+	})
+	t.Run("it moved money: left stopped, nothing restored", func(t *testing.T) {
+		w, d, db, job := stopped(t, migratedAndPaid, "exited")
+		outcome, _, _ := w.PrepareSwitchBack(context.Background(), job, neverAsked(t))
+		if outcome != StayMoneyMoved || len(db.restores) != 0 || d.containers["payram"].running || d.containers["payram-previous"].running {
+			t.Fatalf("got %d restores %v", outcome, db.restores)
+		}
+		gone(t, d)
+	})
+	t.Run("its database does not start either: nothing is done", func(t *testing.T) {
+		w, d, db, job := stopped(t, migrated, "exited")
+		db.aloneErr = errors.New("the database stopped while starting (exit code 1)")
+		outcome, verdict, _ := w.PrepareSwitchBack(context.Background(), job, neverAsked(t))
+		if outcome != StayUnchecked || !strings.Contains(verdict.Reason, "could not be started on its own") || db.reads != 0 {
+			t.Fatalf("got %d %q", outcome, verdict.Reason)
+		}
+		if c := d.containers["payram"]; c.running || c.restart != "no" {
+			t.Fatalf("payram = %+v, want it left stopped, unable to start by itself", c)
+		}
+		if d.containers["payram-previous"].running {
+			t.Fatal("the previous version must not be started on an unchecked database")
+		}
+	})
+	t.Run("the database-only container cannot be removed: the previous version is not started", func(t *testing.T) {
+		w, d, _, job := stopped(t, atBackup, "exited")
+		w.Docker = keepsAlone{d}
+		outcome, _, _ := w.PrepareSwitchBack(context.Background(), job, neverAsked(t))
+		if outcome != StayUnchecked {
+			t.Fatalf("got %d", outcome)
+		}
+		if err := w.Restore(context.Background(), job); err == nil || d.containers["payram-previous"].running {
+			t.Fatalf("a second database would run on the same files (err %v)", err)
+		}
+	})
+}
+
+// keepsAlone is a Docker that fails to remove the database-only container.
+type keepsAlone struct{ *fakeDocker }
+
+func (k keepsAlone) Remove(ctx context.Context, name string) error {
+	if name == "payram-database" {
+		return errors.New("removal failed")
+	}
+	return k.fakeDocker.Remove(ctx, name)
 }
 
 // TestPrepareSwitchBack_RestartLoopIsStopped: a container in a restart
 // loop looks running between restarts, and supervisorctl then answers "is
-// restarting". It is stopped, kept from starting again, and, with the
-// database inside it, not judged.
+// restarting". It is stopped, kept from starting again, and judged through its
+// database alone.
 func TestPrepareSwitchBack_RestartLoopIsStopped(t *testing.T) {
 	w, d, db, programs, job := failedUpdate(t, migrated)
 	programs.failOn = "stop"
@@ -329,8 +393,8 @@ func TestPrepareSwitchBack_RestartLoopIsStopped(t *testing.T) {
 	looping := &loopingPrograms{fakePrograms: programs, docker: d}
 	w.Programs = looping
 
-	outcome, verdict, _ := w.PrepareSwitchBack(context.Background(), job, neverAsked(t))
-	if outcome != StayUnchecked || !strings.Contains(verdict.Reason, "not running") || db.reads != 0 {
+	outcome, verdict, _ := w.PrepareSwitchBack(context.Background(), job, func(DatabaseVerdict) bool { return true })
+	if outcome != SwitchBackAfterRestore || db.reads != 1 {
 		t.Fatalf("got %d %q with %d reads", outcome, verdict.Reason, db.reads)
 	}
 	if c := d.containers["payram"]; c.running || c.restart != "no" {

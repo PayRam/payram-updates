@@ -11,8 +11,9 @@ import (
 	"github.com/payram/payram-updater/internal/backup"
 	"github.com/payram/payram-updater/internal/container"
 	"github.com/payram/payram-updater/internal/corecompat"
-	"github.com/payram/payram-updater/internal/dbexec"
+	"github.com/payram/payram-updater/internal/dockerexec"
 	"github.com/payram/payram-updater/internal/jobs"
+	"github.com/payram/payram-updater/internal/logger"
 	"github.com/payram/payram-updater/internal/recovery"
 	"github.com/payram/payram-updater/internal/switchover"
 )
@@ -323,21 +324,69 @@ func (b *answerBox) deliver(id string, restore bool) bool {
 type switchDatabase struct {
 	containers *backup.ContainerBackupExecutor
 	restorer   *backup.Manager
+	docker     *dockerexec.Runner
 }
 
-func (d switchDatabase) IsBundled(ctx context.Context, container string) (bool, error) {
-	target, err := d.containers.ResolveDatabase(ctx, container)
+// aloneStartWait is how long a database left by a version that exited may take
+// to put itself right before it answers.
+const aloneStartWait = 5 * time.Minute
+
+// aloneScript is all a container made by StartAlone runs: PostgreSQL on the
+// bundled database's files, as supervisord starts it, or nothing at all for an
+// external database (the restore needs a container for PayRam's keys folder).
+const aloneScript = `data=/var/lib/payram/db/postgres
+if [ "$1" = bundled ]; then
+  cd / && exec setpriv --reuid=postgres --regid=postgres --init-groups "$(ls -d /usr/lib/postgresql/*/bin | tail -n 1)/postgres" -D "$data" -c listen_addresses=
+fi
+exec sleep infinity`
+
+func (d switchDatabase) StartAlone(ctx context.Context, failed, alone string) error {
+	state, err := container.NewInspector(d.docker.DockerBin, logger.StdLogger()).ExtractRuntimeState(ctx, failed)
 	if err != nil {
-		return false, err
+		return err
 	}
-	return target.Context.Mode == dbexec.DBModeInContainer, nil
+	kind := "external"
+	if container.BundledDatabase(container.EnvValue(state.Env, "POSTGRES_HOST")) {
+		kind = "bundled"
+	}
+	// No network and no restart: nothing in it can reach a chain or come back.
+	args := []string{"run", "-d", "--name", alone, "--restart", "no", "--network", "none", "--volumes-from", failed, "--stop-signal", "INT"}
+	for _, entry := range state.Env {
+		name, _, _ := strings.Cut(entry, "=")
+		args = append(args, "-e", name)
+	}
+	args = append(args, "--entrypoint", "sh", state.Image, "-c", aloneScript, "sh", kind)
+	if err := d.docker.RunWithEnv(ctx, args, state.Env); err != nil {
+		return err
+	}
+	if kind == "external" {
+		return nil
+	}
+	deadline := time.Now().Add(aloneStartWait)
+	for {
+		ready, err := d.docker.Exec(ctx, alone, "pg_isready", "-q", "-h", "/var/run/postgresql")
+		if err == nil && ready.ExitCode == 0 {
+			return nil
+		}
+		if state, stateErr := d.docker.State(ctx, alone); stateErr == nil && !state.Running {
+			return fmt.Errorf("the database stopped while starting (exit code %d)", state.ExitCode)
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("the database did not answer within %s", aloneStartWait)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
 }
 
 func (d switchDatabase) ReadState(ctx context.Context, container string) (*jobs.DatabaseState, error) {
 	return d.containers.ReadDatabaseState(ctx, container)
 }
 
-func (d switchDatabase) RestoreBackup(ctx context.Context, container, backupPath string) (string, error) {
+func (d switchDatabase) RestoreBackup(ctx context.Context, container, backupPath string, alone bool) (string, error) {
 	target, err := d.containers.ResolveDatabase(ctx, container)
 	if err != nil {
 		return "", err
@@ -347,6 +396,7 @@ func (d switchDatabase) RestoreBackup(ctx context.Context, container, backupPath
 		// The update holds the container lock already.
 		ContainerLockHeld: true,
 		Database:          target,
+		NoPrograms:        alone,
 	})
 	if err != nil {
 		return "", err

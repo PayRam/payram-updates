@@ -196,7 +196,7 @@ sudo payram-updater auto-update on      # or off
 payram-updater auto-update status
 ```
 
-When they are on, a new PayRam release installs by itself 24 to 30 hours after this server first sees it. The update is the same as one you start in the dashboard: backup, switch, health check, and back to the previous version if the new one does not start.
+When they are on, a new PayRam release installs by itself 24 to 30 hours after this server first sees it (sooner when PayRam marks it as urgent: at least an hour). The update is the same as one you start in the dashboard: backup, switch, health check, and back to the previous version if the new one does not start.
 
 It does not install, and says why, when:
 

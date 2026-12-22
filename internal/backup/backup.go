@@ -734,6 +734,9 @@ type RestoreOptions struct {
 	// switches back restores into exactly the database its backup came
 	// from. Otherwise it is found from ContainerName and the configuration.
 	Database *ResolvedDatabase
+	// NoPrograms says none of PayRam's programs run in the container the
+	// restore goes through, so there is nothing to stop.
+	NoPrograms bool
 }
 
 // ResolvedDatabase is a database and the executor that reaches it.
@@ -877,9 +880,11 @@ func (m *Manager) RestoreBackup(ctx context.Context, backupPath string, opts Res
 		return nil, fmt.Errorf("the backup file is damaged or incomplete, so nothing was changed: %w", err)
 	}
 
-	startAgain, err := m.stopAppPrograms(ctx, dbCtx.AppContainer, fileExists(KeysArchivePath(backupPath)))
-	if err != nil {
-		return nil, err
+	startAgain := startProgramsAgain(func([]string) ([]string, error) { return nil, nil })
+	if !opts.NoPrograms {
+		if startAgain, err = m.stopAppPrograms(ctx, dbCtx.AppContainer, fileExists(KeysArchivePath(backupPath))); err != nil {
+			return nil, err
+		}
 	}
 	// Programs that stay stopped when the keys could not be restored.
 	var keepStopped []string

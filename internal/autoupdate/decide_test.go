@@ -387,7 +387,10 @@ func TestDecide_BreakpointsDoNotUseUpTheTries(t *testing.T) {
 	info := map[string]string{"3.16.0": allowed, "3.15.1": allowed, "3.15.0": allowed}
 	in := input(readPolicy(t, "3.16.0", info, `,"breakpoints":[{"version":"3.15.0"},{"version":"3.15.1"}]`))
 	in.State = State{Target: "3.16.0", AllowedSince: start.Add(-99 * time.Hour)}
-	for _, reached := range []string{"3.15.0", "3.15.1"} {
+	for i, reached := range []string{"3.15.0", "3.15.1"} {
+		if d := Decide(in); d.Next != reached {
+			t.Fatalf("step %d installs %s, want %s", i, d.Next, reached)
+		}
 		in.State.Attempts++
 		job := &jobs.Job{Source: jobs.SourceAutomatic, State: jobs.JobStateReady, RequestedTarget: "3.16.0", ResolvedTarget: reached}
 		in.State, in.LastJob, in.CurrentVersion = in.State.AfterSuccess(job), job, reached
@@ -429,5 +432,43 @@ func TestDecide_UpToDateSaysThatAPersonIsNeeded(t *testing.T) {
 	in.CurrentVersion, in.State = "3.15.0", State{NeedsPerson: true}
 	if d := Decide(in); d.Status != StatusUpToDate || d.Reason == "" || !d.State.NeedsPerson {
 		t.Fatalf("%+v", d)
+	}
+}
+
+// A release that was switched back is not installed again as the stepping
+// stone of the next one.
+func TestDecide_APausedSteppingStoneStopsTheNextRelease(t *testing.T) {
+	info := map[string]string{"3.16.0": allowed, "3.15.1": allowed, "3.15.0": allowed}
+	in := input(readPolicy(t, "3.16.0", info, `,"breakpoints":[{"version":"3.16.0"}]`))
+	in.State = State{Target: "3.16.0", AllowedSince: start.Add(-99 * time.Hour)}
+	if d := Decide(in); d.Status != StatusDue || d.Next != "3.15.1" {
+		t.Fatalf("%+v installs %s first, want 3.15.1", d, d.Next)
+	}
+	in.State.Paused = []string{"3.15.1"}
+	if d := Decide(in); d.Status != StatusPaused {
+		t.Fatalf("%+v", d)
+	}
+}
+
+// How a release is pulled back (payram-core CONTRIBUTING.md): it leaves the
+// list and latest goes back. Nobody is asked to install it, and the release
+// that repairs it installs by itself where the bad one never ran.
+func TestDecide_AReleasePulledBackLeavesNoTrace(t *testing.T) {
+	fixedShare(t, 0)
+	pulled := readPolicy(t, "3.15.0", map[string]string{"3.15.0": allowed}, "")
+	pulled.Releases = []string{"3.15.0", "3.14.0"}
+	for running, want := range map[string]Status{"3.15.0": StatusUpToDate, "3.15.1": StatusUpToDate, "3.14.0": StatusWaiting} {
+		in := input(pulled)
+		in.CurrentVersion = running
+		if d := Decide(in); d.Status != want || strings.Contains(d.Target, "3.15.1") {
+			t.Errorf("running %s: %+v, want %s", running, d, want)
+		}
+	}
+	fixed := readPolicy(t, "3.16.0", map[string]string{"3.15.0": allowed, "3.16.0": allowed}, "")
+	fixed.Releases = []string{"3.16.0", "3.15.0", "3.14.0"}
+	in := input(fixed)
+	in.CurrentVersion = "3.15.0"
+	if d := Decide(in); d.Status != StatusWaiting || d.Target != "3.16.0" {
+		t.Errorf("the repaired release: %+v", d)
 	}
 }

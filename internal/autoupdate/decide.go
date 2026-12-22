@@ -88,7 +88,7 @@ func runsPreviousVersion(job *jobs.Job) bool {
 		job.FailureCode == jobs.FailureUpgradeRolledBackRestored
 }
 
-const needsPersonReason = "An update needs a person to look at it. Automatic updates start again after an update you start yourself succeeds."
+const needsPersonReason = "An update needs a person to look at it. Automatic updates start again after an update you start from the dashboard succeeds."
 
 // Input is everything a decision depends on.
 type Input struct {
@@ -112,6 +112,10 @@ type Decision struct {
 	InstallAt time.Time `json:"installAt,omitzero"`
 	// Reason is a sentence for the merchant.
 	Reason string `json:"reason,omitempty"`
+
+	// Next is the release to install now: Target, or one PayRam has to pass
+	// on the way to it.
+	Next string `json:"-"`
 
 	State State `json:"-"`
 }
@@ -164,11 +168,9 @@ func Decide(in Input) Decision {
 		d.State = d.State.WithoutWait()
 		return d
 	}
-	// What this update installs first: the next breakpoint on the way, if any.
-	next := target
-	if breakpoint := in.Policy.BreakpointBetween(in.CurrentVersion, target); breakpoint != nil {
-		next = breakpoint.Version
-	}
+	// One step at a time, each with its own backup: the next check goes on.
+	next := in.Policy.NextStep(in.CurrentVersion, target)
+	d.Next = next
 	switch {
 	case d.State.NeedsPerson:
 		return d.paused(needsPersonReason)
@@ -192,7 +194,7 @@ func Decide(in Input) Decision {
 	if d.State.Attempts >= maxAttempts {
 		return d.paused(fmt.Sprintf("The update to %s was tried twice and PayRam still runs %s, so it is not tried again by itself. You can start it yourself once the cause is fixed.", target, in.CurrentVersion))
 	}
-	if last := in.LastJob; last != nil && last.State == jobs.JobStateFailed && (sameVersion(jobTarget(last), target) || sameVersion(jobTarget(last), next)) {
+	if last := in.LastJob; last != nil && last.State == jobs.JobStateFailed && sameVersion(jobTarget(last), next) {
 		// Only a failure that changed nothing gets here.
 		if retryAt := last.UpdatedAt.Add(RetryAfter); retryAt.After(d.InstallAt) {
 			d.InstallAt = retryAt

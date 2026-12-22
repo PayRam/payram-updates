@@ -18,6 +18,7 @@ import (
 	"github.com/payram/payram-updater/internal/history"
 	"github.com/payram/payram-updater/internal/jobs"
 	"github.com/payram/payram-updater/internal/logger"
+	"github.com/payram/payram-updater/internal/manifest"
 	"github.com/payram/payram-updater/internal/policy"
 )
 
@@ -178,11 +179,14 @@ func (s *Server) startAutomaticUpdate(ctx context.Context, decision autoupdate.D
 	defer cancel()
 	plan := s.planWithPolicy(planCtx, &UpgradePlan{
 		Mode:            jobs.JobModeDashboard,
-		RequestedTarget: decision.Target,
+		RequestedTarget: decision.Next,
 	}, signed, current)
 	if plan.State == jobs.JobStateFailed {
 		return fmt.Errorf("%s: %s", plan.FailureCode, plan.Message)
 	}
+	// The manifest is not signed: of it only the image's name counts here, and
+	// planning accepts PayRam's alone. Ports or folders in it are left out.
+	plan.Manifest = &manifest.Manifest{Image: plan.Manifest.Image}
 
 	// Counted before it starts: an updater that dies on the way must not try
 	// again without end.

@@ -249,9 +249,7 @@ func TestPutPayramBack_ALockedContainerThatCannotBeReplacedSaysSo(t *testing.T) 
 // a container that ran at all, even one that is stopped now, must be prepared.
 func TestPutPayramBack_StoppedNewVersionThatRanIsStartedAndPreparedFirst(t *testing.T) {
 	exec := &prepareExec{result: dockerexec.ExecResult{Stdout: []byte(`{"ok":true,"changed":true}` + "\n")}}
-	// An external database: a bundled one cannot be read from a stopped
-	// container, so the check stops there and never gets to the command.
-	srv, docker, job, _ := failedV314UpdateOn(t, &switchBackDatabase{external: true, now: stateAtBackup()}, "exited", exec)
+	srv, docker, job, _ := failedV314UpdateOn(t, &switchBackDatabase{now: stateAtBackup()}, "exited", exec)
 	runFailedSwitchBack(srv, job)
 
 	saved, _ := srv.jobStore.LoadLatest()
@@ -277,7 +275,7 @@ func TestPutPayramBack_StoppedNewVersionThatCannotBeStartedIsNotSwitchedBackBlin
 	}{{"does not start", true, false}, {"database never comes up", false, true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			exec := &prepareExec{notReady: tc.notReady}
-			srv, docker, job, _ := failedV314UpdateOn(t, &switchBackDatabase{external: true, now: stateAtBackup()}, "exited", exec)
+			srv, docker, job, _ := failedV314UpdateOn(t, &switchBackDatabase{now: stateAtBackup()}, "exited", exec)
 			docker.failStart = map[string]bool{}
 			if tc.failStart {
 				docker.failStart["payram"] = true
@@ -310,7 +308,7 @@ func TestPutPayramBack_StoppedNewVersionThatCannotBeStartedIsNotSwitchedBackBlin
 func TestPutPayramBack_StoppedNewVersionOverARestoredDatabaseIsNotStartedAgain(t *testing.T) {
 	// Starting it would run its migrations again over the restored backup.
 	exec := &prepareExec{result: dockerexec.ExecResult{ExitCode: 3}}
-	srv, docker, job, _ := failedV314UpdateOn(t, &switchBackDatabase{external: true, now: stateAtBackup()}, "exited", exec)
+	srv, docker, job, _ := failedV314UpdateOn(t, &switchBackDatabase{now: stateAtBackup()}, "exited", exec)
 	job.DatabaseCheck = jobs.DatabaseCheckRestored
 	srv.jobStore.Save(job)
 	runFailedSwitchBack(srv, job)

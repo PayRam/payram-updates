@@ -395,7 +395,7 @@ func (s *Server) newSwitch() *switchover.Switch {
 		Record:   jobRecorder{store: s.jobStore},
 		Timing:   s.switchTiming,
 		Programs: supervisorPrograms{s: s},
-		Database: switchDatabase{containers: s.containerBackupExec, restorer: s.backupManager},
+		Database: switchDatabase{containers: s.containerBackupExec, restorer: s.backupManager, docker: s.dockerRunner},
 		Exec:     s.dockerRunner,
 		RecreateSpec: func(ctx context.Context, name string) (*container.ContainerSpec, error) {
 			return container.NewInspector(s.config.DockerBin, logger.StdLogger()).SameSpec(ctx, name)

@@ -191,16 +191,7 @@ func (s *Server) planWithPolicy(ctx context.Context, plan *UpgradePlan, policyDa
 
 			if firstGate != nil {
 				// Find the highest release strictly below this gate (the "stepping stone").
-				var capVer *goversion.Version
-				for _, rel := range policyData.Releases {
-					rv, err := policy.ParseVersion(rel)
-					if err != nil || !rv.LessThan(firstGate.ver) {
-						continue
-					}
-					if capVer == nil || rv.GreaterThan(capVer) {
-						capVer = rv
-					}
-				}
+				capVer := policyData.HighestReleaseBelow(firstGate.ver)
 
 				if capVer != nil && capVer.GreaterThan(cur) {
 					// User is below the stepping stone.
