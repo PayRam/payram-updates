@@ -382,6 +382,10 @@ func TestPutPayramBack_APowerCutAroundPrepareRollback(t *testing.T) {
 			if len(exec.prepareCalls()) != 0 {
 				t.Errorf("the command ran again: %v", exec.calls)
 			}
+			saved, _ := srv.jobStore.LoadLatest()
+			if told := strings.Contains(saved.Message, "payram-prepared"); told != (state == jobs.RollbackPrepareStarted) {
+				t.Errorf("what became of the locked container must be said: %s", saved.Message)
+			}
 		})
 	}
 }
