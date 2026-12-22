@@ -309,6 +309,19 @@ scenario_exits_after_migrating() {
     && pass "the database has $OLD's migrations again" || fail "migrations differ from before the update"
 }
 
+# The same across v3.14 (OLD before it, NEW not): a version that stopped without
+# migrating may have changed the login and secrets, so nothing is started.
+scenario_exits_across_v314() {
+  fresh_payram ${OLD}${ARCH} || return
+  HC=600 start_updater
+  run_update 99.0.2
+  wait_job_done 900
+  expect_job FAILED ROLLBACK_PREPARE_REFUSED DOCKER_ERROR
+  expect_container $NAME-updater-dbcheck no
+  [ "$($REAL_DOCKER inspect -f '{{.State.Running}}' $NAME $NAME-previous | sort -u)" = false ] \
+    && pass "neither version runs" || fail "a version runs on a database it may not fit"
+}
+
 scenario_pull_fails() {
   HC=600 start_updater
   local id; id=$($REAL_DOCKER inspect -f '{{.Id}}' $NAME)

@@ -67,9 +67,6 @@ type Timing struct {
 	// MaxRestarts is how many times the container may restart while
 	// starting before it is judged broken.
 	MaxRestarts int
-	// ReadyTimeout is how long a container started only to run a command in
-	// it (StartForPrepare) gets for its database to accept connections.
-	ReadyTimeout time.Duration
 	// AloneRetry is the pause between tries to remove StartAlone's container.
 	AloneRetry time.Duration
 }
@@ -80,7 +77,6 @@ var DefaultTiming = Timing{
 	StableFor:     30 * time.Second,
 	PollInterval:  2 * time.Second,
 	MaxRestarts:   3,
-	ReadyTimeout:  3 * time.Minute,
 }
 
 // Programs runs PayRam's own programs (everything supervisord runs except
@@ -173,9 +169,6 @@ func (w *Switch) timing() Timing {
 	}
 	if t.MaxRestarts <= 0 {
 		t.MaxRestarts = DefaultTiming.MaxRestarts
-	}
-	if t.ReadyTimeout <= 0 {
-		t.ReadyTimeout = DefaultTiming.ReadyTimeout
 	}
 	return t
 }

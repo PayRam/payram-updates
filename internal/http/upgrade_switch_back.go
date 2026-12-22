@@ -101,8 +101,8 @@ func (s *Server) makeDatabaseFitForSwitchBack(ctx context.Context, sw *switchove
 //     was restored into (starting it would run its migrations over the
 //     restored data, and the restore brought back the older secrets): then
 //     only the database's login and the marks of the conversion are;
-//   - the command succeeded (a stopped container that ran is started first,
-//     its database waited for and its programs stopped).
+//   - the command succeeded. A container that ran and is stopped is not started
+//     for it: that would run its migrations.
 //
 // When it cannot be prepared the older version is not started and the job
 // ends with ROLLBACK_PREPARE_REFUSED, saying whether the new version's
@@ -127,7 +127,6 @@ func (s *Server) prepareOlderVersion(ctx context.Context, sw *switchover.Switch,
 		return true
 	}
 
-	startedHere := false
 	if !state.Running {
 		if job.DatabaseCheck == jobs.DatabaseCheckRestored {
 			s.jobStore.AppendLog(fmt.Sprintf("The new version's container is stopped and the backup was restored into the database, which holds the older format again; starting it would run its migrations over the restored data, so only the database login %s expects is set back, and the marks that the database was converted are removed", from))
@@ -139,14 +138,17 @@ func (s *Server) prepareOlderVersion(ctx context.Context, sw *switchover.Switch,
 			}
 			return true
 		}
-		s.jobStore.AppendLog("The new version's container is stopped but has run: starting it so `payram prepare-rollback` can run in it")
-		if err := sw.StartForPrepare(ctx, name); err != nil {
-			s.finishFailed(job, jobs.FailureRollbackPrepareRefused, causeCode, fmt.Sprintf(
-				"The update to %s did not complete (%s), and PayRam could not be made ready to go back to %s: the new version's container %s ran before it failed and is stopped now, and %v. It changed the database login and secrets when it started, which %s cannot use, so the updater did not switch back: PayRam was left on %s, stopped. To go back by hand: `docker start %s`, wait until it is up, run `docker exec %s /payram prepare-rollback` (it must print ok), then contact PayRam support to switch back. Restoring the pre-update backup is a last resort and can send a payout twice if one was sent since the backup was taken: do not do it before talking to PayRam support. The backup is kept at %s.",
-				target, reason, from, recovery.ShellQuote(name), err, from, target, recovery.ShellQuote(name), recovery.ShellQuote(name), backupPathOrUnknown(job.BackupPath)))
-			return false
+		// A start runs its whole start-up, migrations included, on a database just
+		// judged unchanged; and what it changed before it stopped (the login, the
+		// secrets) cannot be told from outside. So a person looks.
+		left := "stopped"
+		if sw.StartAgainAfterCheck(ctx, job, name) {
+			left = "running again"
 		}
-		startedHere = true
+		s.finishFailed(job, jobs.FailureRollbackPrepareRefused, causeCode, fmt.Sprintf(
+			"The update to %s did not complete (%s), and its container %s is not running, so the updater could not make PayRam ready to go back to %s: %s may have changed the database login and secrets when it started, which %s cannot use. The updater did not switch back: PayRam was left on %s, %s. No payment was moved and the backup is kept at %s. Contact PayRam support with the updater log; do not start the older version or restore the backup on your own.",
+			target, reason, recovery.ShellQuote(name), from, target, from, target, left, backupPathOrUnknown(job.BackupPath)))
+		return false
 	}
 
 	prepErr := sw.PrepareRollback(ctx, name)
@@ -171,11 +173,6 @@ func (s *Server) prepareOlderVersion(ctx context.Context, sw *switchover.Switch,
 		default:
 			whereItIs = result.Message + " It runs the new version again; check `docker logs " + recovery.ShellQuote(name) + "` if it does not answer."
 		}
-	case startedHere:
-		if err := sw.Docker.Stop(ctx, name); err != nil {
-			s.jobStore.AppendLog(fmt.Sprintf("Warning: %s could not be stopped again: %v", name, err))
-		}
-		whereItIs = fmt.Sprintf("Nothing was changed; the new version's container %s is stopped, as it was. Start it with `docker start %s`.", recovery.ShellQuote(name), recovery.ShellQuote(name))
 	default:
 		sw.LeaveFailedVersion(ctx, job, name)
 		whereItIs = fmt.Sprintf("Nothing was changed and the new version's container %s keeps running.", recovery.ShellQuote(name))

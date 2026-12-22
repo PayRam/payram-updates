@@ -541,20 +541,29 @@ func (w *Switch) PrepareSwitchBack(ctx context.Context, job *jobs.Job, ask func(
 	}
 	switch outcome {
 	case StayMoneyMoved, StayUnchecked, StayRestoreFailed:
-		if job.StoppedForCheck && verdict.Container != "" {
-			w.logf("Starting the new version again: it was running before the check")
-			if startErr := w.Docker.Start(ctx, verdict.Container); startErr != nil {
-				w.logf("Warning: the new version could not be started again (%s)", shortError(startErr))
-				break
-			}
-			if job.PreviousRestartPolicy != "" {
-				if policyErr := w.Docker.UpdateRestartPolicy(ctx, verdict.Container, job.PreviousRestartPolicy); policyErr != nil {
-					w.logf("Warning: %s does not start again by itself after a reboot (%s)", verdict.Container, shortError(policyErr))
-				}
-			}
-		}
+		w.StartAgainAfterCheck(ctx, job, verdict.Container)
 	}
 	return outcome, verdict, err
+}
+
+// StartAgainAfterCheck starts a new version again that CheckDatabase had to
+// stop although it ran (Job.StoppedForCheck), when PayRam stays on it. It
+// reports whether it did. Only once the container of StartAlone is gone.
+func (w *Switch) StartAgainAfterCheck(ctx context.Context, job *jobs.Job, container string) bool {
+	if !job.StoppedForCheck || container == "" {
+		return false
+	}
+	w.logf("Starting the new version again: it was running before the check")
+	if err := w.Docker.Start(ctx, container); err != nil {
+		w.logf("Warning: the new version could not be started again (%s)", shortError(err))
+		return false
+	}
+	if job.PreviousRestartPolicy != "" {
+		if err := w.Docker.UpdateRestartPolicy(ctx, container, job.PreviousRestartPolicy); err != nil {
+			w.logf("Warning: %s does not start again by itself after a reboot (%s)", container, shortError(err))
+		}
+	}
+	return true
 }
 
 func (w *Switch) prepareSwitchBack(ctx context.Context, job *jobs.Job, ask func(DatabaseVerdict) bool) (SwitchBackOutcome, DatabaseVerdict, error) {
