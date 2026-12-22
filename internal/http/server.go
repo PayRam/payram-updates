@@ -171,7 +171,7 @@ func New(cfg *config.Config, jobStore *jobs.Store) *Server {
 		backupManager:       backupMgr,
 		containerBackupExec: containerBackupExec,
 		historyStore:        history.NewStore(cfg.StateDir),
-		switchTiming:        switchover.Timing{HealthTimeout: time.Duration(cfg.HealthCheckTimeoutSeconds) * time.Second},
+		switchTiming:        switchover.Timing{HealthTimeout: time.Duration(cfg.HealthCheckTimeoutSeconds) * time.Second, PollInterval: switchover.DefaultTiming.PollInterval},
 		heartbeatEvery:      20 * time.Second,
 		selfUpdate:          selfupdate.NewManager(cfg.StateDir, cfg.UpdaterVersion),
 	}

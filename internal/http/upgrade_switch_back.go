@@ -129,6 +129,7 @@ func (s *Server) prepareOlderVersion(ctx context.Context, sw *switchover.Switch,
 			if !s.waitForDocker(ctx, job) {
 				return false
 			}
+			time.Sleep(max(s.switchTiming.PollInterval, time.Millisecond))
 			state, err = sw.Docker.State(ctx, wanted)
 		}
 		if err != nil {
@@ -137,6 +138,9 @@ func (s *Server) prepareOlderVersion(ctx context.Context, sw *switchover.Switch,
 		states[wanted] = state
 	}
 	state := states[name]
+	if job.RollbackPrepare == jobs.RollbackPrepareStarted && states[switchover.PreviousName(name)].Exists && !state.HasStarted {
+		return refused(fmt.Sprintf("%s's own container is not the one the updater left there", target)) // replaced, and cut off before it was saved
+	}
 	if !state.Exists || !states[switchover.PreviousName(name)].Exists {
 		// Without the previous container, it has its own name back already (the
 		// updater stopped after that): what runs there now is the older version.
@@ -203,9 +207,11 @@ func (s *Server) prepareOlderVersion(ctx context.Context, sw *switchover.Switch,
 		}
 		return true
 	}
-	_ = savePrepare(jobs.RollbackPrepareUndoing)
 	var failure *switchover.PrepareRollbackError
 	changed := !errors.As(prepErr, &failure) || failure.Changed
+	if !s.waitForDocker(ctx, job) {
+		return false // the job stays active, for the updater that starts next
+	}
 
 	var whereItIs string
 	switch {
@@ -214,6 +220,7 @@ func (s *Server) prepareOlderVersion(ctx context.Context, sw *switchover.Switch,
 		// start until `payram cancel-rollback`), so it is unlocked and
 		// restarted, or replaced by a new one made from its own settings, and
 		// the message says which.
+		_ = savePrepare(jobs.RollbackPrepareUndoing)
 		result := sw.UndoPrepare(ctx, name, job.PreviousRestartPolicy)
 		s.jobStore.AppendLog(result.Message)
 		switch result.Outcome {
@@ -223,6 +230,7 @@ func (s *Server) prepareOlderVersion(ctx context.Context, sw *switchover.Switch,
 			whereItIs = result.Message + " It runs the new version again; check `docker logs " + recovery.ShellQuote(name) + "` if it does not answer."
 		}
 	default:
+		_ = savePrepare("")
 		sw.LeaveFailedVersion(ctx, job, name)
 		whereItIs = fmt.Sprintf("Nothing was changed and the new version's container %s keeps running.", recovery.ShellQuote(name))
 	}

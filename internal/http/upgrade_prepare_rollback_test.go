@@ -348,15 +348,18 @@ func TestPutPayramBack_ARepairLeavesTheVersionAlreadySwitchedBack(t *testing.T) 
 	}
 }
 
-// Putting the locked container back was cut off: nothing is guessed or started.
+// Putting the locked container back was cut off: nothing is guessed or started,
+// also when that it had begun could not be saved.
 func TestPutPayramBack_ACutOffUndoIsLeftForAPerson(t *testing.T) {
-	srv, docker, job, _ := failedV314UpdateOn(t, &switchBackDatabase{now: stateAtBackup()}, "created", &prepareExec{})
-	job.DatabaseCheck, job.RollbackPrepare = jobs.DatabaseCheckUnchanged, jobs.RollbackPrepareUndoing
-	srv.jobStore.Save(job)
-	runFailedSwitchBack(srv, job)
-	saved, _ := srv.jobStore.LoadLatest()
-	if saved.FailureCode != jobs.FailureRollbackPrepareRefused || docker.did("start payram") || docker.did("start payram-previous") {
-		t.Errorf("job %s, calls %v", saved.FailureCode, docker.calls)
+	for _, prepare := range []string{jobs.RollbackPrepareUndoing, jobs.RollbackPrepareStarted} {
+		srv, docker, job, _ := failedV314UpdateOn(t, &switchBackDatabase{now: stateAtBackup()}, "created", &prepareExec{})
+		job.DatabaseCheck, job.RollbackPrepare = jobs.DatabaseCheckUnchanged, prepare
+		srv.jobStore.Save(job)
+		runFailedSwitchBack(srv, job)
+		saved, _ := srv.jobStore.LoadLatest()
+		if saved.FailureCode != jobs.FailureRollbackPrepareRefused || docker.did("start payram") || docker.did("start payram-previous") {
+			t.Errorf("%s: job %s, calls %v", prepare, saved.FailureCode, docker.calls)
+		}
 	}
 }
 
