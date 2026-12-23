@@ -73,6 +73,8 @@ type InspectResult struct {
 type CheckResult struct {
 	Status  string `json:"status"` // OK, WARNING, FAILED, UNKNOWN
 	Message string `json:"message"`
+	// Details are the numbers behind the message, for the checks that have any.
+	Details *DiskDetails `json:"details,omitempty"`
 }
 
 // Inspector performs read-only system inspection.
@@ -89,6 +91,8 @@ type Inspector struct {
 	updaterVersion string   // this updater's release, for stop points that name a minimum updater
 	releaseOrder   []string // For debug mode version ordering
 	now            func() time.Time
+	backupDir      string // "" leaves the disk check out
+	databaseSize   DatabaseSizeFunc
 }
 
 // WithUpdaterVersion tells the inspector which updater release it speaks for,
@@ -142,6 +146,9 @@ func (i *Inspector) Run(ctx context.Context) *InspectResult {
 	// Check 1: Last upgrade job state
 	i.checkLastJob(result)
 
+	// The disk check runs beside the others, so it does not add to their time.
+	disk := i.startDiskCheck(ctx)
+
 	// Check 2: Docker daemon availability
 	i.checkDockerDaemon(ctx, result)
 
@@ -162,6 +169,12 @@ func (i *Inspector) Run(ctx context.Context) *InspectResult {
 
 	// Check 8: Update availability
 	i.checkUpdateAvailability(ctx, result)
+
+	// Check 9: Free disk space for the next update. It says something about
+	// the next update, not about PayRam: no issue, no change of OverallState.
+	if check := disk(); check != nil {
+		result.Checks["disk"] = *check
+	}
 
 	// Generate recommendations based on state
 	i.generateRecommendations(result, facts)
@@ -1027,8 +1040,11 @@ func (i *Inspector) generateRecommendations(result *InspectResult, facts contain
 		})
 	}
 
-	// If everything is OK
-	if result.OverallState == StateOK && len(result.Recommendations) == 0 {
+	// If everything is OK. A disk check that asks for room is not "no action
+	// required"; its own message says what to do.
+	disk, diskChecked := result.Checks["disk"]
+	diskOK := !diskChecked || disk.Status == "OK"
+	if result.OverallState == StateOK && len(result.Recommendations) == 0 && diskOK {
 		add("none", "System is healthy. No action required.")
 	}
 }
