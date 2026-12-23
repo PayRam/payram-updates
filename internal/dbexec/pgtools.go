@@ -184,6 +184,48 @@ func ClientEnv(password, sslMode string) []string {
 	return env
 }
 
+// systemCABundles are where Linux distributions (and macOS) keep the trusted
+// CAs as one file: Debian/Ubuntu/Alpine, RHEL/Fedora, openSUSE/SLES,
+// macOS/BSD. Go, and so payram-core, trusts the same files. SSL_CERT_FILE,
+// when it names a file, comes first.
+var systemCABundles = []string{"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt",
+	"/etc/ssl/ca-bundle.pem", "/var/lib/ca-certificates/ca-bundle.pem", "/etc/ssl/cert.pem"}
+
+// systemCABundle is this host's file of trusted CAs, or "".
+func systemCABundle() string {
+	for _, bundle := range append([]string{os.Getenv("SSL_CERT_FILE")}, systemCABundles...) {
+		if bundle == "" {
+			continue
+		}
+		if info, err := os.Stat(bundle); err == nil && info.Mode().IsRegular() {
+			return bundle
+		}
+	}
+	return ""
+}
+
+// HostClientEnv is ClientEnv for a PostgreSQL client run on the host against
+// an external database, verifying the server the way payram-core does: with
+// the data folder's CA certificate when there is one (creds.SSLRootCert), else
+// for verify-ca and verify-full with the system's CAs, as pgx does. The bundle
+// file is named: libpq has no "system" before version 16, and allows it with
+// verify-full only. A PGSSLROOTCERT the operator gave the updater itself wins.
+func HostClientEnv(creds DBCreds) []string {
+	env := ClientEnv(creds.Password, creds.SSLMode)
+	if os.Getenv("PGSSLROOTCERT") != "" || !sslModeVerifies(creds.SSLMode) {
+		return env
+	}
+	if creds.SSLRootCert != "" {
+		return append(env, "PGSSLROOTCERT="+creds.SSLRootCert)
+	}
+	if creds.SSLMode == "verify-full" || creds.SSLMode == "verify-ca" {
+		if bundle := systemCABundle(); bundle != "" {
+			return append(env, "PGSSLROOTCERT="+bundle)
+		}
+	}
+	return env
+}
+
 // TruncateOutput trims program output for an error message, keeping at
 // most ~2 KB.
 func TruncateOutput(out []byte) string {

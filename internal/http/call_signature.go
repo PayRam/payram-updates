@@ -110,40 +110,55 @@ func (s *Server) readInstallKey(ctx context.Context) (string, error) {
 // why, for the updater's log; the caller answers callRefused whatever it is.
 // The key is never in an error.
 func (s *Server) verifySignedCall(w http.ResponseWriter, r *http.Request) error {
+	_, err := s.readSignedCall(w, r)
+	return err
+}
+
+// readTrustedCall returns the body of a call made by root's payram-updater
+// command (the CLI token) or signed by PayRam core; an error for any other.
+func (s *Server) readTrustedCall(w http.ResponseWriter, r *http.Request) ([]byte, error) {
+	if s.isRootCLIRequest(r) {
+		return io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBody))
+	}
+	return s.readSignedCall(w, r)
+}
+
+// readSignedCall is verifySignedCall that returns the body it checked.
+func (s *Server) readSignedCall(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 	signature, err := hex.DecodeString(r.Header.Get(callSignatureHeader))
 	if err != nil || len(signature) != sha256.Size {
-		return errors.New("no valid signature header")
+		return nil, errors.New("no valid signature header")
 	}
 	timestamp, err := strconv.ParseInt(r.Header.Get(callTimestampHeader), 10, 64)
 	if err != nil {
-		return errors.New("no valid timestamp header")
+		return nil, errors.New("no valid timestamp header")
 	}
 	now := s.currentTime()
 	signedAt := time.Unix(timestamp, 0)
 	if age := now.Sub(signedAt); age > callWindow || age < -callWindow {
-		return fmt.Errorf("the timestamp is %s from the updater's clock, outside the %s window", age.Round(time.Second), callWindow)
+		return nil, fmt.Errorf("the timestamp is %s from the updater's clock, outside the %s window", age.Round(time.Second), callWindow)
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBody))
 	if err != nil {
-		return errors.New("the body could not be read")
+		return nil, errors.New("the body could not be read")
 	}
 	installKey, err := s.readInstallKey(r.Context())
 	if err != nil || installKey == "" {
-		return errors.New("the install key could not be read from the PayRam container")
+		return nil, errors.New("the install key could not be read from the PayRam container")
 	}
 	key, err := callKey(installKey)
 	if err != nil {
-		return errors.New("the call key could not be derived")
+		return nil, errors.New("the call key could not be derived")
 	}
 	mac := hmac.New(sha256.New, key)
 	mac.Write([]byte(callMessage(r.Method, r.URL.Path, timestamp, body)))
 	if !hmac.Equal(mac.Sum(nil), signature) {
-		return errors.New("the signature does not match")
+		return nil, errors.New("the signature does not match")
 	}
 	// Only a valid signature is remembered, so a forged call cannot use up
 	// the real one.
 	if !s.callsSeen.accept(hex.EncodeToString(signature), now, signedAt.Add(callWindow)) {
-		return errors.New("the signature was already used")
+		return nil, errors.New("the signature was already used")
 	}
-	return nil
+	return body, nil
 }

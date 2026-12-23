@@ -187,6 +187,30 @@ is safe, as dashboard updates do.
 sudo payram-updater run --to 1.7.8
 ```
 
+## Automatic Updates
+
+Off unless you turn them on (in the PayRam dashboard, during a new install, or here):
+
+```bash
+sudo payram-updater auto-update on      # or off
+payram-updater auto-update status
+```
+
+When they are on, a new PayRam release installs by itself 24 to 30 hours after this server first sees it (sooner when PayRam marks it as urgent: at least an hour). The update is the same as one you start in the dashboard: backup, switch, health check, and back to the previous version if the new one does not start.
+
+It does not install, and says why, when:
+
+| Status | Meaning |
+|---|---|
+| `waiting` | the release installs at the time shown |
+| `manual_required` | PayRam marked this release, or one before it, as one you install yourself |
+| `retry_scheduled` | the last try failed before anything changed (a download, disk space); it is tried once more a day later |
+| `paused` | the new version was switched back, or you went back from it, or a failure needs you; the next release starts fresh (after a failure that needs you: once an update you start succeeds), and the dashboard's button always works |
+| `untrusted_policy` | the update policy is not signed by PayRam, or is older than one already seen |
+| `check_failed` | the policy could not be read, PayRam is not answering, or the update could not be prepared |
+
+The checks run every hour. `internal/autoupdate/decide.go` is the one place that decides.
+
 ## Upgrade Modes
 
 **Manual Mode** (default)
@@ -216,9 +240,10 @@ updater first looks at what the new version did to the database:
 - it did not change the database's structure (no migration), or never
   started: PayRam is switched back to the previous version, and every payment
   recorded during the update is kept;
-- it migrated the database and moved no money since the pre-update backup
-  (no payout requested, signed or sent, no sweep started, no gas sent, no
-  deposit wallet deployed, no payment address handed out): the backup is
+- it migrated the database and did nothing a restore would forget since the backup
+  (no payout requested, signed or sent, no Bitcoin sweep started, no gas sent,
+  no deposit wallet deployed, no payment address handed out; other sweeps go
+  to your own wallet and are found again on the blockchain): the backup is
   restored, then PayRam is switched back. What PayRam recorded while the
   failed version ran is removed; PayRam re-reads the blockchain from the
   backup's point, so deposits made meanwhile are found again (their webhooks
@@ -276,7 +301,7 @@ deposit and payout recorded after the backup was taken.
 | Code | Is PayRam running? | What to do |
 |------|--------------------|------------|
 | `UPGRADE_ROLLED_BACK` | Yes, on the version it had before. The new version failed (the cause is shown) without changing the database's structure, and the updater switched back. The database was not restored, so payments recorded during the update are kept. | Nothing to recover. Send the updater logs to PayRam support, then retry later. |
-| `UPGRADE_ROLLED_BACK_RESTORED` | Yes, on the version it had before. The new version failed after migrating the database and had moved no money, so the updater restored the pre-update backup and switched back. | Nothing to restore. Check that recent deposits show up again over the next minutes; send the updater logs to PayRam support, then retry later. |
+| `UPGRADE_ROLLED_BACK_RESTORED` | Yes, on the version it had before. The new version failed after migrating the database and had sent no payout, so the updater restored the pre-update backup and switched back. | Nothing to restore. Check that recent deposits show up again over the next minutes; send the updater logs to PayRam support, then retry later. |
 | `UPGRADE_MONEY_MOVED_NOT_RESTORED` | On the new version, which failed its checks. It migrated the database and moved money, so the updater did not restore or switch back. | Do not restore the backup or start `<name>-previous`. Contact PayRam support. |
 | `UPGRADE_DATABASE_UNCHECKED` | On the new version (maybe stopped). The database could not be read to check it, so the updater did not restore or switch back. | Do not restore the backup or start `<name>-previous`. Contact PayRam support. |
 | `ROLLBACK_PREPARE_REFUSED` | No: the older version was not started. The new version (v3.14 or later) failed its checks, and going back to an older release first needs `payram prepare-rollback` (secrets back in the older format, the database login the older version expects). It was refused, failed or could not run. The job's message says which of four things became of the new version's container: unchanged and running; unchanged and stopped, as it was; changed by the step, which locks the container (it exits at once on every start until `payram cancel-rollback`), so the updater removed the lock and restarted it, or recreated it from the same image and settings (the locked one is kept, stopped, as `<name>-prepared`), and it runs again; or stopped, because neither worked (the message gives the commands to recreate it). | Do not start `<name>-previous` or `<name>-prepared`, and do not restore a backup: the older version could not open its secrets, and a restore can send a payout twice. Contact PayRam support. |
@@ -450,6 +475,17 @@ curl http://127.0.0.1:2567/history
 **System diagnostics**
 ```bash
 curl http://127.0.0.1:2567/upgrade/inspect
+
+# Automatic updates and release notes
+curl http://127.0.0.1:2567/auto-update
+# {"enabled":true,"status":"waiting","target":"3.15.1","installAt":"...","reason":"...","checkedAt":"..."}
+# POST /auto-update/settings {"enabled":true|false}: only PayRam core (signed) or root's
+# `payram-updater auto-update on|off`. Answers like the GET; 400 INVALID_REQUEST, 401 CALL_REFUSED,
+# 500 STATE_UNAVAILABLE (nothing changed)
+curl http://127.0.0.1:2567/releases
+# {"currentVersion":"3.15.0","latest":"3.15.1","releases":[{"version":"3.15.1","publishedAt":"...",
+#   "autoUpdate":true,"manualReason":"...","summary":"...","notesUrl":"...","isNewer":true}]}
+# /history: an "upgrade" event's data has source (automatic or owner) and fromVersion
 ```
 
 ### Two-Phase Upgrade Flow (API)
@@ -531,6 +567,17 @@ gh secret set UPDATER_RELEASE_SIGNING_KEY --repo PayRam/payram-updates < key.pem
 Recommended (the owner's call, not set up here): keep the secret in a GitHub Environment (for example `release`) with required reviewers and a deployment rule that allows only `v*` tags, instead of a repository secret, so that write access to the repository alone cannot sign a release. The release job then names that environment (`environment: release`), and step 3 becomes `gh secret set UPDATER_RELEASE_SIGNING_KEY --env release --repo PayRam/payram-updates < key.pem`.
 
 The release workflow stops (and turns the release back into a draft) when the secret is missing or its public half is not the one in `release_key.go`. Changing the key means a release with the new public key, installed over SSH or signed with the old key, before releases are signed with the new one.
+
+## The update policy's signature
+
+Automatic updates run only on a policy signed with PayRam's **policy key**, a different key from the release key above: it can only choose among published PayRam versions. The policy and its key live in `payram-scripts` (`updater-configs/upgrade-policy.json`, `.sig` and `.pub`; `.github/workflows/update-policy.yml` signs it). The public half is also `SigningPublicKey` in `internal/policy/signature.go`; while that is empty, nothing installs by itself.
+
+```bash
+openssl genpkey -algorithm ed25519 -out policy-key.pem     # keep offline, in two places
+openssl pkey -in policy-key.pem -pubout -outform DER | tail -c 32 | openssl base64 -A
+```
+
+Put the printed value in both places, and the private key in the `UPDATE_POLICY_SIGNING_KEY` secret of the `update-policy` environment in `payram-scripts`.
 
 ## Testing a release
 

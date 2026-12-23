@@ -143,7 +143,16 @@ func (s *Server) lookupCurrentVersion(ctx context.Context) string {
 	if s.versionLookup != nil {
 		return s.versionLookup(ctx)
 	}
-	version, err := s.runningVersion(ctx, s.fetchPolicyInitVersion(ctx))
+	return s.lookupCurrentVersionWith(ctx, s.fetchPolicyInitVersion(ctx))
+}
+
+// lookupCurrentVersionWith is lookupCurrentVersion for a caller that has read
+// the policy already.
+func (s *Server) lookupCurrentVersionWith(ctx context.Context, initVersion string) string {
+	if s.versionLookup != nil {
+		return s.versionLookup(ctx)
+	}
+	version, err := s.runningVersion(ctx, initVersion)
 	if err != nil {
 		logger.Warnf("Server", "lookupCurrentVersion", "Could not tell which version PayRam runs (%v); the breakpoint and downgrade checks are skipped for this request", err)
 		return ""
@@ -628,12 +637,7 @@ func (s *Server) HandleUpgradeRun() http.HandlerFunc {
 		}
 
 		// Planning succeeded - create and execute job
-		jobID := fmt.Sprintf("job-%d", time.Now().UnixNano())
-		job := jobs.NewJob(jobID, mode, req.RequestedTarget)
-		job.ResolvedTarget = plan.ResolvedTarget
-		job.State = jobs.JobStateExecuting
-		job.Message = "Preparing the update"
-		job.UpdatedAt = time.Now().UTC()
+		job := newUpgradeJob(plan, jobs.SourceOwner)
 		job.Attended = req.Attended && s.isRootCLIRequest(r)
 
 		// Save job
@@ -645,7 +649,7 @@ func (s *Server) HandleUpgradeRun() http.HandlerFunc {
 
 		// Log start with source
 		s.jobStore.AppendLog(fmt.Sprintf("Starting upgrade job %s: mode=%s target=%s (resolved: %s) source=%s",
-			jobID, mode, req.RequestedTarget, plan.ResolvedTarget, source))
+			job.JobID, mode, req.RequestedTarget, plan.ResolvedTarget, source))
 
 		// The reply is built before the job starts: from then on the job
 		// belongs to the update goroutine.

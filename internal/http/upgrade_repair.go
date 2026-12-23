@@ -75,6 +75,12 @@ func (s *Server) repairInterruptedUpgrade(ctx context.Context) {
 	job = fresh
 	stopHeartbeat := s.startHeartbeat()
 	defer stopHeartbeat()
+	defer func() {
+		s.recordOutcome(job)
+		if !job.IsActive() {
+			s.noteUpdateEnded(job)
+		}
+	}()
 
 	s.currentPolicyInit = s.fetchPolicyInitVersion(work)
 	sw := s.newSwitch()

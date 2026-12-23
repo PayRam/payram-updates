@@ -67,9 +67,8 @@ type Timing struct {
 	// MaxRestarts is how many times the container may restart while
 	// starting before it is judged broken.
 	MaxRestarts int
-	// ReadyTimeout is how long a container started only to run a command in
-	// it (StartForPrepare) gets for its database to accept connections.
-	ReadyTimeout time.Duration
+	// RetryPause is the pause before a step of the way back is tried again.
+	RetryPause time.Duration
 }
 
 // DefaultTiming is used for every zero field of Switch.Timing.
@@ -78,7 +77,6 @@ var DefaultTiming = Timing{
 	StableFor:     30 * time.Second,
 	PollInterval:  2 * time.Second,
 	MaxRestarts:   3,
-	ReadyTimeout:  3 * time.Minute,
 }
 
 // Programs runs PayRam's own programs (everything supervisord runs except
@@ -106,6 +104,10 @@ type Switch struct {
 	// was never stopped; CheckDatabase stops the new version's while it
 	// reads the database. Nil: programs are never stopped or started.
 	Programs Programs
+	// WaitForDocker returns once Docker answers, or false when the updater is
+	// stopping. With it, a step of the way back that failed is tried again
+	// (TryAgain). Nil: every step has one try.
+	WaitForDocker func(ctx context.Context) bool
 	// Database reaches PayRam's database for CheckDatabase and
 	// RestoreDatabase. Nil: the database cannot be checked.
 	Database Database
@@ -172,9 +174,6 @@ func (w *Switch) timing() Timing {
 	if t.MaxRestarts <= 0 {
 		t.MaxRestarts = DefaultTiming.MaxRestarts
 	}
-	if t.ReadyTimeout <= 0 {
-		t.ReadyTimeout = DefaultTiming.ReadyTimeout
-	}
 	return t
 }
 
@@ -199,6 +198,9 @@ func (w *Switch) save(job *jobs.Job) error {
 // not running is removed (all PayRam data lives in volumes, not containers).
 // A leftover that is running is unexpected; the update is refused.
 func (w *Switch) ClearLeftovers(ctx context.Context, name string) error {
+	if err := w.removeAlone(ctx, name); err != nil {
+		return &StepError{Code: "DOCKER_ERROR", Message: fmt.Sprintf("A container an earlier update left behind is in the way: %v", err)}
+	}
 	for _, leftover := range []string{NextName(name), FailedName(name), PreparedName(name), PreviousName(name)} {
 		state, err := w.Docker.State(ctx, leftover)
 		if err != nil {
@@ -312,6 +314,13 @@ func (w *Switch) Cutover(ctx context.Context, job *jobs.Job, currentImage, curre
 	if err := w.Docker.Start(ctx, name); err != nil {
 		return &StepError{Code: "DOCKER_ERROR", Message: fmt.Sprintf("The new version's container did not start: %s", shortError(err)), Changed: true}
 	}
+	// Not known (an error here) counts as started again later: the safe side.
+	if state, err := w.Docker.State(ctx, name); err == nil {
+		job.NewVersionStartedAt = state.StartedAt
+		if err := w.save(job); err != nil {
+			w.logf("Warning: %v", err)
+		}
+	}
 	return nil
 }
 
@@ -413,6 +422,9 @@ func (w *Switch) WaitHealthy(ctx context.Context, name string, probe Prober, exp
 			}
 			misses++
 			if misses >= 3 {
+				if _, stateErr := w.Docker.State(ctx, name); stateErr != nil {
+					return nil, &StepError{Code: "DOCKER_ERROR", Message: fmt.Sprintf("Docker went away while PayRam was being checked: %s", shortError(stateErr))}
+				}
 				return nil, &StepError{Code: "HEALTHCHECK_FAILED", Message: fmt.Sprintf("PayRam answered once, then stopped answering (%s)", describeHealth(answer, err))}
 			}
 		}
@@ -478,6 +490,9 @@ func (w *Switch) Restore(ctx context.Context, job *jobs.Job) error {
 	job.SwitchStage = jobs.SwitchStageReverting
 	if err := w.save(job); err != nil {
 		w.logf("Warning: %v", err)
+	}
+	if err := w.removeAlone(ctx, name); err != nil {
+		return err
 	}
 
 	prevState, err := w.Docker.State(ctx, previous)

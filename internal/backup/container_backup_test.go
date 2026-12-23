@@ -16,16 +16,25 @@ import (
 // dockerAnswers plays the docker CLI for DockerInspector: daemon up, the
 // container exists, its environment names dbHost, and it runs when running.
 func dockerAnswers(dbHost string, running bool, daemonUp bool) *mockExecutor {
+	return dockerAnswersWithMounts(dbHost, "", running, daemonUp, "[]")
+}
+
+// dockerAnswersWithMounts is dockerAnswers for a container with these mounts
+// (docker inspect's Mounts JSON).
+func dockerAnswersWithMounts(dbHost, sslMode string, running bool, daemonUp bool, mountsJSON string) *mockExecutor {
 	return &mockExecutor{executeFunc: func(ctx context.Context, name string, args []string, env []string) ([]byte, error) {
 		joined := strings.Join(args, " ")
+		envJSON := `["POSTGRES_HOST=` + dbHost + `","POSTGRES_PORT=5432","POSTGRES_DATABASE=payram","POSTGRES_USERNAME=payram","POSTGRES_PASSWORD=s3cret-pw","POSTGRES_SSLMODE=` + sslMode + `","PAYRAM_DATA_DIR=/root/payram"]`
 		switch {
 		case args[0] == "info":
 			if !daemonUp {
 				return []byte("Cannot connect to the Docker daemon at unix:///var/run/docker.sock"), &mockError{msg: "exit status 1"}
 			}
 			return []byte("ok"), nil
+		case strings.Contains(joined, "{{json .Mounts}}"):
+			return []byte(envJSON + "\n" + mountsJSON), nil
 		case strings.Contains(joined, "{{json .Config.Env}}"):
-			return []byte(`["POSTGRES_HOST=` + dbHost + `","POSTGRES_PORT=5432","POSTGRES_DATABASE=payram","POSTGRES_USERNAME=payram","POSTGRES_PASSWORD=s3cret-pw"]`), nil
+			return []byte(envJSON), nil
 		case strings.Contains(joined, "{{.State.Running}}"):
 			if running {
 				return []byte("true\n"), nil
@@ -459,4 +468,58 @@ func TestDockerInspector_NotFoundIgnoresCase(t *testing.T) {
 	if _, err := NewDockerInspector("docker", daemonDown).ContainerExists(context.Background(), "payram"); err == nil {
 		t.Error("a daemon failure must not be reported as a missing container")
 	}
+}
+
+// An external database's backup verifies the server the way PayRam does: the
+// host pg_dump (and pg_restore) get the data folder's CA certificate, found on
+// the host through the container's bind mount, and the container's TLS mode.
+func TestExecuteBackup_ExternalDBVerifiesWithTheDataFolderCA(t *testing.T) {
+	hostData := t.TempDir()
+	caFile := filepath.Join(hostData, "tls", "db-ca.crt")
+	if err := os.MkdirAll(filepath.Dir(caFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(caFile, []byte("-----BEGIN CERTIFICATE-----\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mounts := `[{"Type":"bind","Source":"` + hostData + `","Destination":"/root/payram","Mode":"","RW":true}]`
+	runner := &fakeRunner{handle: postgresTools(nil)}
+	e := newTestContainerBackupExecutor(t, dockerAnswersWithMounts("db.example.com", "verify-full", true, true, mounts), runner)
+
+	result := e.ExecuteBackup(context.Background(), "payram", BackupMeta{FromVersion: "3.14.0", TargetVersion: "3.15.0"})
+	if !result.Success {
+		t.Fatalf("backup failed: %s", result.ErrorMessage)
+	}
+	for _, tool := range []string{"pg_dump", "pg_restore --list"} {
+		env := runner.callsOf(tool)[0].Cmd.Env
+		if !containsString(env, "PGSSLROOTCERT="+caFile) {
+			t.Errorf("%s runs without the CA certificate %s", tool, caFile)
+		}
+	}
+
+	// A linked CA file is ignored, as PayRam ignores it: the backup goes on.
+	if err := os.Remove(caFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/etc/hosts", caFile); err != nil {
+		t.Fatal(err)
+	}
+	runner = &fakeRunner{handle: postgresTools(nil)}
+	e = newTestContainerBackupExecutor(t, dockerAnswersWithMounts("db.example.com", "verify-full", true, true, mounts), runner)
+	result = e.ExecuteBackup(context.Background(), "payram", BackupMeta{FromVersion: "3.14.0", TargetVersion: "3.15.0"})
+	if !result.Success {
+		t.Fatalf("a linked CA file (PayRam ignores it) must not stop the backup: %s", result.ErrorMessage)
+	}
+	if containsString(runner.callsOf("pg_dump")[0].Cmd.Env, "PGSSLROOTCERT="+caFile) {
+		t.Error("the linked file was used")
+	}
+}
+
+func containsString(list []string, want string) bool {
+	for _, s := range list {
+		if s == want {
+			return true
+		}
+	}
+	return false
 }

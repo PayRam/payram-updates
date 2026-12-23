@@ -31,9 +31,12 @@ INSERT INTO withdrawals (status, tx_hash, signed_tx, amount) VALUES ('initiated'
 CREATE TABLE generic_data_stores (id bigserial PRIMARY KEY, type varchar(200) NOT NULL, valid_till timestamptz, data text, status varchar(20) DEFAULT 'active');
 INSERT INTO generic_data_stores (type, valid_till, data) VALUES ('sweep_initiated', '2026-10-26T10:00:00Z', '{"address":"0xd1"}'), ('other', now(), 'x');
 CREATE TABLE internal_blockchain_transactions (id bigserial PRIMARY KEY, tx_hash varchar(200) NOT NULL, status varchar(20) NOT NULL DEFAULT 'sent');
+CREATE TABLE sweep_transactions (id bigserial PRIMARY KEY, status varchar(20) NOT NULL DEFAULT 'pending', tx_hash varchar(200), signed_payload text, previous_tx_hashes text[]);
 CREATE TABLE address_deployments (id bigserial PRIMARY KEY, address varchar(200) NOT NULL, transaction_hash varchar(200), status varchar(20) NOT NULL DEFAULT 'pending');
 CREATE TABLE deposit_addresses (id bigserial PRIMARY KEY, address varchar(200) NOT NULL, status varchar(30) NOT NULL DEFAULT 'active');
 INSERT INTO deposit_addresses (address) VALUES ('0xd1'), ('0xd2');
+CREATE TABLE payment_attempts (id bigserial PRIMARY KEY, status varchar(20) NOT NULL, tx_hash varchar(200) NOT NULL DEFAULT '');
+CREATE TABLE signing_requests (id bigserial PRIMARY KEY, status varchar(20) NOT NULL, tx_hash varchar(200) NOT NULL DEFAULT '');
 CREATE TABLE api_keys (id bigserial PRIMARY KEY, key text);`)
 }
 
@@ -52,11 +55,14 @@ func TestIntegration_DatabaseStateTellsMigrationsFromMoney(t *testing.T) {
 		}
 		return map[string]any{"migrations": state.MigrationIDs, "seeds": state.SeedNames, "schema": state.SchemaDigest, "money": state.MoneyRecords}
 	}
+	if size, err := upgradeBackups.DatabaseSize(ctx, container); err != nil || size < 1<<20 {
+		t.Fatalf("DatabaseSize = %d, %v", size, err)
+	}
 	before := read()
 	if got := before["migrations"]; !reflect.DeepEqual(got, []string{"202601010000", "202605071600"}) {
 		t.Fatalf("migrations = %v", got)
 	}
-	if money := before["money"].(map[string]string); money["withdrawals"] == "" || money["deposit_addresses"] == "" || money["generic_data_stores"] == "" {
+	if money := before["money"].(map[string]string); money["withdrawals"] == "" || money["deposit_addresses"] == "" || money["generic_data_stores"] != "" {
 		t.Fatalf("money records = %v", money)
 	}
 	if _, ok := before["money"].(map[string]string)["internal_blockchain_transactions"]; ok {
@@ -74,6 +80,7 @@ UPDATE generic_data_stores SET data = 'changed' WHERE type = 'other';`)
 
 	t.Run("a migration that adds a column and backfills nothing is structure, not money", func(t *testing.T) {
 		psqlIn(t, container, `ALTER TABLE withdrawals ADD COLUMN tx_hash_history text; ALTER TABLE api_keys ADD COLUMN key_hash text;
+ALTER TABLE withdrawals ADD COLUMN failure_reason text;
 INSERT INTO migrations VALUES ('202606131200');`)
 		now := read()
 		if reflect.DeepEqual(now["migrations"], before["migrations"]) || now["schema"] == before["schema"] {
@@ -84,13 +91,33 @@ INSERT INTO migrations VALUES ('202606131200');`)
 		}
 	})
 
+	t.Run("what the update itself ends, an agent's refused try and sweeps are not money moving", func(t *testing.T) {
+		psqlIn(t, container, `INSERT INTO withdrawals (status, amount) VALUES ('pending', 9);`)
+		was := read()["money"]
+		psqlIn(t, container, `UPDATE withdrawals SET status = 'failed', failure_reason = 'Not sent. This payout was still waiting when PayRam was updated to v3.14, so it was ended. Create it again.' WHERE amount = 9;
+INSERT INTO payment_attempts (status) VALUES ('rejected');
+UPDATE generic_data_stores SET data = '{"address":"0xd1","txHash":"0xsweep"}', valid_till = valid_till + interval '9 hours' WHERE type = 'sweep_initiated';
+INSERT INTO generic_data_stores (type, data, status) VALUES ('sweep_initiated', '{"address":"0xd2"}', 'inactive');
+INSERT INTO sweep_transactions (status) VALUES ('pending');`)
+		if got := read()["money"]; !reflect.DeepEqual(got, was) {
+			t.Fatalf("money records changed:\n got %v\nwant %v", got, was)
+		}
+	})
+
 	for _, tc := range []struct {
 		name, table, sql string
 	}{
+		{"a waiting payout failed, and the merchant told", "withdrawals", `UPDATE withdrawals SET status = 'failed', failure_reason = 'The hot wallet had no funds for 48 hours' WHERE amount = 7`},
+		{"a payout cancelled", "withdrawals", `INSERT INTO withdrawals (id, status, amount) VALUES (900, 'pending', 5)`},
+		{"a cancelled payout is told from a waiting one", "withdrawals", `UPDATE withdrawals SET status = 'cancelled' WHERE id = 900`},
+		{"an agent's payment sent", "payment_attempts", `INSERT INTO payment_attempts (status, tx_hash) VALUES ('sending', '0xagent')`},
+		{"an agent's payment signed", "signing_requests", `INSERT INTO signing_requests (status, tx_hash) VALUES ('sending', '0xagent')`},
 		{"a payout request accepted", "withdrawals", `INSERT INTO withdrawals (status, amount) VALUES ('pending', 3)`},
 		{"a payout re-issued under a new hash", "withdrawals", `UPDATE withdrawals SET tx_hash = '0xbbb', tx_hash_history = '["0xaaa","0xbbb"]' WHERE tx_hash = '0xaaa'`},
 		{"a pending payout signed (on the wire, hash not saved yet)", "withdrawals", `UPDATE withdrawals SET signed_tx = 'f86c...', status = 'initiated' WHERE status = 'pending'`},
-		{"a sweep lock extended after an unclear broadcast", "generic_data_stores", `UPDATE generic_data_stores SET valid_till = valid_till + interval '20 minutes' WHERE type = 'sweep_initiated'`},
+		{"a Bitcoin sweep started, nothing reported yet", "sweep_transactions", `UPDATE sweep_transactions SET status = 'sweep_initiated'`},
+		{"a Bitcoin sweep signed", "sweep_transactions", `UPDATE sweep_transactions SET signed_payload = '0200...'`},
+		{"a Bitcoin sweep sent", "sweep_transactions", `UPDATE sweep_transactions SET tx_hash = 'btc1', status = 'sweep_initiated'`},
 		{"gas sent to a deposit address", "internal_blockchain_transactions", `INSERT INTO internal_blockchain_transactions (tx_hash, status) VALUES ('0xgas', 'pending')`},
 		{"a deposit wallet deployed", "address_deployments", `INSERT INTO address_deployments (address, transaction_hash, status) VALUES ('0xd3', '0xdeploy', 'broadcasted')`},
 		{"a payment address handed out", "deposit_addresses", `INSERT INTO deposit_addresses (address) VALUES ('0xd9')`},
@@ -128,7 +155,8 @@ func TestIntegration_SwitchBackRestoreGoesIntoTheBackupsDatabase(t *testing.T) {
 	}
 
 	// The new version migrates: 3.1.4's EncryptAPIKeys and the column it adds.
-	psqlIn(t, container, `ALTER TABLE api_keys ADD COLUMN key_hash text; INSERT INTO migrations VALUES ('202606131200');`)
+	psqlIn(t, container, `ALTER TABLE api_keys ADD COLUMN key_hash text; ALTER TABLE withdrawals ADD COLUMN failure_reason text;
+INSERT INTO migrations VALUES ('202606131200');`)
 
 	target, err := upgradeBackups.ResolveDatabase(ctx, container)
 	if err != nil {

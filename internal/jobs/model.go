@@ -12,6 +12,16 @@ const (
 	JobModeManual    JobMode = "MANUAL"
 )
 
+// Source says who started a job. Jobs saved by older updaters have none.
+type Source string
+
+const (
+	// SourceOwner: a person, in the dashboard or at the command line.
+	SourceOwner Source = "owner"
+	// SourceAutomatic: the updater itself (see package autoupdate).
+	SourceAutomatic Source = "automatic"
+)
+
 // UpgradeCompletedMessage opens the message of every update that finished. A
 // line may follow it (what the backup holds), so it is matched as a prefix.
 const UpgradeCompletedMessage = "Upgrade completed successfully"
@@ -48,7 +58,7 @@ const (
 	FailureUpgradeRolledBackRestored = "UPGRADE_ROLLED_BACK_RESTORED"
 	// FailureUpgradeMoneyMoved: the new version failed after it had changed
 	// the database AND, since the backup, requested, signed or sent a payout,
-	// started a sweep, sent gas, deployed a deposit wallet or handed out a
+	// started a Bitcoin sweep, sent gas, deployed a deposit wallet or handed out a
 	// payment address. Restoring the backup would forget that (a payout could
 	// be sent twice, a customer's payment go unseen), and the previous version
 	// cannot run on the changed database, so neither was done: PayRam was
@@ -126,7 +136,7 @@ type DatabaseState struct {
 	// adding its ID.
 	SchemaDigest string `json:"schemaDigest"`
 	// MoneyRecords holds, per table, a digest of PayRam's records of money it
-	// moved or may move: payouts requested, signed or sent, sweeps started,
+	// moved or may move: payouts requested, signed or sent, Bitcoin sweeps,
 	// gas sent, deposit wallets deployed, payment addresses handed out (see
 	// backup.ReadDatabaseState). A table missing from the map has no rows.
 	MoneyRecords map[string]string `json:"moneyRecords"`
@@ -159,10 +169,20 @@ type Question struct {
 	Deadline time.Time `json:"deadline"`
 }
 
+// The values of Job.RollbackPrepare.
+const (
+	RollbackPrepareStarted = "started"
+	RollbackPrepareDone    = "done"
+	// RollbackPrepareUndoing: it failed, and the container is being unlocked or
+	// replaced. An updater that starts again then cannot tell how far that got.
+	RollbackPrepareUndoing = "undoing"
+)
+
 // Job represents an update job with its current state.
 type Job struct {
 	JobID           string   `json:"jobId"`
 	Mode            JobMode  `json:"mode"`
+	Source          Source   `json:"source,omitempty"`
 	RequestedTarget string   `json:"requestedTarget"`
 	ResolvedTarget  string   `json:"resolvedTarget"`
 	State           JobState `json:"state"`
@@ -184,9 +204,12 @@ type Job struct {
 
 	// Switch bookkeeping, saved before every step that changes a container
 	// so an interrupted update can be put back (see SwitchStage).
-	ContainerName         string      `json:"containerName,omitempty"`
-	CoreBaseURL           string      `json:"coreBaseUrl,omitempty"`
-	FromVersion           string      `json:"fromVersion,omitempty"`
+	ContainerName string `json:"containerName,omitempty"`
+	CoreBaseURL   string `json:"coreBaseUrl,omitempty"`
+	FromVersion   string `json:"fromVersion,omitempty"`
+	// StartedFrom is the release the whole update began on; FromVersion moves
+	// with each step of an update that passes through another release.
+	StartedFrom           string      `json:"startedFrom,omitempty"`
 	SwitchStage           SwitchStage `json:"switchStage,omitempty"`
 	NextContainer         string      `json:"nextContainer,omitempty"`
 	PreviousContainer     string      `json:"previousContainer,omitempty"`
@@ -196,6 +219,9 @@ type Job struct {
 	// SwitchedAt is when the new container was started; the health check's
 	// window runs from here, also for an updater restarted mid-check.
 	SwitchedAt time.Time `json:"switchedAt,omitempty"`
+	// NewVersionStartedAt is Docker's time of that start. Another time later
+	// means the container was started again (dockerexec.ContainerState.StartedAt).
+	NewVersionStartedAt string `json:"newVersionStartedAt,omitempty"`
 
 	// PreviousPublishesDatabase: the previous container publishes the
 	// bundled database's port (5432) on the host; a switch back keeps that.
@@ -214,6 +240,13 @@ type Job struct {
 	// ProgramsStoppedForCheck are the new version's programs stopped so that
 	// nothing writes while its database is checked and restored.
 	ProgramsStoppedForCheck []string `json:"programsStoppedForCheck,omitempty"`
+	// StoppedForCheck: the new version ran before that check, which kept it
+	// from restarting by itself or stopped it. It is started again if PayRam
+	// stays on it and it does not run (a power cut stops it as well).
+	StoppedForCheck bool `json:"stoppedForCheck,omitempty"`
+	// RollbackPrepare is how far `payram prepare-rollback` got in the new
+	// version's container, which it locks ("" when it did not run).
+	RollbackPrepare string `json:"rollbackPrepare,omitempty"`
 	// SafetyBackupPath is the database as the new version left it, dumped
 	// right before the pre-update backup was restored.
 	SafetyBackupPath string `json:"safetyBackupPath,omitempty"`

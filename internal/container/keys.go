@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path"
+	"runtime"
 	"strings"
 	"time"
 
@@ -117,17 +118,42 @@ func InstallKeyPath(env []string) string { return path.Join(KeysDir(env), Instal
 // gone with the old container, so the key must keep travelling in the
 // environment then.
 func KeysOnMount(state *RuntimeState, dir string) bool {
-	dir = path.Clean(dir)
-	for _, mount := range state.Mounts {
+	return mountHolding(state.Mounts, dir) != nil
+}
+
+// mountHolding is the mount a container path lies in (the deepest one when
+// mounts nest), nil when it is in the container's own writable layer.
+func mountHolding(mounts []Mount, p string) *Mount {
+	p = path.Clean(p)
+	var found *Mount
+	for i, mount := range mounts {
 		dest := path.Clean(mount.Destination)
 		if mount.Destination == "" || dest == "/" {
 			continue
 		}
-		if dir == dest || strings.HasPrefix(dir, dest+"/") {
-			return true
+		if p == dest || strings.HasPrefix(p, dest+"/") {
+			if found == nil || len(dest) > len(path.Clean(found.Destination)) {
+				found = &mounts[i]
+			}
 		}
 	}
-	return false
+	return found
+}
+
+// HostPath is where a container path is on the host, through the mount it
+// lies in. false when it is in no mount, or the mount has no host path.
+func HostPath(mounts []Mount, p string) (string, bool) {
+	mount := mountHolding(mounts, p)
+	if mount == nil || mount.Source == "" {
+		return "", false
+	}
+	source := mount.Source
+	if runtime.GOOS == "darwin" {
+		// Docker Desktop may name the folder as its virtual machine sees it.
+		source = strings.TrimPrefix(source, "/host_mnt")
+	}
+	rest := strings.TrimPrefix(path.Clean(p), path.Clean(mount.Destination))
+	return path.Join(source, rest), true
 }
 
 // keysExecTimeout bounds each command run in the container to look at its keys.
@@ -215,6 +241,11 @@ var SigningPrograms = []string{
 	"erc20-sweep-approval-processor",
 	"broadcast-scw-deposit-wallet-processor",
 }
+
+// SealedMarkNames are the files PayRam writes in the keys folder once v3.14 has
+// converted a database: with them there it refuses every older secret. They
+// must go when that database is an older one again.
+var SealedMarkNames = []string{".cutover-done", ".payouts-sealed", ".power-sealed"}
 
 // PayoutLedgerFiles are the files of the replay ledger, one unit: the log and
 // its length record.

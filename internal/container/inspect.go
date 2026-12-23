@@ -132,14 +132,7 @@ type dockerInspectOutput struct {
 			HostPort string `json:"HostPort"`
 		} `json:"PortBindings"`
 	} `json:"HostConfig"`
-	Mounts []struct {
-		Type        string `json:"Type"`
-		Name        string `json:"Name"`
-		Source      string `json:"Source"`
-		Destination string `json:"Destination"`
-		Mode        string `json:"Mode"`
-		RW          bool   `json:"RW"`
-	} `json:"Mounts"`
+	Mounts          []inspectMount `json:"Mounts"`
 	NetworkSettings struct {
 		Networks map[string]struct {
 			IPAddress  string `json:"IPAddress"`
@@ -298,15 +291,27 @@ func extractPorts(portBindings map[string][]struct {
 	return ports
 }
 
-// extractMounts converts Docker mounts to Mount structs.
-func extractMounts(dockerMounts []struct {
+// inspectMount is one entry of docker inspect's Mounts.
+type inspectMount struct {
 	Type        string `json:"Type"`
 	Name        string `json:"Name"`
 	Source      string `json:"Source"`
 	Destination string `json:"Destination"`
 	Mode        string `json:"Mode"`
 	RW          bool   `json:"RW"`
-}) []Mount {
+}
+
+// ParseMounts reads `docker inspect --format '{{json .Mounts}}'`.
+func ParseMounts(raw []byte) ([]Mount, error) {
+	var dockerMounts []inspectMount
+	if err := json.Unmarshal(raw, &dockerMounts); err != nil {
+		return nil, fmt.Errorf("parse the container's mounts: %w", err)
+	}
+	return extractMounts(dockerMounts), nil
+}
+
+// extractMounts converts Docker mounts to Mount structs.
+func extractMounts(dockerMounts []inspectMount) []Mount {
 	mounts := make([]Mount, len(dockerMounts))
 
 	for i, m := range dockerMounts {
