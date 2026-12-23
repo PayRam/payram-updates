@@ -2,7 +2,10 @@ package http
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -11,6 +14,8 @@ import (
 
 	"github.com/payram/payram-updater/internal/backup"
 	"github.com/payram/payram-updater/internal/config"
+	"github.com/payram/payram-updater/internal/dockerexec"
+	"github.com/payram/payram-updater/internal/inspect"
 	"github.com/payram/payram-updater/internal/jobs"
 	"github.com/payram/payram-updater/internal/logger"
 	"github.com/payram/payram-updater/internal/switchover"
@@ -131,5 +136,48 @@ func TestPreflightChecks_DockerDownComesFirst(t *testing.T) {
 	var step *switchover.StepError
 	if err := s.preflightChecks(context.Background(), nil, "payram"); !errors.As(err, &step) || step.Code != "DOCKER_DAEMON_DOWN" {
 		t.Fatalf("err = %v, want DOCKER_DAEMON_DOWN", err)
+	}
+}
+
+// The check in /upgrade/inspect says FAILED exactly when the pre-flight
+// refuses the update for its disk space.
+func TestUpgradeInspect_DiskAgreesWithThePreflight(t *testing.T) {
+	backupDir := t.TempDir()
+	for name, tc := range map[string]struct {
+		dir, sizeAnswer string
+		wantRefused     bool
+	}{
+		"small database":   {backupDir, "echo 10485760", false},
+		"size not known":   {backupDir, "exit 1", false},
+		"huge database":    {backupDir, "echo 1125899906842624", true},
+		"no backup folder": {filepath.Join(backupDir, "missing"), "echo 10485760", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := diskServer(t, diskDocker(t, tc.sizeAnswer), tc.dir)
+			s.config.TargetContainerName = "payram"
+			s.config.CoreBaseURL = "http://127.0.0.1:1"
+			s.config.FetchTimeoutSeconds = 1
+			s.config.RuntimeManifestURL = writeManifest(t, "payramapp/payram")
+			s.config.PolicyURL = buildPolicyFile(t, "3.10.0", []string{"3.10.0"}, nil)
+			s.dockerRunner = &dockerexec.Runner{DockerBin: s.config.DockerBin, Logger: logger.StdLogger()}
+
+			refused := s.preflightChecks(context.Background(), nil, "payram") != nil
+			w := httptest.NewRecorder()
+			s.HandleUpgradeInspect()(w, httptest.NewRequest(http.MethodGet, "/upgrade/inspect", nil))
+			var result inspect.InspectResult
+			if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+				t.Fatal(err)
+			}
+			check, ok := result.Checks["disk"]
+			if !ok {
+				t.Fatalf("no disk check: %s", w.Body)
+			}
+			if refused != tc.wantRefused || (check.Status == "FAILED") != refused {
+				t.Errorf("pre-flight refused=%v, inspect says %+v", refused, check)
+			}
+			if result.OverallState == inspect.StateBroken {
+				t.Errorf("state %s: %+v", result.OverallState, result.Issues)
+			}
+		})
 	}
 }
