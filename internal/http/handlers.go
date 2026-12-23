@@ -456,7 +456,8 @@ func (s *Server) HandleUpgradeInspect() http.HandlerFunc {
 			s.config.PolicyURL,
 			s.config.RuntimeManifestURL,
 			s.config.DebugVersionMode,
-		).WithUpdaterVersion(s.config.UpdaterVersion)
+		).WithUpdaterVersion(s.config.UpdaterVersion).
+			WithDiskCheck(s.config.Backup.Dir, s.containerBackupExec.DatabaseSize)
 
 		result := inspector.Run(ctx)
 

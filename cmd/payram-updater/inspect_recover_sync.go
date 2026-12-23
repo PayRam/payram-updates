@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/payram/payram-updater/internal/backup"
 	"github.com/payram/payram-updater/internal/config"
 	"github.com/payram/payram-updater/internal/container"
 	"github.com/payram/payram-updater/internal/coreclient"
@@ -141,7 +142,8 @@ func runInspect() {
 		cfg.PolicyURL,
 		cfg.RuntimeManifestURL,
 		cfg.DebugVersionMode,
-	).WithUpdaterVersion(cfg.UpdaterVersion)
+	).WithUpdaterVersion(cfg.UpdaterVersion).
+		WithDiskCheck(cfg.Backup.Dir, backup.NewContainerBackupExecutor(cfg.DockerBin, "pg_dump", cfg.Backup.Dir, log.Default()).DatabaseSize)
 
 	result := inspector.Run(ctx)
 

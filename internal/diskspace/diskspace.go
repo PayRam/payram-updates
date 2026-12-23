@@ -23,6 +23,9 @@ type CheckResult struct {
 	PurposeDesc   string
 	ErrorMessage  string
 	PathNotExists bool
+	// Disk identifies the file system Path is on: folders with the same Disk
+	// share its free space.
+	Disk uint64
 }
 
 // CheckAvailableSpace checks if sufficient disk space is available for the given requirements.
@@ -61,11 +64,18 @@ func checkSinglePath(req SpaceRequirement) CheckResult {
 	}
 
 	// Check if path exists
-	if _, err := os.Stat(req.Path); os.IsNotExist(err) {
+	info, err := os.Stat(req.Path)
+	if os.IsNotExist(err) {
 		result.PathNotExists = true
 		result.ErrorMessage = fmt.Sprintf("path does not exist: %s", req.Path)
 		result.Sufficient = false
 		return result
+	}
+
+	if err == nil {
+		if st, ok := info.Sys().(*syscall.Stat_t); ok {
+			result.Disk = uint64(st.Dev)
+		}
 	}
 
 	// Get filesystem stats

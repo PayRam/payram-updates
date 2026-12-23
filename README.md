@@ -275,6 +275,34 @@ This shows:
 - Current system state (OK, DEGRADED, or BROKEN)
 - Detected issues and their severity
 - Recovery recommendations
+- Whether the next update has enough free disk space (`checks.disk`)
+
+The `disk` check uses the same numbers as the check that stops an update: 1.5
+times the database (at least 1 GB, or 2 GB when its size cannot be read) in the
+backup folder, 4 GB in `/var/lib/docker` and 0.5 GB on `/`.
+
+| Status | Meaning |
+|--------|---------|
+| `OK` | There is enough room. |
+| `WARNING` | An update can start, but the folders that share a disk need more together than is free there, or less than 25% above the need is free. |
+| `FAILED` | An update would stop with `DISK_SPACE_LOW` before changing anything. |
+
+```json
+"disk": {
+  "status": "FAILED",
+  "message": "The next update will not start, there is not enough free disk space: ...",
+  "details": {"path": "/var/lib/payram/backups", "freeGB": 1.2, "needGB": 3}
+}
+```
+
+`details` is about the tightest folder. `needGB` is what that folder needs alone
+when the check `FAILED`, otherwise what all the folders on its disk need
+together. The check is about the next update, not about PayRam: it never changes
+`overallState` and adds no issue or recovery advice (only "No action required" is
+not said while it asks for room). It is left out when a folder
+cannot be read or does not answer in time, and has no `details` when the backup
+folder does not exist. To make room, see
+[Freeing disk space safely](#freeing-disk-space-safely).
 
 ### Check what needs recovering
 ```bash
