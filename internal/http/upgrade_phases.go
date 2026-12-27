@@ -608,42 +608,20 @@ func (s *Server) preflightChecks(ctx context.Context, job *jobs.Job, containerNa
 
 	// Query actual database size for accurate space calculation
 	s.jobStore.AppendLog("Pre-flight: Querying database size...")
-	var backupSpaceGB float64 = 2.0 // Default fallback if query fails
-
 	dbSizeBytes, err := s.containerBackupExec.DatabaseSize(ctx, containerName)
-	if err == nil && dbSizeBytes > 0 {
-		dbSizeGB := float64(dbSizeBytes) / (1024 * 1024 * 1024)
-		// Require 1.5x database size for backup (accounts for compression variation and safety margin)
-		backupSpaceGB = max(dbSizeGB*1.5, 1.0)
-		s.jobStore.AppendLog(fmt.Sprintf("Database size: %.2f GB, requiring %.2f GB backup space (1.5x for safety)", dbSizeGB, backupSpaceGB))
+	if err != nil {
+		dbSizeBytes = 0
+	}
+	need := diskspace.ForUpdate(s.config.Backup.Dir, dbSizeBytes)
+	if need.DatabaseGB > 0 {
+		s.jobStore.AppendLog(fmt.Sprintf("Database size: %.2f GB, requiring %.2f GB backup space (1.5x for safety)", need.DatabaseGB, need.BackupGB))
 	} else {
-		s.jobStore.AppendLog(fmt.Sprintf("Warning: Unable to query database size, assuming %.1f GB for backup space calculation", backupSpaceGB))
+		s.jobStore.AppendLog(fmt.Sprintf("Warning: Unable to query database size, assuming %.1f GB for backup space calculation", need.BackupGB))
 	}
 
 	// Check disk space requirements with dynamic backup space
 	s.jobStore.AppendLog("Pre-flight: Checking disk space availability...")
-	requirements := []diskspace.SpaceRequirement{
-		{
-			Path:          s.config.Backup.Dir,
-			MinFreeGB:     backupSpaceGB,
-			PurposeDesc:   "Backup directory",
-			FailIfMissing: true,
-		},
-		{
-			Path:          "/var/lib/docker",
-			MinFreeGB:     4.0, // ~4GB for typical Payram image
-			PurposeDesc:   "Docker storage",
-			FailIfMissing: false, // Don't fail if custom Docker root
-		},
-		{
-			Path:          "/",
-			MinFreeGB:     0.5, // At least 500MB for general operations
-			PurposeDesc:   "System root",
-			FailIfMissing: true,
-		},
-	}
-
-	results, allSufficient := diskspace.CheckAvailableSpace(requirements)
+	results, allSufficient := diskspace.CheckAvailableSpace(need.Requirements)
 
 	// Log all check results
 	for _, line := range diskspace.FormatCheckResults(results) {
