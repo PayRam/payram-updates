@@ -28,6 +28,10 @@ const (
 	autoUpdateDecisionFor = 10 * time.Minute
 	// historyTypeSettings marks a change of the updater's own settings.
 	historyTypeSettings = "settings"
+	// settingsAnswerWithin is how long a saved setting waits for what it means
+	// (the policy, PayRam's version). PayRam stops waiting after 30 seconds and
+	// then says "not saved" about a setting that is.
+	settingsAnswerWithin = 5 * time.Second
 )
 
 // autoUpdateCache keeps the last decision. mu also makes one check at a time
@@ -36,6 +40,17 @@ type autoUpdateCache struct {
 	mu        sync.Mutex
 	decision  *autoupdate.Decision
 	checkedAt time.Time
+	// wake makes the loop check at once.
+	wake chan struct{}
+}
+
+// wakeAutoUpdate is called when an update ended: the next step of the way to
+// the newest release, if there is one, does not wait for the hour.
+func (s *Server) wakeAutoUpdate() {
+	select {
+	case s.autoUpdate.wake <- struct{}{}:
+	default: // it is about to look, or does not run
+	}
 }
 
 // AutoUpdateResponse is the body of GET /auto-update and of a settings change.
@@ -46,27 +61,41 @@ type AutoUpdateResponse struct {
 	CheckedAt time.Time `json:"checkedAt,omitzero"`
 }
 
-// runAutoUpdateLoop checks every hour whether an update should install by
-// itself, until ctx ends. It always runs: the merchant's setting is read at
+// runAutoUpdateLoop checks whether an update should install by itself, until
+// ctx ends: every hour, and at the time a release was promised for, so "installs
+// now" is never said for an hour. It always runs: the merchant's setting is read at
 // each check, so turning it on or off needs no restart, and while it is off
 // nothing is fetched.
 func (s *Server) runAutoUpdateLoop(ctx context.Context) {
-	ticker := time.NewTicker(autoupdate.CheckEvery)
-	defer ticker.Stop()
 	for {
-		s.runAutoUpdateCheck(ctx)
+		next := time.NewTimer(s.runAutoUpdateCheck(ctx))
 		select {
 		case <-ctx.Done():
+			next.Stop()
 			return
-		case <-ticker.C:
+		case <-next.C:
+		case <-s.autoUpdate.wake:
+			next.Stop()
 		}
 	}
 }
 
-// runAutoUpdateCheck decides once and starts the update when it is due.
-func (s *Server) runAutoUpdateCheck(ctx context.Context) {
+// nextAutoUpdateCheck is how long the loop waits after decision.
+func nextAutoUpdateCheck(decision autoupdate.Decision, now time.Time) time.Duration {
+	if decision.Status == autoupdate.StatusCheckFailed {
+		return autoUpdateDecisionFor
+	}
+	if until := decision.InstallAt.Sub(now); !decision.InstallAt.IsZero() && until < autoupdate.CheckEvery {
+		return max(until, time.Second)
+	}
+	return autoupdate.CheckEvery
+}
+
+// runAutoUpdateCheck decides once, starts the update when it is due, and
+// returns how long to wait before the next check.
+func (s *Server) runAutoUpdateCheck(ctx context.Context) time.Duration {
 	if ctx.Err() != nil {
-		return
+		return autoupdate.CheckEvery
 	}
 	s.autoUpdate.mu.Lock()
 	defer s.autoUpdate.mu.Unlock()
@@ -76,16 +105,18 @@ func (s *Server) runAutoUpdateCheck(ctx context.Context) {
 		logger.Infof("Server", "runAutoUpdateCheck", "Automatic updates: %s %s %s", decision.Status, decision.Target, decision.Reason)
 	}
 	if decision.Status != autoupdate.StatusDue {
-		return
+		return nextAutoUpdateCheck(decision, s.currentTime())
 	}
 	if err := s.startAutomaticUpdate(ctx, decision, signed, current); err != nil {
-		s.autoUpdate.decision = &autoupdate.Decision{
+		decision = autoupdate.Decision{
 			Status: autoupdate.StatusCheckFailed,
 			Target: decision.Target,
 			Reason: fmt.Sprintf("The update to %s could not be prepared, so nothing was changed. It is tried again within an hour.", decision.Target),
 		}
-		logger.Warnf("Server", "runAutoUpdateCheck", "The automatic update to %s was not started: %v; it is checked again in %s", decision.Target, err, autoupdate.CheckEvery)
+		logger.Warnf("Server", "runAutoUpdateCheck", "The automatic update to %s was not started: %v; it is checked again in %s", decision.Target, err, autoUpdateDecisionFor)
+		s.autoUpdate.decision = &decision
 	}
+	return nextAutoUpdateCheck(decision, s.currentTime())
 }
 
 // decideAutoUpdate gathers what the decision depends on, decides, and saves
@@ -104,6 +135,12 @@ func (s *Server) decideAutoUpdate(ctx context.Context) (autoupdate.Decision, *po
 		}
 		s.autoUpdate.decision, s.autoUpdate.checkedAt = &d, in.Now
 		return d
+	}
+	// PayRam may answer a moment later (it starts with the server), so the next
+	// one who asks looks again.
+	notAnswering := func(reason string) autoupdate.Decision {
+		s.autoUpdate.decision, s.autoUpdate.checkedAt = nil, in.Now
+		return autoupdate.Decision{Status: autoupdate.StatusCheckFailed, Reason: reason}
 	}
 	if !in.Enabled {
 		return remember(autoupdate.Decide(in)), nil, ""
@@ -138,7 +175,8 @@ func (s *Server) decideAutoUpdate(ctx context.Context) (autoupdate.Decision, *po
 			return remember(autoupdate.Decision{Status: autoupdate.StatusCheckFailed, Reason: sentence(err.Error()) + ", so no update is started by itself. Nothing is lost; please contact PayRam support."}), nil, ""
 		} else if err != nil {
 			// Never on top of a PayRam that is stopped or not answering.
-			return remember(autoupdate.Decision{Status: autoupdate.StatusCheckFailed, Reason: "PayRam is not answering, so no update is started by itself."}), nil, ""
+			logger.Warnf("Server", "decideAutoUpdate", "PayRam's version could not be read: %v", err)
+			return notAnswering("PayRam is not answering, so no update is started by itself."), nil, ""
 		}
 	}
 
@@ -358,7 +396,9 @@ func (s *Server) HandleAutoUpdateSettings() http.HandlerFunc {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "The updater could not save the setting. Nothing was changed.", "code": "STATE_UNAVAILABLE"})
 			return
 		}
-		writeJSON(w, http.StatusOK, s.autoUpdateStatus(r.Context()))
+		ctx, cancel := context.WithTimeout(r.Context(), settingsAnswerWithin)
+		defer cancel()
+		writeJSON(w, http.StatusOK, s.autoUpdateStatus(ctx))
 	}
 }
 

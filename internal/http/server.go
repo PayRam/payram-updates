@@ -68,6 +68,9 @@ type Server struct {
 	shuttingDown   atomic.Bool
 	upgradeWg      sync.WaitGroup
 
+	// programsWait is how long PayRam's programs are watched after they were
+	// started again (zero = backup.DefaultProgramsWait).
+	programsWait backup.ProgramsWait
 	// switchTiming is how patient the container switch is (zero = defaults).
 	switchTiming switchover.Timing
 	// heartbeatEvery is how often a running job's UpdatedAt is refreshed.
@@ -216,6 +219,7 @@ func New(cfg *config.Config, jobStore *jobs.Store) *Server {
 		IdleTimeout:       2 * time.Minute,
 	}
 
+	s.autoUpdate.wake = make(chan struct{}, 1)
 	return s
 }
 
@@ -394,6 +398,7 @@ func (s *Server) recordHistory(event history.Event) {
 // job saying so (see runUpgrade).
 func (s *Server) executeUpgrade(job *jobs.Job, plan *UpgradePlan) {
 	defer s.upgradeWg.Done()
+	defer s.wakeAutoUpdate() // once the slot is free
 	defer s.releaseUpgradeSlot()
 	ctx := context.Background()
 

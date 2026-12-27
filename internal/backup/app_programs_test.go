@@ -14,9 +14,7 @@ import (
 // The check that PayRam's programs came back runs in every restore test:
 // keep it short there.
 func init() {
-	programsRunningWithin = 300 * time.Millisecond
-	programsSettle = 0
-	programsPollEvery = 10 * time.Millisecond
+	programsWait = ProgramsWait{RunningWithin: 300 * time.Millisecond, PollEvery: 10 * time.Millisecond}
 }
 
 // statusAfterStart answers supervisorctl status with before until a start,

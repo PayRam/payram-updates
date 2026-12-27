@@ -48,6 +48,7 @@ func (s *Server) repairInterruptedUpgrade(ctx context.Context) {
 	defer func() {
 		s.repairing.Store(false)
 		s.releaseUpgradeSlot()
+		s.wakeAutoUpdate()
 		s.upgradeWg.Done()
 	}()
 
@@ -88,6 +89,10 @@ func (s *Server) repairInterruptedUpgrade(ctx context.Context) {
 	if job.ContainerName == "" {
 		s.repairJobFromOlderUpdater(work, job)
 		return
+	}
+
+	if job.CoreBaseURL == "" { // a restore from the command line does not save it
+		job.CoreBaseURL = s.currentCoreBaseURL(work, job.ContainerName)
 	}
 
 	if job.SwitchStage == jobs.SwitchStageSwitched || job.SwitchStage == jobs.SwitchStageVerified {

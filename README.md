@@ -204,12 +204,12 @@ It does not install, and says why, when:
 |---|---|
 | `waiting` | the release installs at the time shown |
 | `manual_required` | PayRam marked this release, or one before it, as one you install yourself |
-| `retry_scheduled` | the last try failed before anything changed (a download, disk space); it is tried once more a day later |
+| `retry_scheduled` | the last try failed before anything changed (a download, disk space, the backup, Docker); it is tried once more a day later |
 | `paused` | the new version was switched back, or you went back from it, or a failure needs you; the next release starts fresh (after a failure that needs you: once an update you start succeeds), and the dashboard's button always works |
 | `untrusted_policy` | the update policy is not signed by PayRam, or is older than one already seen |
-| `check_failed` | the policy could not be read, PayRam is not answering, or the update could not be prepared |
+| `check_failed` | the policy could not be read, PayRam is not answering, the last update stopped before it finished, or the update could not be prepared |
 
-The checks run every hour. `internal/autoupdate/decide.go` is the one place that decides.
+The checks run every hour, at the time a waiting release was promised for, and when an update ended. `internal/autoupdate/decide.go` is the one place that decides.
 
 ## Upgrade Modes
 
@@ -275,6 +275,34 @@ This shows:
 - Current system state (OK, DEGRADED, or BROKEN)
 - Detected issues and their severity
 - Recovery recommendations
+- Whether the next update has enough free disk space (`checks.disk`)
+
+The `disk` check uses the same numbers as the check that stops an update: 1.5
+times the database (at least 1 GB, or 2 GB when its size cannot be read) in the
+backup folder, 4 GB in `/var/lib/docker` and 0.5 GB on `/`.
+
+| Status | Meaning |
+|--------|---------|
+| `OK` | There is enough room. |
+| `WARNING` | An update can start, but the folders that share a disk need more together than is free there, or less than 25% above the need is free. |
+| `FAILED` | An update would stop with `DISK_SPACE_LOW` before changing anything. |
+
+```json
+"disk": {
+  "status": "FAILED",
+  "message": "The next update will not start, there is not enough free disk space: ...",
+  "details": {"path": "/var/lib/payram/backups", "freeGB": 1.2, "needGB": 3}
+}
+```
+
+`details` is about the tightest folder. `needGB` is what that folder needs alone
+when the check `FAILED`, otherwise what all the folders on its disk need
+together. The check is about the next update, not about PayRam: it never changes
+`overallState` and adds no issue or recovery advice (only "No action required" is
+not said while it asks for room). It is left out when a folder
+cannot be read or does not answer in time, and has no `details` when the backup
+folder does not exist. To make room, see
+[Freeing disk space safely](#freeing-disk-space-safely).
 
 ### Check what needs recovering
 ```bash
