@@ -47,6 +47,20 @@ type ProgramsNotRunningError struct {
 	Container string
 	// States are the programs that are not RUNNING, by name.
 	States map[string]string
+	// Cause is what supervisorctl start said, when it failed.
+	Cause error
+}
+
+// PayramDown reports whether PayRam itself is down: its API, or the Redis that
+// every program needs. Any other program can keep stopping for a reason of its
+// own (a blockchain node that does not answer).
+func (e *ProgramsNotRunningError) PayramDown() bool {
+	for name, state := range e.States {
+		if state == "UNKNOWN" || isRedis(name) || strings.Contains(name, "payram-core") {
+			return true
+		}
+	}
+	return false
 }
 
 // Names are the programs that are not RUNNING, sorted.
@@ -69,8 +83,12 @@ func (e *ProgramsNotRunningError) Error() string {
 	for _, name := range e.Names() {
 		listed = append(listed, name+" ("+e.States[name]+")")
 	}
-	return fmt.Sprintf("PayRam's programs did not all come back: %s %s not running, even if /health says ok. Start them with: %s",
-		strings.Join(listed, ", "), map[bool]string{true: "is", false: "are"}[len(listed) == 1], e.Command())
+	said := ""
+	if e.Cause != nil {
+		said = fmt.Sprintf(" (%v)", e.Cause)
+	}
+	return fmt.Sprintf("PayRam's programs did not all come back%s: %s %s not running, even if /health says ok. Start them with: %s",
+		said, strings.Join(listed, ", "), map[bool]string{true: "is", false: "are"}[len(listed) == 1], e.Command())
 }
 
 // isRedis says a supervisord program is PayRam's Redis, which every other
@@ -185,13 +203,14 @@ func StartPrograms(ctx context.Context, supervisorctl Supervisorctl, containerNa
 			rest = append(rest, name)
 		}
 	}
+	// One that does not start keeps none of the others down.
+	var cause error
 	for _, batch := range [][]string{redis, rest} {
 		if len(batch) == 0 {
 			continue
 		}
 		if _, err := supervisorctl(ctx, append([]string{"start"}, batch...)...); err != nil {
-			return fmt.Errorf("PayRam's programs (%s) could not be started again: %v. Start them with: docker exec %s supervisorctl start %s",
-				strings.Join(names, ", "), err, containerName, strings.Join(names, " "))
+			cause = errors.Join(cause, err)
 		}
 	}
 
@@ -218,8 +237,9 @@ func StartPrograms(ctx context.Context, supervisorctl Supervisorctl, containerNa
 		if len(notRunning) == 0 && elapsed >= wait.Settle {
 			return nil
 		}
-		if elapsed >= wait.RunningWithin {
-			return &ProgramsNotRunningError{Container: containerName, States: notRunning}
+		unreadable := err != nil && !parsed && cause != nil // supervisorctl itself does not work
+		if elapsed >= wait.RunningWithin || unreadable {
+			return &ProgramsNotRunningError{Container: containerName, States: notRunning, Cause: cause}
 		}
 		time.Sleep(wait.PollEvery)
 	}

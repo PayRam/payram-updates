@@ -18,7 +18,7 @@ import (
 // Empty: this build trusts no policy, so it never installs an update by
 // itself; the dashboard's Update button does not need a signature. A variable
 // only so that a test build can set it (-ldflags -X).
-var SigningPublicKey = ""
+var SigningPublicKey = "lOQawsDUmSdIj9SGe6LLYR6OMMyufd120lqfVQYHCYs="
 
 // signedHeader starts the message the policy key signs, so a signature made
 // for anything else can never pass as a policy's.

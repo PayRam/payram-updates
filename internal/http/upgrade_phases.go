@@ -115,6 +115,7 @@ func (s *Server) runUpgrade(ctx context.Context, job *jobs.Job, plan *UpgradePla
 			// The step before is finished. Until this one creates its container,
 			// a failure (a download) or a restart finds PayRam unchanged.
 			job.SwitchStage, job.SwitchedAt = jobs.SwitchStageNone, time.Time{}
+			job.QuiescedPrograms = nil // they were the version's before this one
 			if err := s.jobStore.Save(job); err != nil {
 				s.failBeforeChange(job, "STATE_SAVE_FAILED", fmt.Sprintf("Could not save the update's progress: %v", err))
 				return
@@ -676,7 +677,9 @@ func (s *Server) supervisorctlStop(ctx context.Context, containerName string, pr
 }
 
 // supervisorctlStart starts programs inside the container and sees that they
-// stay up (backup.StartPrograms, as after a restore). A program that is
+// stay up (backup.StartPrograms, as after a restore); those that do not are
+// started once more. An error means PayRam itself is down, and the caller
+// restarts the container. A program that is
 // already running is fine: after a partial stop, starting everything that
 // was stopped is the way back.
 func (s *Server) supervisorctlStart(ctx context.Context, containerName string, programs []string) error {
@@ -687,7 +690,7 @@ func (s *Server) supervisorctlStart(ctx context.Context, containerName string, p
 	if wait == (backup.ProgramsWait{}) {
 		wait = backup.DefaultProgramsWait
 	}
-	return backup.StartPrograms(ctx, func(ctx context.Context, args ...string) (string, error) {
+	supervisorctl := func(ctx context.Context, args ...string) (string, error) {
 		if args[0] == "status" {
 			return s.supervisorctlStatus(ctx, containerName)
 		}
@@ -697,7 +700,19 @@ func (s *Server) supervisorctlStart(ctx context.Context, containerName string, p
 			return string(output), fmt.Errorf("supervisorctl start failed: %w: %s", err, strings.TrimSpace(string(output)))
 		}
 		return string(output), nil
-	}, containerName, programs, wait)
+	}
+	err := backup.StartPrograms(ctx, supervisorctl, containerName, programs, wait)
+	var down *backup.ProgramsNotRunningError
+	if !errors.As(err, &down) {
+		return err
+	}
+	err = backup.StartPrograms(ctx, supervisorctl, containerName, down.Names(), wait)
+	if errors.As(err, &down) && !down.PayramDown() {
+		// Restarting PayRam would take it offline and not help this one.
+		s.jobStore.AppendLog(fmt.Sprintf("Warning: %v", down))
+		return nil
+	}
+	return err
 }
 
 // allStarted reports whether supervisorctl's output says every program is

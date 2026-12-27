@@ -221,7 +221,7 @@ func Decide(in Input) Decision {
 			d.InstallAt = retryAt
 		}
 		d.Status = StatusRetryScheduled
-		d.Reason = fmt.Sprintf("The update to %s failed and PayRam was not changed. It is tried once more.", target)
+		d.Reason = fmt.Sprintf("The update to %s failed and PayRam still runs %s. It is tried once more.", target, in.CurrentVersion)
 	}
 
 	if !in.Now.Before(d.InstallAt) {
