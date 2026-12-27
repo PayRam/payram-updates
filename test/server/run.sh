@@ -31,7 +31,7 @@ sign_policy() { # SEQUENCE LATEST
 import json,sys
 latest=sys.argv[2]
 print(json.dumps({"schema_version":1,"sequence":int(sys.argv[1]),"latest":latest,"updater_api_init_version":"1.9.6","arch_support":{"arm64":"1.9.1"},"breakpoints":[],
- "releases":list(dict.fromkeys([latest,"99.0.2","99.0.1","3.14.0","3.13.0"])),"release_info":{latest:{"auto_update":"allowed","summary":"x"}}}))
+ "releases":list(dict.fromkeys([latest,"99.0.2","99.0.1","3.14.1","3.13.0"])),"release_info":{latest:{"auto_update":"allowed","summary":"x"}}}))
 PY
   { printf 'payram-update-policy v1\n'; cat $policy; } > /tmp/built/message
   openssl pkeyutl -sign -inkey /tmp/built/policy-key.pem -rawin -in /tmp/built/message -out /tmp/built/signature && openssl base64 -A -in /tmp/built/signature > $policy.sig
@@ -60,7 +60,7 @@ as_before 3.13.0
 
 step "an update nobody started, from a signed policy, downloaded from Docker Hub"
 check "the build with a key installs" install_updater v8.0.1
-sign_policy 1 3.14.0; set_env POLICY_URL $policy; systemctl restart payram-updater; updater_up
+sign_policy 1 3.14.1; set_env POLICY_URL $policy; systemctl restart payram-updater; updater_up
 check "it waits first" bash -c "sleep 5; payram-updater auto-update status | grep -q 'Status: *waiting'"
 payram-updater auto-update status | sed 's/^/     /'
 systemctl stop payram-updater
@@ -70,26 +70,26 @@ d=json.load(open(sys.argv[1])); d["allowedSince"]=(datetime.datetime.fromisoform
 PY
 systemctl start payram-updater; updater_up; for _ in $(seq 120); do [ -n "$(job jobId)" ] && break; sleep 1; done; wait_job
 ended ""
-as_before 3.14.0
+as_before 3.14.1
 check "the history says it was automatic" bash -c "curl -s '$api/history?type=upgrade' | grep -q '\"source\":\"automatic\"'"
 
 step "broken releases, from a registry of this server"
 docker inspect -f '{{.Config.Image}}' payram > /tmp/built/good-image
 docker run -d --name registry --restart always -p 127.0.0.1:5000:5000 registry:2 >/dev/null; sleep 3
-printf '%s\n' "FROM payramapp/payram:3.14.0" 'RUN sed -i "s#location /api/v1/ {#location /api/v1-disabled/ {#" /etc/nginx/payram-locations.conf' | docker build -q -t localhost:5000/payram:99.0.1 - >/dev/null
+printf '%s\n' "FROM payramapp/payram:3.14.1" 'RUN sed -i "s#location /api/v1/ {#location /api/v1-disabled/ {#" /etc/nginx/payram-locations.conf' | docker build -q -t localhost:5000/payram:99.0.1 - >/dev/null
 docker push -q localhost:5000/payram:99.0.1 >/dev/null; docker rmi localhost:5000/payram:99.0.1 >/dev/null
 sign_policy 2 99.0.1; payram-updater auto-update off >/dev/null; set_env IMAGE_REPO_OVERRIDE localhost:5000/payram; set_env TARGET_CONTAINER_NAME payram; set_env HEALTH_CHECK_TIMEOUT_SECONDS 90; systemctl restart payram-updater; updater_up
 update_to 99.0.1; wait_job; ended UPGRADE_ROLLED_BACK
-as_before 3.14.0
+as_before 3.14.1
 
 step "the updater is killed in the middle: systemd starts it, and it puts PayRam back"
 update_to 99.0.1; check "it was checking the new version" wait_verifying
 systemctl kill -s KILL payram-updater; sleep 15; check "systemd started it again" updater_up; wait_job; ended UPGRADE_ROLLED_BACK
-as_before 3.14.0
+as_before 3.14.1
 
 step "Docker restarts in the middle"
 update_to 99.0.1; check "it was checking the new version" wait_verifying; systemctl restart docker; sleep 5; wait_job; ended UPGRADE_ROLLED_BACK
-as_before 3.14.0
+as_before 3.14.1
 
 # docker_away_at TEXT TARGET: Docker goes away for a minute once the update says TEXT.
 docker_away_at() {
@@ -100,18 +100,18 @@ docker_away_at() {
 }
 step "Docker is away while the updater looks at the database"
 docker_away_at "Checking whether the new version" 99.0.1; ended UPGRADE_ROLLED_BACK
-as_before 3.14.0
+as_before 3.14.1
 
 step "Docker is away while the old version is switched back"
 docker_away_at "Putting PayRam" 99.0.1; ended UPGRADE_ROLLED_BACK
-as_before 3.14.0
+as_before 3.14.1
 
 step "Docker is away right after the old version was started again"
 sleep 10; update_to 99.0.1; check "it was checking the new version" wait_verifying
 seen=no; for _ in $(seq 1500); do [ "$(docker inspect -f '{{.Config.Image}} {{.State.Running}}' payram 2>/dev/null)" = "$(cat /tmp/built/good-image) true" ] && { seen=yes; break; }; sleep 0.1; done
 systemctl stop docker.socket docker; check "the old version had just started" test "$seen" = yes
 sleep 60; systemctl start docker; wait_job 180; ended UPGRADE_ROLLED_BACK
-as_before 3.14.0
+as_before 3.14.1
 
 step "Docker is away, and the backup has to be restored"
 mkdir -p /tmp/built/changed
@@ -125,20 +125,20 @@ docker build -q -t localhost:5000/payram:99.0.2 /tmp/built/changed >/dev/null &&
 sign_policy 3 99.0.2
 for round in 1 2 3; do
   docker_away_at "Checking whether the new version" 99.0.2; ended UPGRADE_ROLLED_BACK_RESTORED
-  as_before 3.14.0; check "the new version's change is gone ($round)" test "$(query "select count(*) from information_schema.tables where table_name='changed'")" = 0
+  as_before 3.14.1; check "the new version's change is gone ($round)" test "$(query "select count(*) from information_schema.tables where table_name='changed'")" = 0
   query "drop table if exists changed" >/dev/null
 done
 
 step "today's installer updates PayRam on a server with this updater"
 sed -i '/^IMAGE_REPO_OVERRIDE=/d; /^TARGET_CONTAINER_NAME=/d' /etc/payram/updater.env; systemctl restart payram-updater; updater_up
-bash scripts-main/setup_payram.sh --update --yes --tag=3.14.0 </dev/null > update.log 2>&1; code=$?
+bash scripts-main/setup_payram.sh --update --yes --tag=3.14.1 </dev/null > update.log 2>&1; code=$?
 check "it succeeds" test "$code" = 0; [ "$code" = 0 ] || tail -25 update.log
-as_before 3.14.0
+as_before 3.14.1
 check "an updater still runs" updater_up; echo "     $(payram-updater version 2>/dev/null | head -1)"
 
 step "the next installer on a new server, before the new updater is released"
 printf 'DELETE\n' | bash scripts-main/setup_payram.sh --reset > reset.log 2>&1
-PAYRAM_AUTO_UPDATE=yes bash scripts-next/setup_payram.sh --mainnet --unattended --tag=3.14.0 </dev/null > next.log 2>&1; code=$?
+PAYRAM_AUTO_UPDATE=yes bash scripts-next/setup_payram.sh --mainnet --unattended --tag=3.14.1 </dev/null > next.log 2>&1; code=$?
 check "it succeeds" test "$code" = 0; [ "$code" = 0 ] || tail -25 next.log
 check "PayRam is healthy" healthy; grep -i "automatic updates" next.log | sed 's/\x1b\[[0-9;]*m//g; s/^/     /'
 check "it does not say they are on" bash -c "! grep -q '✅ Automatic updates are on' next.log"
