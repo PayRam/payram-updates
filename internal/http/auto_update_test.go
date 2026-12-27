@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/payram/payram-updater/internal/autoupdate"
+	"github.com/payram/payram-updater/internal/backup"
 	"github.com/payram/payram-updater/internal/cli"
 	"github.com/payram/payram-updater/internal/config"
 	"github.com/payram/payram-updater/internal/container"
@@ -419,5 +421,98 @@ func TestInstallerIsPuttingDataBack(t *testing.T) {
 	}
 	if installerIsPuttingDataBack(&container.RuntimeState{}) {
 		t.Fatal("a container without a data mount has no installer folder")
+	}
+}
+
+// "Installs now" was shown for up to an hour, because the loop looked on the
+// hour and not at the time the merchant was told.
+func TestAutoUpdate_LooksAtThePromisedTime(t *testing.T) {
+	now := time.Now().UTC()
+	for name, c := range map[string]struct {
+		decision autoupdate.Decision
+		want     time.Duration
+	}{
+		"far away":        {autoupdate.Decision{Status: autoupdate.StatusWaiting, InstallAt: now.Add(20 * time.Hour)}, autoupdate.CheckEvery},
+		"within the hour": {autoupdate.Decision{Status: autoupdate.StatusWaiting, InstallAt: now.Add(7 * time.Minute)}, 7 * time.Minute},
+		"just passed":     {autoupdate.Decision{Status: autoupdate.StatusRetryScheduled, InstallAt: now.Add(-time.Minute)}, time.Second},
+		"could not look":  {autoupdate.Decision{Status: autoupdate.StatusCheckFailed}, autoUpdateDecisionFor},
+		"nothing to do":   {autoupdate.Decision{Status: autoupdate.StatusUpToDate}, autoupdate.CheckEvery},
+		"off":             {autoupdate.Decision{Status: autoupdate.StatusOff}, autoupdate.CheckEvery},
+	} {
+		if got := nextAutoUpdateCheck(c.decision, now); got != c.want {
+			t.Errorf("%s: next check in %s, want %s", name, got, c.want)
+		}
+	}
+}
+
+// An update that ended wakes the loop once; a start that failed does not, or
+// the loop would try without a pause.
+func TestAutoUpdate_AnEndedUpdateWakesTheLoop(t *testing.T) {
+	rig := newAutoUpdateRig(t, true)
+	rig.check(t)
+	rig.clock = rig.clock.Add(48 * time.Hour)
+	if job := rig.check(t); job == nil {
+		t.Fatal("the update did not start")
+	}
+	if len(rig.autoUpdate.wake) != 1 {
+		t.Fatal("the ended update did not wake the loop")
+	}
+
+	rig = newAutoUpdateRig(t, true)
+	rig.check(t)
+	rig.clock = rig.clock.Add(48 * time.Hour)
+	rig.config.RuntimeManifestURL = "http://127.0.0.1:1/manifest.json"
+	if next := rig.runAutoUpdateCheck(context.Background()); next != autoUpdateDecisionFor || len(rig.autoUpdate.wake) != 0 {
+		t.Fatalf("next check in %s, woken %d times", next, len(rig.autoUpdate.wake))
+	}
+}
+
+// After a reboot the first look comes before PayRam answers; the dashboard
+// must not go on saying so once it does.
+func TestAutoUpdate_NotAnsweringIsNotRemembered(t *testing.T) {
+	rig := newAutoUpdateRig(t, true)
+	rig.versionLookup = func(context.Context) string { return "" }
+	rig.check(t)
+	var status AutoUpdateResponse
+	rig.get(t, "/auto-update", &status)
+	if status.Status != autoupdate.StatusCheckFailed || !strings.Contains(status.Reason, "not answering") {
+		t.Fatalf("%+v", status)
+	}
+	rig.versionLookup = func(context.Context) string { return "3.14.0" }
+	status = AutoUpdateResponse{}
+	rig.get(t, "/auto-update", &status)
+	if status.Status != autoupdate.StatusWaiting {
+		t.Fatalf("%+v", status)
+	}
+}
+
+// After a failed backup PayRam's programs were started in the order of their
+// names, so before Redis, and ended FATAL while /health said ok.
+func TestSupervisorctlStart_RedisFirstAndAllMustStayUp(t *testing.T) {
+	dir := t.TempDir()
+	log, docker := filepath.Join(dir, "log"), filepath.Join(dir, "docker")
+	script := func(state string) {
+		body := "#!/bin/sh\nshift 2\necho \"$*\" >> " + log + "\n[ \"$2\" = status ] && printf 'account-processor " + state + "\\npayram-core RUNNING\\nredis-server RUNNING\\n'\nexit 0\n"
+		if err := os.WriteFile(docker, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := New(&config.Config{StateDir: dir, DockerBin: docker}, jobs.NewStore(dir))
+	s.programsWait = backup.ProgramsWait{RunningWithin: 50 * time.Millisecond, PollEvery: 5 * time.Millisecond}
+	programs := []string{"account-processor", "payram-core", "redis-server"}
+
+	script("RUNNING")
+	if err := s.supervisorctlStart(context.Background(), "payram", programs); err != nil {
+		t.Fatal(err)
+	}
+	calls, _ := os.ReadFile(log)
+	if !strings.HasPrefix(string(calls), "supervisorctl start redis-server\nsupervisorctl start account-processor payram-core\nsupervisorctl status\n") {
+		t.Fatalf("calls:\n%s", calls)
+	}
+
+	script("FATAL")
+	var down *backup.ProgramsNotRunningError
+	if err := s.supervisorctlStart(context.Background(), "payram", programs); !errors.As(err, &down) || down.States["account-processor"] != "FATAL" {
+		t.Fatalf("a program that is down must be an error, so that the container is restarted: %v", err)
 	}
 }

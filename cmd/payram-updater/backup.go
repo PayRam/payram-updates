@@ -136,7 +136,7 @@ func runBackupCreate(mgr *backup.Manager, cfg *config.Config) {
 	}
 
 	// Prune old backups (never the recovery point of a failed update)
-	pruned, _ := mgr.PruneBackups(mgr.Config.Retention)
+	pruned, _ := mgr.PruneBackups(mgr.Config.Retention, info.Path)
 
 	response := map[string]interface{}{
 		"success": true,

@@ -207,9 +207,9 @@ It does not install, and says why, when:
 | `retry_scheduled` | the last try failed before anything changed (a download, disk space); it is tried once more a day later |
 | `paused` | the new version was switched back, or you went back from it, or a failure needs you; the next release starts fresh (after a failure that needs you: once an update you start succeeds), and the dashboard's button always works |
 | `untrusted_policy` | the update policy is not signed by PayRam, or is older than one already seen |
-| `check_failed` | the policy could not be read, PayRam is not answering, or the update could not be prepared |
+| `check_failed` | the policy could not be read, PayRam is not answering, the last update stopped before it finished, or the update could not be prepared |
 
-The checks run every hour. `internal/autoupdate/decide.go` is the one place that decides.
+The checks run every hour, at the time a waiting release was promised for, and when an update ended. `internal/autoupdate/decide.go` is the one place that decides.
 
 ## Upgrade Modes
 
