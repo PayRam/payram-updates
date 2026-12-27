@@ -48,6 +48,7 @@ func (s *Server) repairInterruptedUpgrade(ctx context.Context) {
 	defer func() {
 		s.repairing.Store(false)
 		s.releaseUpgradeSlot()
+		s.wakeAutoUpdate()
 		s.upgradeWg.Done()
 	}()
 

@@ -675,23 +675,29 @@ func (s *Server) supervisorctlStop(ctx context.Context, containerName string, pr
 	return nil
 }
 
-// supervisorctlStart starts programs inside the container. A program that is
+// supervisorctlStart starts programs inside the container and sees that they
+// stay up (backup.StartPrograms, as after a restore). A program that is
 // already running is fine: after a partial stop, starting everything that
 // was stopped is the way back.
 func (s *Server) supervisorctlStart(ctx context.Context, containerName string, programs []string) error {
 	if len(programs) == 0 {
 		return nil
 	}
-	args := append([]string{"exec", containerName, "supervisorctl", "start"}, programs...)
-	cmd := exec.CommandContext(ctx, s.config.DockerBin, args...)
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		if allStarted(string(output)) {
-			return nil
-		}
-		return fmt.Errorf("supervisorctl start failed: %w: %s", err, strings.TrimSpace(string(output)))
+	wait := s.programsWait
+	if wait == (backup.ProgramsWait{}) {
+		wait = backup.DefaultProgramsWait
 	}
-	return nil
+	return backup.StartPrograms(ctx, func(ctx context.Context, args ...string) (string, error) {
+		if args[0] == "status" {
+			return s.supervisorctlStatus(ctx, containerName)
+		}
+		cmd := exec.CommandContext(ctx, s.config.DockerBin, append([]string{"exec", containerName, "supervisorctl"}, args...)...)
+		output, err := cmd.CombinedOutput()
+		if err != nil && !allStarted(string(output)) {
+			return string(output), fmt.Errorf("supervisorctl start failed: %w: %s", err, strings.TrimSpace(string(output)))
+		}
+		return string(output), nil
+	}, containerName, programs, wait)
 }
 
 // allStarted reports whether supervisorctl's output says every program is
@@ -881,7 +887,7 @@ func (s *Server) takePreUpgradeBackup(ctx context.Context, job *jobs.Job, contai
 			})
 
 			// Prune old backups (using legacy manager for retention logic)
-			if _, err := s.backupManager.PruneBackups(s.backupManager.Config.Retention); err != nil {
+			if _, err := s.backupManager.PruneBackups(s.backupManager.Config.Retention, backupResult.Path); err != nil {
 				s.jobStore.AppendLog(fmt.Sprintf("Warning: failed to prune old backups: %v", err))
 			}
 			return backupResult.Path, nil
