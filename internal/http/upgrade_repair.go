@@ -91,6 +91,10 @@ func (s *Server) repairInterruptedUpgrade(ctx context.Context) {
 		return
 	}
 
+	if job.CoreBaseURL == "" { // a restore from the command line does not save it
+		job.CoreBaseURL = s.currentCoreBaseURL(work, job.ContainerName)
+	}
+
 	if job.SwitchStage == jobs.SwitchStageSwitched || job.SwitchStage == jobs.SwitchStageVerified {
 		target := baseVersionTag(job.ResolvedTarget)
 		if state, err := s.dockerRunner.State(work, job.ContainerName); err == nil && state.Running {

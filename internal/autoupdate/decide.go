@@ -69,6 +69,13 @@ var retryable = map[string]bool{
 	"BACKUP_TIMEOUT":              true,
 	"BACKUP_FAILED_AFTER_QUIESCE": true,
 	"DATABASE_READ_FAILED":        true,
+	// Docker or supervisorctl before the switch.
+	// After it, the update ends with a code that says where PayRam is
+	// (UPGRADE_ROLLED_BACK, ...) and these are only its CauseCode.
+	"DOCKER_CREATE_FAILED": true,
+	"DOCKER_ERROR":         true,
+	"SUPERVISORCTL_FAILED": true,
+	"STATE_SAVE_FAILED":    true,
 }
 
 // needsPerson are the failures after which PayRam may be down, half updated or

@@ -28,6 +28,10 @@ const (
 	autoUpdateDecisionFor = 10 * time.Minute
 	// historyTypeSettings marks a change of the updater's own settings.
 	historyTypeSettings = "settings"
+	// settingsAnswerWithin is how long a saved setting waits for what it means
+	// (the policy, PayRam's version). PayRam stops waiting after 30 seconds and
+	// then says "not saved" about a setting that is.
+	settingsAnswerWithin = 5 * time.Second
 )
 
 // autoUpdateCache keeps the last decision. mu also makes one check at a time
@@ -392,7 +396,9 @@ func (s *Server) HandleAutoUpdateSettings() http.HandlerFunc {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "The updater could not save the setting. Nothing was changed.", "code": "STATE_UNAVAILABLE"})
 			return
 		}
-		writeJSON(w, http.StatusOK, s.autoUpdateStatus(r.Context()))
+		ctx, cancel := context.WithTimeout(r.Context(), settingsAnswerWithin)
+		defer cancel()
+		writeJSON(w, http.StatusOK, s.autoUpdateStatus(ctx))
 	}
 }
 

@@ -439,9 +439,11 @@ func TestDecide_APersonIsNeededIsSaidFirst(t *testing.T) {
 	}
 }
 
-// A backup that failed changed nothing: it is tried once more, a day later.
-func TestDecide_AFailedBackupIsTriedOnceMore(t *testing.T) {
-	for _, code := range []string{"BACKUP_FAILED", "BACKUP_TIMEOUT", "BACKUP_FAILED_AFTER_QUIESCE", "DATABASE_READ_FAILED"} {
+// What failed before the switch changed nothing: it is tried once more, a day
+// later. The same cause after the switch is not.
+func TestDecide_AFailureBeforeTheSwitchIsTriedOnceMore(t *testing.T) {
+	for _, code := range []string{"BACKUP_FAILED", "BACKUP_TIMEOUT", "BACKUP_FAILED_AFTER_QUIESCE", "DATABASE_READ_FAILED",
+		"DOCKER_CREATE_FAILED", "DOCKER_ERROR", "SUPERVISORCTL_FAILED", "STATE_SAVE_FAILED"} {
 		in := input(readPolicy(t, "3.15.0", map[string]string{"3.15.0": allowed}, ""))
 		in.State = State{Target: "3.15.0", AllowedSince: start.Add(-99 * time.Hour), Attempts: 1}
 		in.LastJob = &jobs.Job{State: jobs.JobStateFailed, FailureCode: code, ResolvedTarget: "3.15.0", UpdatedAt: start}
@@ -451,6 +453,11 @@ func TestDecide_AFailedBackupIsTriedOnceMore(t *testing.T) {
 		in.State.Attempts = maxAttempts
 		if d := Decide(in); d.Status != StatusPaused {
 			t.Fatalf("%s, tried twice: %+v", code, d)
+		}
+		in.State.Attempts = 1
+		in.LastJob = failedJob("3.15.0", jobs.FailureUpgradeRolledBack, code, start)
+		if d := Decide(in); d.Status != StatusPaused {
+			t.Fatalf("%s after the switch: %+v", code, d)
 		}
 	}
 }
