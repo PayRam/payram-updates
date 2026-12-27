@@ -206,7 +206,7 @@ func TestDecide_NothingToDo(t *testing.T) {
 	if d := Decide(in); d.Status != StatusCheckFailed {
 		t.Errorf("no policy: %+v", d)
 	}
-	in.LastJob = &jobs.Job{State: jobs.JobStateVerifying, ResolvedTarget: "3.15.0"}
+	in.LastJob = &jobs.Job{State: jobs.JobStateVerifying, ResolvedTarget: "3.15.0", UpdatedAt: start}
 	if d := Decide(in); d.Status != StatusRunning || d.Target != "3.15.0" {
 		t.Errorf("while an update runs: %+v", d)
 	}
@@ -427,10 +427,42 @@ func TestDecide_ReleaseThatNeededAPersonStaysPaused(t *testing.T) {
 	}
 }
 
-func TestDecide_UpToDateSaysThatAPersonIsNeeded(t *testing.T) {
-	in := input(readPolicy(t, "3.15.0", nil, ""))
-	in.CurrentVersion, in.State = "3.15.0", State{NeedsPerson: true}
-	if d := Decide(in); d.Status != StatusUpToDate || d.Reason == "" || !d.State.NeedsPerson {
+// Never "up to date" or "ready for you" over an update that stopped automatic
+// updates: the merchant would read "on" while nothing installs.
+func TestDecide_APersonIsNeededIsSaidFirst(t *testing.T) {
+	for running, info := range map[string]map[string]string{"3.15.0": nil, "3.14.0": {"3.15.0": `{"auto_update":"manual","manual_reason":"x"}`}} {
+		in := input(readPolicy(t, "3.15.0", info, ""))
+		in.CurrentVersion, in.State = running, State{NeedsPerson: true}
+		if d := Decide(in); d.Status != StatusPaused || d.Reason != needsPersonReason || !d.State.NeedsPerson {
+			t.Fatalf("on %s: %+v", running, d)
+		}
+	}
+}
+
+// A backup that failed changed nothing: it is tried once more, a day later.
+func TestDecide_AFailedBackupIsTriedOnceMore(t *testing.T) {
+	for _, code := range []string{"BACKUP_FAILED", "BACKUP_TIMEOUT", "BACKUP_FAILED_AFTER_QUIESCE", "DATABASE_READ_FAILED"} {
+		in := input(readPolicy(t, "3.15.0", map[string]string{"3.15.0": allowed}, ""))
+		in.State = State{Target: "3.15.0", AllowedSince: start.Add(-99 * time.Hour), Attempts: 1}
+		in.LastJob = &jobs.Job{State: jobs.JobStateFailed, FailureCode: code, ResolvedTarget: "3.15.0", UpdatedAt: start}
+		if d := Decide(in); d.Status != StatusRetryScheduled || !d.InstallAt.Equal(start.Add(RetryAfter)) {
+			t.Fatalf("%s: %+v", code, d)
+		}
+		in.State.Attempts = maxAttempts
+		if d := Decide(in); d.Status != StatusPaused {
+			t.Fatalf("%s, tried twice: %+v", code, d)
+		}
+	}
+}
+
+func TestDecide_AStuckUpdateIsNotRunning(t *testing.T) {
+	in := input(readPolicy(t, "3.15.0", map[string]string{"3.15.0": allowed}, ""))
+	in.LastJob = &jobs.Job{State: jobs.JobStateBackingUp, ResolvedTarget: "3.15.0", UpdatedAt: start.Add(-time.Minute)}
+	if d := Decide(in); d.Status != StatusRunning {
+		t.Fatalf("%+v", d)
+	}
+	in.LastJob.UpdatedAt = start.Add(-time.Hour)
+	if d := Decide(in); d.Status != StatusCheckFailed || !strings.Contains(d.Reason, "restart payram-updater") {
 		t.Fatalf("%+v", d)
 	}
 }

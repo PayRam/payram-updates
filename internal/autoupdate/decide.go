@@ -7,6 +7,7 @@ import (
 
 	"github.com/payram/payram-updater/internal/jobs"
 	"github.com/payram/payram-updater/internal/policy"
+	"github.com/payram/payram-updater/internal/recovery"
 )
 
 // Status says where automatic updates stand. The API, PayRam and its
@@ -62,6 +63,12 @@ var retryable = map[string]bool{
 	"MANIFEST_FETCH_FAILED":      true,
 	"CONCURRENCY_BLOCKED":        true,
 	"PAYRAM_CORE_PORT_NOT_FOUND": true,
+	// The backup, or the look at the database before it: nothing was switched
+	// yet, and PayRam's programs were started again.
+	"BACKUP_FAILED":               true,
+	"BACKUP_TIMEOUT":              true,
+	"BACKUP_FAILED_AFTER_QUIESCE": true,
+	"DATABASE_READ_FAILED":        true,
 }
 
 // needsPerson are the failures after which PayRam may be down, half updated or
@@ -129,6 +136,11 @@ func Decide(in Input) Decision {
 	if !in.Enabled {
 		return d
 	}
+	if recovery.IsStale(in.LastJob, in.Now) {
+		d.Status, d.Target = StatusCheckFailed, jobTarget(in.LastJob)
+		d.Reason = "The last update stopped before it finished, so nothing is installed by itself. Restart the updater, which puts PayRam right again: sudo systemctl restart payram-updater"
+		return d
+	}
 	if in.LastJob != nil && in.LastJob.IsActive() {
 		d.Status, d.Target = StatusRunning, jobTarget(in.LastJob)
 		return d
@@ -151,15 +163,19 @@ func Decide(in Input) Decision {
 		return d
 	}
 	d.State = d.State.seenRunning(in.CurrentVersion).AfterUpdate(in.LastJob)
-	if !current.LessThan(latest) {
+	if current.LessThan(latest) {
+		d.Target = target
+	}
+	if d.State.NeedsPerson {
+		// Said before anything else: whatever comes next waits for it.
+		d.State = d.State.WithoutWait()
+		return d.paused(needsPersonReason)
+	}
+	if d.Target == "" {
 		d.Status = StatusUpToDate
 		d.State = d.State.WithoutWait()
-		if d.State.NeedsPerson {
-			d.Reason = needsPersonReason
-		}
 		return d
 	}
-	d.Target = target
 
 	if reason := manualReason(in, target); reason != "" {
 		// Forgetting when it was first allowed means that a release pulled
@@ -172,8 +188,6 @@ func Decide(in Input) Decision {
 	next := in.Policy.NextStep(in.CurrentVersion, target)
 	d.Next = next
 	switch {
-	case d.State.NeedsPerson:
-		return d.paused(needsPersonReason)
 	case d.State.isPaused(next) && !sameVersion(next, target):
 		return d.paused(fmt.Sprintf("PayRam went back from %s, or could not switch to it, so it is not installed by itself again. Every newer version has to pass it, so start the update yourself.", next))
 	case d.State.isPaused(target):
