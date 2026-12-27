@@ -491,8 +491,8 @@ func TestAutoUpdate_NotAnsweringIsNotRemembered(t *testing.T) {
 func TestSupervisorctlStart_RedisFirstAndAllMustStayUp(t *testing.T) {
 	dir := t.TempDir()
 	log, docker := filepath.Join(dir, "log"), filepath.Join(dir, "docker")
-	script := func(state string) {
-		body := "#!/bin/sh\nshift 2\necho \"$*\" >> " + log + "\n[ \"$2\" = status ] && printf 'account-processor " + state + "\\npayram-core RUNNING\\nredis-server RUNNING\\n'\nexit 0\n"
+	script := func(processor, core string) {
+		body := "#!/bin/sh\nshift 2\necho \"$*\" >> " + log + "\n[ \"$2\" = status ] && printf 'account-processor " + processor + "\\npayram-core " + core + "\\nredis-server RUNNING\\n'\nexit 0\n"
 		if err := os.WriteFile(docker, []byte(body), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -501,7 +501,7 @@ func TestSupervisorctlStart_RedisFirstAndAllMustStayUp(t *testing.T) {
 	s.programsWait = backup.ProgramsWait{RunningWithin: 50 * time.Millisecond, PollEvery: 5 * time.Millisecond}
 	programs := []string{"account-processor", "payram-core", "redis-server"}
 
-	script("RUNNING")
+	script("RUNNING", "RUNNING")
 	if err := s.supervisorctlStart(context.Background(), "payram", programs); err != nil {
 		t.Fatal(err)
 	}
@@ -510,9 +510,20 @@ func TestSupervisorctlStart_RedisFirstAndAllMustStayUp(t *testing.T) {
 		t.Fatalf("calls:\n%s", calls)
 	}
 
-	script("FATAL")
+	// One worker that keeps stopping is started once more and said, but
+	// PayRam is not taken offline for it.
+	os.Remove(log)
+	script("FATAL", "RUNNING")
+	if err := s.supervisorctlStart(context.Background(), "payram", programs); err != nil {
+		t.Fatalf("one worker took PayRam down: %v", err)
+	}
+	if calls, _ := os.ReadFile(log); strings.Count(string(calls), "supervisorctl start account-processor\n") != 1 {
+		t.Fatalf("the worker was not started once more:\n%s", calls)
+	}
+
+	script("RUNNING", "FATAL")
 	var down *backup.ProgramsNotRunningError
-	if err := s.supervisorctlStart(context.Background(), "payram", programs); !errors.As(err, &down) || down.States["account-processor"] != "FATAL" {
-		t.Fatalf("a program that is down must be an error, so that the container is restarted: %v", err)
+	if err := s.supervisorctlStart(context.Background(), "payram", programs); !errors.As(err, &down) || down.States["payram-core"] != "FATAL" {
+		t.Fatalf("PayRam down must be an error, so that the container is restarted: %v", err)
 	}
 }
