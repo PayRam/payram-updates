@@ -473,6 +473,9 @@ func TestParseContainerState_SaysWhetherTheContainerEverStarted(t *testing.T) {
 	if !exited.HasStarted || exited.ExitCode != 3 || exited.RestartCount != 2 {
 		t.Fatalf("exited container = %+v, want started once, exit 3, 2 restarts", exited)
 	}
+	if exited.StartedAt != "2026-10-26T10:15:00.123456789Z" {
+		t.Errorf("StartedAt = %q", exited.StartedAt)
+	}
 	if _, err := parseContainerState("true|running|0|img|0"); err == nil {
 		t.Fatal("an answer without the start time must be refused")
 	}

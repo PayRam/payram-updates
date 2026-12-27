@@ -55,6 +55,8 @@ func main() {
 		runSync()
 	case "self-update":
 		runSelfUpdate()
+	case "auto-update":
+		runAutoUpdate()
 	default:
 		fmt.Fprintf(os.Stderr, "Unknown command: %s\n\n", command)
 		printHelp()
@@ -81,6 +83,7 @@ COMMANDS:
   sync             Sync internal state after external upgrade
   backup           Manage database backups (create, list, restore)
   self-update      Install the newest updater release (signed releases only)
+  auto-update      Install new PayRam releases automatically: on, off or status
 	cleanup          Cleanup local state or backups (requires confirmation)
   version          Print the updater version
   help             Show this help message
@@ -130,6 +133,7 @@ CLEANUP FLAGS:
 
 EXAMPLES:
 	payram-updater init
+  payram-updater auto-update on
   payram-updater serve
   payram-updater restart
   payram-updater status

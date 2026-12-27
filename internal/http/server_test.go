@@ -47,29 +47,6 @@ func TestNew(t *testing.T) {
 	}
 }
 
-// TestRunAutoUpdateOnce_NeverStartsOverAnActiveJob: an update left active by
-// an updater that stopped is the startup repair's; auto-update must not start
-// another one on top of it.
-func TestRunAutoUpdateOnce_NeverStartsOverAnActiveJob(t *testing.T) {
-	store := jobs.NewStore(t.TempDir())
-	interrupted := jobs.NewJob("job-interrupted", jobs.JobModeDashboard, "3.10.0")
-	interrupted.State = jobs.JobStateVerifying
-	if err := store.Save(interrupted); err != nil {
-		t.Fatal(err)
-	}
-	srv := &Server{config: &config.Config{FetchTimeoutSeconds: 1, PolicyURL: "http://127.0.0.1:1/unreachable"}, jobStore: store}
-
-	srv.runAutoUpdateOnce(context.Background())
-
-	latest, _ := store.LoadLatest()
-	if latest.JobID != "job-interrupted" {
-		t.Fatalf("auto-update started %s over the interrupted update", latest.JobID)
-	}
-	if srv.upgradeRunning.Load() {
-		t.Fatal("auto-update kept the update slot after skipping")
-	}
-}
-
 // TestWaitForUpgradeSlot_WaitsOutABriefHolder: the repair must not give up
 // because a request held the slot for a moment.
 func TestWaitForUpgradeSlot_WaitsOutABriefHolder(t *testing.T) {

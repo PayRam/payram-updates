@@ -1,7 +1,6 @@
 package autoupdate
 
 import (
-	"os"
 	"path/filepath"
 	"testing"
 )
@@ -33,24 +32,5 @@ func TestSaveAndLoad(t *testing.T) {
 	}
 	if loaded.Initialized != settings.Initialized {
 		t.Errorf("expected Initialized %v, got %v", settings.Initialized, loaded.Initialized)
-	}
-}
-
-func TestSave_Validation(t *testing.T) {
-	tmpDir := t.TempDir()
-	path := filepath.Join(tmpDir, "config.json")
-
-	settings := &Settings{
-		AutoUpdateEnabled:       true,
-		AutoUpdateIntervalHours: 0,
-		Initialized:             true,
-	}
-
-	if err := Save(path, settings); err == nil {
-		t.Fatal("expected error for invalid interval")
-	}
-
-	if _, err := os.Stat(path); !os.IsNotExist(err) {
-		t.Fatalf("expected no file written, got err=%v", err)
 	}
 }

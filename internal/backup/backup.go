@@ -482,6 +482,12 @@ func (m *Manager) ListBackups() ([]BackupListItem, error) {
 	return backups, nil
 }
 
+// VersionOfBackup is the PayRam version that wrote the data in a pre-update
+// backup, from the file's name; "" when the name does not say.
+func VersionOfBackup(backupPath string) string {
+	return parseBackupFilename(filepath.Base(backupPath)).FromVersion
+}
+
 // parseBackupFilename extracts metadata from backup filename.
 // Expected format: payram-backup-YYYYMMDD-HHMMSS-fromVer-to-toVer.{sql|dump}
 // Returns "unknown" for fields that cannot be parsed.
@@ -734,6 +740,13 @@ type RestoreOptions struct {
 	// switches back restores into exactly the database its backup came
 	// from. Otherwise it is found from ContainerName and the configuration.
 	Database *ResolvedDatabase
+	// NoPrograms says none of PayRam's programs run in the container the
+	// restore goes through, so there is nothing to stop.
+	NoPrograms bool
+	// ForItsOwnVersion says the data goes back to the PayRam that wrote it, not
+	// to the one in the container: `payram fingerprints rebuild` is not run, as
+	// it would seal the secrets in a format that version cannot open.
+	ForItsOwnVersion bool
 }
 
 // ResolvedDatabase is a database and the executor that reaches it.
@@ -877,9 +890,11 @@ func (m *Manager) RestoreBackup(ctx context.Context, backupPath string, opts Res
 		return nil, fmt.Errorf("the backup file is damaged or incomplete, so nothing was changed: %w", err)
 	}
 
-	startAgain, err := m.stopAppPrograms(ctx, dbCtx.AppContainer, fileExists(KeysArchivePath(backupPath)))
-	if err != nil {
-		return nil, err
+	startAgain := startProgramsAgain(func([]string) ([]string, error) { return nil, nil })
+	if !opts.NoPrograms {
+		if startAgain, err = m.stopAppPrograms(ctx, dbCtx.AppContainer, fileExists(KeysArchivePath(backupPath))); err != nil {
+			return nil, err
+		}
 	}
 	// Programs that stay stopped when the keys could not be restored.
 	var keepStopped []string
@@ -943,7 +958,7 @@ func (m *Manager) RestoreBackup(ctx context.Context, backupPath string, opts Res
 				". The restored data cannot be opened without those keys. Restore them by hand from " + KeysArchivePath(backupPath) + " (tar -xpf into the container's data directory, with " + ledgerExcludes() + " if the container has those files: the payout ledger is never rolled back)." + stopped}
 	}
 	result.PayoutLedgerKept = keptLedger
-	if m.restoredDumpNeedsFingerprints(ctx, dbCtx.AppContainer, item.FromVersion) {
+	if !opts.ForItsOwnVersion && m.restoredDumpNeedsFingerprints(ctx, dbCtx.AppContainer, item.FromVersion) {
 		// PayRam's programs are still stopped here and start again when the
 		// restore returns, so they come up on the rebuilt fingerprints.
 		rebuilt := m.execFingerprintsRebuild(ctx, dbCtx.AppContainer)
@@ -989,6 +1004,13 @@ func verifyKeysArchiveOf(backupPath string) error {
 		}
 	}
 	return nil
+}
+
+// RestoreKeys puts back the keys folder that belongs to backupPath, through the
+// container of database (nothing when the backup has none).
+func (m *Manager) RestoreKeys(ctx context.Context, database *ResolvedDatabase, backupPath string) error {
+	_, err := m.restoreKeys(ctx, database.Context, backupPath)
+	return err
 }
 
 // restoreKeys puts back the keys archive that was taken with backupPath, when

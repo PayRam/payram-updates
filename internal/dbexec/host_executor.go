@@ -64,12 +64,12 @@ func (e *HostPGExecutor) checkTarget(db DBContext) error {
 }
 
 // toolCommand builds the host invocation of a client tool. The password and
-// SSL mode travel in the environment.
+// the TLS settings (mode and CA certificate) travel in the environment.
 func (e *HostPGExecutor) toolCommand(db DBContext, tool string, withStdin bool, args ...string) Command {
 	return Command{
 		Name: e.binFor(tool),
 		Args: append([]string(nil), args...),
-		Env:  ClientEnv(db.Creds.Password, db.Creds.SSLMode),
+		Env:  HostClientEnv(db.Creds),
 	}
 }
 

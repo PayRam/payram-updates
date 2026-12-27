@@ -86,6 +86,12 @@ type Policy struct {
 	// what GET /updater/status calls latest and a self-update installs.
 	// Updaters before it ignore the field.
 	UpdaterLatest string `json:"updater_latest,omitempty"`
+	// Sequence rises with every change of the file, so an old signed copy
+	// cannot be served again (see FetchSigned). 0 when missing or unreadable.
+	Sequence Sequence `json:"sequence,omitempty"`
+	// ReleaseInfo says, per version, whether an update may install by itself
+	// and what is in it (see ReleaseInfo). Updaters before it ignore it.
+	ReleaseInfo ReleaseInfoMap `json:"release_info,omitempty"`
 }
 
 // Client is an HTTP client for fetching policy data.
@@ -131,23 +137,22 @@ func checkFetchURL(u *url.URL) error {
 // If the URL starts with "http://" or "https://", it is fetched via HTTP.
 // Otherwise, it is treated as a local file path.
 func (c *Client) Fetch(ctx context.Context, url string) (*Policy, error) {
-	var body []byte
-	var err error
-
-	// Check if this is an HTTP(S) URL or a local file path
-	if strings.HasPrefix(url, "http://") || strings.HasPrefix(url, "https://") {
-		// HTTP fetch (production)
-		body, err = c.fetchHTTP(ctx, url)
-	} else {
-		// Local file fetch (development/testing)
-		body, err = c.fetchLocal(url)
-	}
-
+	body, err := c.fetchBody(ctx, url)
 	if err != nil {
 		return nil, err
 	}
+	return parse(body)
+}
 
-	// Parse JSON with strict unmarshaling
+// fetchBody reads the file at url (http(s) address or local path).
+func (c *Client) fetchBody(ctx context.Context, url string) ([]byte, error) {
+	if strings.HasPrefix(url, "http://") || strings.HasPrefix(url, "https://") {
+		return c.fetchHTTP(ctx, url)
+	}
+	return c.fetchLocal(url)
+}
+
+func parse(body []byte) (*Policy, error) {
 	var policy Policy
 	if err := json.Unmarshal(body, &policy); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidJSON, err)

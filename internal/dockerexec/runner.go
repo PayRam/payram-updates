@@ -38,6 +38,10 @@ type ContainerState struct {
 	// container that was created but never started has run none of its
 	// programs (so it cannot have changed PayRam's database).
 	HasStarted bool
+	// StartedAt is when it was last started, as Docker writes it. It changes on
+	// every start, also one by a Docker that itself restarted (RestartCount
+	// does not count those).
+	StartedAt string
 }
 
 // Pull pulls a Docker image.
@@ -311,6 +315,7 @@ func parseContainerState(line string) (ContainerState, error) {
 		Image:   fields[3],
 		// Docker reports the zero time for a container it never started.
 		HasStarted: fields[5] != "" && !strings.HasPrefix(fields[5], "0001-01-01"),
+		StartedAt:  fields[5],
 	}
 	fmt.Sscanf(fields[2], "%d", &state.RestartCount)
 	fmt.Sscanf(fields[4], "%d", &state.ExitCode)

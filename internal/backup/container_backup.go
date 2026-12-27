@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -156,6 +157,14 @@ func (e *ContainerBackupExecutor) resolveDatabase(ctx context.Context, container
 		docker.DockerBin = e.DockerBin
 		return db, docker, dbConfig, nil
 	}
+	caFile, note := dbexec.ResolveHostSSLRootCert(ctx, e.DockerInspector.Executor, e.DockerBin, containerName, dbConfig.SSLMode)
+	if note != "" {
+		e.Logger.Printf("Warning: %s", note)
+	}
+	if caFile != "" {
+		e.Logger.Printf("Database TLS: %s, CA certificate %s", dbConfig.SSLMode, caFile)
+	}
+	db.Creds.SSLRootCert = caFile
 	host := dbexec.NewHostPGExecutor(e.runner(), e.Logger)
 	host.UseToolsNextTo(e.PGDumpBin)
 	return db, host, dbConfig, nil
@@ -172,6 +181,22 @@ func (e *ContainerBackupExecutor) ResolveDatabase(ctx context.Context, container
 		return nil, errors.New(failure.ErrorMessage)
 	}
 	return &ResolvedDatabase{Context: db, Executor: pgExec}, nil
+}
+
+// DatabaseSize is the size in bytes of containerName's database, asked the way
+// the backup reaches it (so with the same TLS mode and CA certificate).
+func (e *ContainerBackupExecutor) DatabaseSize(ctx context.Context, containerName string) (int64, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	target, err := e.ResolveDatabase(ctx, containerName)
+	if err != nil {
+		return 0, err
+	}
+	out, err := target.Executor.Query(ctx, target.Context, "SELECT pg_database_size(current_database())")
+	if err != nil {
+		return 0, err
+	}
+	return strconv.ParseInt(strings.TrimSpace(out), 10, 64)
 }
 
 // ExecuteBackup performs a database backup from the specified container.

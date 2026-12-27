@@ -74,9 +74,17 @@ func (s *Server) PlanUpgrade(ctx context.Context, mode jobs.JobMode, requestedTa
 			return plan
 		}
 		// MANUAL mode: continue without policy
-	} else {
-		plan.policyData = policyData
+		policyData = nil
 	}
+	return s.planWithPolicy(ctx, plan, policyData, currentVersion)
+}
+
+// planWithPolicy finishes PlanUpgrade with a policy that was already read
+// (nil: manual mode without one). An automatic update calls it with the
+// policy whose signature it checked, so nothing is planned from another copy.
+func (s *Server) planWithPolicy(ctx context.Context, plan *UpgradePlan, policyData *policy.Policy, currentVersion string) *UpgradePlan {
+	mode, requestedTarget := plan.Mode, plan.RequestedTarget
+	plan.policyData = policyData
 
 	// Step 2: Fetch manifest
 	plan.State = jobs.JobStateManifestFetching
@@ -150,13 +158,8 @@ func (s *Server) PlanUpgrade(ctx context.Context, mode jobs.JobMode, requestedTa
 	// When both kinds exist, the lowest-version gate wins.
 	// When currentVersion is empty, gate logic is skipped.
 	if mode == jobs.JobModeDashboard && policyData != nil && currentVersion != "" {
-		// "3.9.0-arm64" is the arm64 build of 3.9.0, not a pre-release of it.
-		normalizeVer := func(v string) string {
-			return baseVersionTag(strings.TrimPrefix(strings.TrimSpace(v), "v"))
-		}
-
-		cur, curErr := goversion.NewVersion(normalizeVer(currentVersion))
-		tgt, tgtErr := goversion.NewVersion(normalizeVer(resolvedTarget))
+		cur, curErr := policy.ParseVersion(currentVersion)
+		_, tgtErr := policy.ParseVersion(resolvedTarget)
 
 		if curErr == nil && tgtErr == nil {
 			// Find the lowest gate (breakpoint or stop point) crossed by this upgrade.
@@ -174,45 +177,21 @@ func (s *Server) PlanUpgrade(ctx context.Context, mode jobs.JobMode, requestedTa
 			}
 
 			var firstGate *gate
-			for _, bp := range policyData.Breakpoints {
-				bpv, err := goversion.NewVersion(normalizeVer(bp.Version))
-				if err != nil {
-					continue
-				}
-				if cur.LessThan(bpv) && tgt.GreaterThanOrEqual(bpv) {
-					if firstGate == nil || bpv.LessThan(firstGate.ver) {
-						firstGate = &gate{ver: bpv, kind: gateBreakpoint, reason: bp.Reason, docs: bp.Docs}
-					}
-				}
+			if bp := policyData.BreakpointBetween(currentVersion, resolvedTarget); bp != nil {
+				ver, _ := policy.ParseVersion(bp.Version)
+				firstGate = &gate{ver: ver, kind: gateBreakpoint, reason: bp.Reason, docs: bp.Docs}
 			}
-			for _, sp := range policyData.StopPoints {
-				spv, err := goversion.NewVersion(normalizeVer(sp.Version))
-				if err != nil {
-					continue
-				}
-				if sp.PassedBy(s.config.UpdaterVersion) {
-					// This updater is new enough for what the stop point guards.
-					continue
-				}
-				if cur.LessThan(spv) && tgt.GreaterThanOrEqual(spv) {
-					if firstGate == nil || spv.LessThan(firstGate.ver) {
-						firstGate = &gate{ver: spv, kind: gateStopPoint, reason: sp.Reason, docs: sp.Docs}
-					}
+			// A stop point this updater is new enough for is not one.
+			if sp := policyData.StopPointBetween(currentVersion, resolvedTarget, s.config.UpdaterVersion); sp != nil {
+				ver, _ := policy.ParseVersion(sp.Version)
+				if firstGate == nil || ver.LessThan(firstGate.ver) {
+					firstGate = &gate{ver: ver, kind: gateStopPoint, reason: sp.Reason, docs: sp.Docs}
 				}
 			}
 
 			if firstGate != nil {
 				// Find the highest release strictly below this gate (the "stepping stone").
-				var capVer *goversion.Version
-				for _, rel := range policyData.Releases {
-					rv, err := goversion.NewVersion(normalizeVer(rel))
-					if err != nil || !rv.LessThan(firstGate.ver) {
-						continue
-					}
-					if capVer == nil || rv.GreaterThan(capVer) {
-						capVer = rv
-					}
-				}
+				capVer := policyData.HighestReleaseBelow(firstGate.ver)
 
 				if capVer != nil && capVer.GreaterThan(cur) {
 					// User is below the stepping stone.
@@ -325,8 +304,8 @@ func isPublishedRelease(releases []string, target string) bool {
 
 // isOlderVersion reports target < current; false when either is not a version.
 func isOlderVersion(target, current string) bool {
-	tgt, err1 := goversion.NewVersion(baseVersionTag(normalizeReleaseVersion(target)))
-	cur, err2 := goversion.NewVersion(baseVersionTag(normalizeReleaseVersion(current)))
+	tgt, err1 := policy.ParseVersion(target)
+	cur, err2 := policy.ParseVersion(current)
 	if err1 != nil || err2 != nil {
 		return false
 	}

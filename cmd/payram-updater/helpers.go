@@ -11,7 +11,6 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"strconv"
 	"strings"
 
 	"github.com/payram/payram-updater/internal/autoupdate"
@@ -81,23 +80,6 @@ func promptYesNo(reader *bufio.Reader, prompt string, defaultValue bool) bool {
 		default:
 			fmt.Println("Please enter 'y' or 'n'.")
 		}
-	}
-}
-
-func promptInt(reader *bufio.Reader, prompt string, defaultValue int) int {
-	for {
-		fmt.Printf("%s (default: %d): ", prompt, defaultValue)
-		input, _ := reader.ReadString('\n')
-		input = strings.TrimSpace(input)
-		if input == "" {
-			return defaultValue
-		}
-		value, err := strconv.Atoi(input)
-		if err != nil || value < 1 {
-			fmt.Println("Please enter a valid integer >= 1.")
-			continue
-		}
-		return value
 	}
 }
 

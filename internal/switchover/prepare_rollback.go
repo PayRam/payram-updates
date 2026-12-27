@@ -119,62 +119,6 @@ func (w *Switch) PrepareRollback(ctx context.Context, container string) error {
 	}
 }
 
-// StartForPrepare starts a stopped container that has run before, so that
-// `payram prepare-rollback` can run in it. v3.14's startup rewrites the
-// database login before any program starts, so a version that ran even once
-// must be prepared, and a stopped container cannot run the command. It waits
-// for the database to accept connections (pg_isready; a container without
-// the tool is given the benefit of the doubt) and stops the programs it
-// started, so nothing signs or sends while the command runs. When it fails
-// the container is stopped again, as it was.
-func (w *Switch) StartForPrepare(ctx context.Context, container string) error {
-	if w.Exec == nil {
-		return errors.New("the updater cannot run commands inside PayRam's container")
-	}
-	w.logf("Starting %s only to prepare it for the older version", container)
-	if err := w.Docker.Start(ctx, container); err != nil {
-		return fmt.Errorf("it could not be started: %s", shortError(err))
-	}
-	stopAgain := func(cause error) error {
-		if err := w.Docker.Stop(ctx, container); err != nil {
-			w.logf("Warning: %s could not be stopped again: %s", container, shortError(err))
-		}
-		return cause
-	}
-
-	timing := w.timing()
-	deadline := time.Now().Add(timing.ReadyTimeout)
-	for {
-		result, err := w.Exec.Exec(ctx, container, "pg_isready", "-q")
-		if err == nil && result.ExitCode == 0 {
-			break
-		}
-		if err == nil && (result.ExitCode == 126 || result.ExitCode == 127) {
-			break // no pg_isready here: carry on, the command will say
-		}
-		if time.Now().After(deadline) {
-			return stopAgain(fmt.Errorf("its database did not accept connections within %s", timing.ReadyTimeout))
-		}
-		if err := sleep(ctx, timing.PollInterval); err != nil {
-			return stopAgain(err)
-		}
-	}
-
-	if w.Programs != nil {
-		running, err := w.Programs.Running(ctx, container)
-		if err != nil && !errors.Is(err, ErrNoSupervisor) {
-			return stopAgain(fmt.Errorf("its programs could not be listed: %s", shortError(err)))
-		}
-		if len(running) > 0 {
-			w.logf("Stopping the programs the start brought up, so nothing signs or sends meanwhile: %s", strings.Join(running, ", "))
-			if err := w.Programs.Stop(ctx, container, running); err != nil {
-				return stopAgain(fmt.Errorf("its programs could not be stopped: %s", shortError(err)))
-			}
-		}
-	}
-	return nil
-}
-
 // cancelRollbackTimeout bounds `payram cancel-rollback`, which removes a
 // marker and answers at once.
 const cancelRollbackTimeout = 60
@@ -235,6 +179,11 @@ func (w *Switch) undoPrepare(ctx context.Context, name, restartPolicy string) Un
 			w.logf("Restarting %s so it puts its own database login and secrets back", name)
 			if err := w.Docker.Restart(ctx, name); err == nil {
 				w.preparedName = ""
+				if restartPolicy != "" {
+					if err := w.Docker.UpdateRestartPolicy(ctx, name, restartPolicy); err != nil {
+						w.logf("Warning: %s does not start again by itself after a reboot (%s)", name, shortError(err))
+					}
+				}
 				return UndoResult{PreparedRestarted, fmt.Sprintf("The container %s had been prepared for the older version; the updater removed that lock (`payram cancel-rollback`) and restarted it, and it is running.", recovery.ShellQuote(name))}
 			} else {
 				w.logf("Could not restart %s after unlocking it (%s); recreating it instead", name, shortError(err))

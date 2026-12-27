@@ -31,6 +31,15 @@ jobs:
         with:
           go-version-file: go.mod
 
+      # Without the policy key this updater would say "automatic updates: on"
+      # and never install anything (README, "The update policy's signature").
+      - name: The policy key is built in
+        run: |
+          grep -Eq '^var SigningPublicKey = "[A-Za-z0-9+/]{43}="$' internal/policy/signature.go || {
+            echo "::error file=internal/policy/signature.go::SigningPublicKey is empty. Create the policy key first."
+            exit 1
+          }
+
       # Static (CGO_ENABLED=0), -trimpath, version stamped with the tag, plus
       # per-binary .sha256 files (read by older installers) and SHA256SUMS.
       - name: Build release binaries

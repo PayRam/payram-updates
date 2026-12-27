@@ -6,7 +6,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/payram/payram-updater/internal/container"
 	"github.com/payram/payram-updater/internal/dockerexec"
@@ -80,7 +79,7 @@ func (p *prepareExec) prepareCalls() [][]string {
 // but only after payram prepare-rollback made the older version able to run.
 func failedV314Update(t *testing.T, newStatus string, exec *prepareExec) (*Server, *switchDocker, *jobs.Job, *switchBackDatabase) {
 	t.Helper()
-	return failedV314UpdateOn(t, &switchBackDatabase{now: stateMigrated("w1")}, newStatus, exec)
+	return failedV314UpdateOn(t, &switchBackDatabase{now: stateAtBackup()}, newStatus, exec)
 }
 
 func failedV314UpdateOn(t *testing.T, db *switchBackDatabase, newStatus string, exec *prepareExec) (*Server, *switchDocker, *jobs.Job, *switchBackDatabase) {
@@ -112,14 +111,14 @@ func TestPutPayramBack_PreparesTheRollbackBeforeSwitchingBackBelowV314(t *testin
 	runFailedSwitchBack(srv, job)
 
 	saved, _ := srv.jobStore.LoadLatest()
-	if saved.FailureCode != jobs.FailureUpgradeRolledBackRestored {
+	if saved.FailureCode != jobs.FailureUpgradeRolledBack {
 		t.Fatalf("job %s: %s", saved.FailureCode, saved.Message)
 	}
 	if calls := exec.prepareCalls(); len(calls) != 1 || strings.Join(calls[0], " ") != "payram timeout 600 /payram prepare-rollback" {
 		t.Fatalf("prepare-rollback must run once in the new version's container: %v", exec.calls)
 	}
-	if db.restores != 1 {
-		t.Errorf("the backup restore still happens: %d", db.restores)
+	if db.restores != 0 || len(db.fittedFor) != 0 {
+		t.Errorf("nothing was restored: restores %d, fitted %v", db.restores, db.fittedFor)
 	}
 	if c := docker.get("payram"); c.status != "running" || c.image != "payramapp/payram:3.12.0" {
 		t.Errorf("payram = %+v, want 3.12.0 running", c)
@@ -245,81 +244,149 @@ func TestPutPayramBack_ALockedContainerThatCannotBeReplacedSaysSo(t *testing.T) 
 	}
 }
 
-// v3.14's startup rewrites the database login before any program starts, so
-// a container that ran at all, even one that is stopped now, must be prepared.
-func TestPutPayramBack_StoppedNewVersionThatRanIsStartedAndPreparedFirst(t *testing.T) {
-	exec := &prepareExec{result: dockerexec.ExecResult{Stdout: []byte(`{"ok":true,"changed":true}` + "\n")}}
-	// An external database: a bundled one cannot be read from a stopped
-	// container, so the check stops there and never gets to the command.
-	srv, docker, job, _ := failedV314UpdateOn(t, &switchBackDatabase{external: true, now: stateAtBackup()}, "exited", exec)
-	runFailedSwitchBack(srv, job)
-
-	saved, _ := srv.jobStore.LoadLatest()
-	if saved.FailureCode == jobs.FailureRollbackPrepareRefused || saved.State != jobs.JobStateFailed {
-		t.Fatalf("job %s: %s", saved.FailureCode, saved.Message)
-	}
-	if !docker.did("start payram") {
-		t.Fatalf("the container that ran must be started so the command can run in it: %v", docker.calls)
-	}
-	if len(exec.prepareCalls()) != 1 {
-		t.Fatalf("prepare-rollback must run once: %v", exec.calls)
-	}
-	if c := docker.get("payram"); c.status != "running" || c.image != "payramapp/payram:3.12.0" {
-		t.Errorf("payram = %+v, want 3.12.0 running after the switch back", c)
-	}
-}
-
-func TestPutPayramBack_StoppedNewVersionThatCannotBeStartedIsNotSwitchedBackBlind(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		failStart bool
-		notReady  bool
-	}{{"does not start", true, false}, {"database never comes up", false, true}} {
-		t.Run(tc.name, func(t *testing.T) {
-			exec := &prepareExec{notReady: tc.notReady}
-			srv, docker, job, _ := failedV314UpdateOn(t, &switchBackDatabase{external: true, now: stateAtBackup()}, "exited", exec)
-			docker.failStart = map[string]bool{}
-			if tc.failStart {
-				docker.failStart["payram"] = true
-			}
-			srv.switchTiming.ReadyTimeout = 50 * time.Millisecond
+// Starting a stopped v3.14 for prepare-rollback would run its migrations on a
+// database just judged unchanged, so PayRam is left for a person; a version
+// that ran until the check stopped it runs again.
+func TestPutPayramBack_StoppedNewVersionIsNeverStartedToPrepareIt(t *testing.T) {
+	for name, ranBeforeCheck := range map[string]bool{"it had stopped by itself": false, "the check stopped it": true} {
+		t.Run(name, func(t *testing.T) {
+			exec := &prepareExec{}
+			srv, docker, job, _ := failedV314UpdateOn(t, &switchBackDatabase{now: stateAtBackup()}, "exited", exec)
+			job.StoppedForCheck = ranBeforeCheck
+			srv.jobStore.Save(job)
 			runFailedSwitchBack(srv, job)
 
 			saved, _ := srv.jobStore.LoadLatest()
 			if saved.FailureCode != jobs.FailureRollbackPrepareRefused {
 				t.Fatalf("job %s: %s", saved.FailureCode, saved.Message)
 			}
-			for _, want := range []string{"docker start payram", "prepare-rollback", "did not switch back", "can send a payout twice"} {
-				if !strings.Contains(saved.Message, want) {
-					t.Errorf("recovery steps miss %q:\n%s", want, saved.Message)
-				}
-			}
-			if len(exec.prepareCalls()) != 0 {
-				t.Errorf("the command must not run before the container can answer: %v", exec.calls)
+			if len(exec.prepareCalls()) != 0 || docker.did("start payram") != ranBeforeCheck {
+				t.Errorf("commands %v, docker %v", exec.calls, docker.calls)
 			}
 			if prev := docker.get("payram-previous"); prev.status == "running" {
-				t.Errorf("the older version must not have been started: %+v", prev)
+				t.Errorf("the older version cannot use the database: %+v", prev)
 			}
-			if c := docker.get("payram"); c.status == "running" {
-				t.Errorf("a container that could not be prepared is left stopped, as it was: %+v", c)
+			if want := map[bool]string{false: "3.14.0, stopped", true: "3.14.0, running again"}[ranBeforeCheck]; !strings.Contains(saved.Message, want) {
+				t.Errorf("message misses %q: %s", want, saved.Message)
 			}
 		})
 	}
 }
 
-func TestPutPayramBack_StoppedNewVersionOverARestoredDatabaseIsNotStartedAgain(t *testing.T) {
-	// Starting it would run its migrations again over the restored backup.
-	exec := &prepareExec{result: dockerexec.ExecResult{ExitCode: 3}}
-	srv, docker, job, _ := failedV314UpdateOn(t, &switchBackDatabase{external: true, now: stateAtBackup()}, "exited", exec)
-	job.DatabaseCheck = jobs.DatabaseCheckRestored
+// A restored backup is the older version's own data: nothing converts it, and
+// the new version does not run on it again, whether it ran, had stopped, or the
+// power failed right after the restore.
+func TestPutPayramBack_ARestoredDatabaseIsOnlyMadeToFit(t *testing.T) {
+	for name, tc := range map[string]struct {
+		now      *jobs.DatabaseState
+		status   string
+		check    jobs.DatabaseCheck
+		restores int
+	}{
+		"it ran":                          {stateMigrated("w1"), "running", "", 1},
+		"it had stopped":                  {stateMigrated("w1"), "exited", "", 1},
+		"power cut in the restore's end":  {stateAtBackup(), "exited", jobs.DatabaseCheckRestoring, 0},
+		"power cut after the restore":     {stateAtBackup(), "exited", jobs.DatabaseCheckRestored, 0},
+		"updater restarted after it only": {stateAtBackup(), "running", jobs.DatabaseCheckRestored, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			exec := &prepareExec{result: dockerexec.ExecResult{ExitCode: 3}}
+			db := &switchBackDatabase{now: tc.now}
+			srv, docker, job, _ := failedV314UpdateOn(t, db, tc.status, exec)
+			job.DatabaseCheck = tc.check
+			srv.jobStore.Save(job)
+			runFailedSwitchBack(srv, job)
+
+			if db.restores != tc.restores || len(db.fittedFor) != 1 || db.fittedFor[0] != "payram-previous" {
+				t.Errorf("restores %d, made to fit %v; want %d and payram-previous once", db.restores, db.fittedFor, tc.restores)
+			}
+			if len(exec.calls) != 0 || docker.did("start payram-failed") {
+				t.Errorf("nothing of the newer version may run over a restored database: %v %v", exec.calls, docker.calls)
+			}
+			if c := docker.get("payram"); c.image != "payramapp/payram:3.12.0" || c.status != "running" {
+				t.Errorf("payram = %+v, want the older version running (%v)", c, docker.calls)
+			}
+		})
+	}
+}
+
+// The second step of an update that began before v3.14 goes back to v3.14, on
+// data from before it: v3.14 converts it again, so only the marks go.
+func TestPutPayramBack_SecondStepGoesBackToAConvertingVersion(t *testing.T) {
+	for backupFrom, want := range map[string]string{"3.12.0": "payram-previous (login kept)", "3.14.0": "", "develop": ""} {
+		t.Run(backupFrom, func(t *testing.T) {
+			db := &switchBackDatabase{now: stateMigrated("w1")}
+			exec := &prepareExec{}
+			srv, _, job, _ := failedV314UpdateOn(t, db, "running", exec)
+			srv.versionLabel = func(_ context.Context, name string) (string, error) {
+				return map[string]string{"payram": "3.15.0", "payram-previous": "3.14.0"}[name], nil
+			}
+			job.BackupPath = "/backups/payram-backup-20261222-100000-" + backupFrom + "-to-3.14.0.dump"
+			srv.jobStore.Save(job)
+			runFailedSwitchBack(srv, job)
+			if got := strings.Join(db.fittedFor, ","); got != want || db.restores != 1 || len(exec.prepareCalls()) != 0 {
+				t.Errorf("made to fit %q, want %q (restores %d, %v)", got, want, db.restores, exec.calls)
+			}
+		})
+	}
+}
+
+// The power failed after the containers had their names back, while v3.14 was
+// being checked: it is the good one, and must not be stopped.
+func TestPutPayramBack_ARepairLeavesTheVersionAlreadySwitchedBack(t *testing.T) {
+	db := &switchBackDatabase{now: stateAtBackup()}
+	srv, docker, job, _ := failedV314UpdateOn(t, db, "running", &prepareExec{})
+	docker.containers["payram-failed"] = docker.containers["payram-previous"]
+	delete(docker.containers, "payram-previous")
+	job.PreviousImage = "payramapp/payram:3.14.0"
+	job.BackupPath = "/backups/payram-backup-20261222-100000-3.12.0-to-3.14.0.dump"
+	job.DatabaseCheck, job.SwitchStage = jobs.DatabaseCheckRestored, jobs.SwitchStageReverting
 	srv.jobStore.Save(job)
 	runFailedSwitchBack(srv, job)
-
-	if len(exec.calls) != 0 {
-		t.Errorf("nothing may run in a stopped newer container over a restored database: %v", exec.calls)
+	if len(db.fittedFor) != 0 || docker.did("stop payram") || docker.get("payram").status != "running" {
+		t.Errorf("fitted %v, payram %+v, calls %v", db.fittedFor, docker.get("payram"), docker.calls)
 	}
-	if c := docker.get("payram"); c.image != "payramapp/payram:3.12.0" || c.status != "running" {
-		t.Errorf("payram = %+v, want the older version switched back and running (%v)", c, docker.calls)
+}
+
+// Putting the locked container back was cut off: nothing is guessed or started,
+// also when that it had begun could not be saved.
+func TestPutPayramBack_ACutOffUndoIsLeftForAPerson(t *testing.T) {
+	for _, prepare := range []string{jobs.RollbackPrepareUndoing, jobs.RollbackPrepareStarted} {
+		srv, docker, job, _ := failedV314UpdateOn(t, &switchBackDatabase{now: stateAtBackup()}, "created", &prepareExec{})
+		job.DatabaseCheck, job.RollbackPrepare = jobs.DatabaseCheckUnchanged, prepare
+		srv.jobStore.Save(job)
+		runFailedSwitchBack(srv, job)
+		saved, _ := srv.jobStore.LoadLatest()
+		if saved.FailureCode != jobs.FailureRollbackPrepareRefused || docker.did("start payram") || docker.did("start payram-previous") {
+			t.Errorf("%s: job %s, calls %v", prepare, saved.FailureCode, docker.calls)
+		}
+	}
+}
+
+// prepare-rollback locks the container, and only the job can tell an updater
+// that starts again after a power cut.
+func TestPutPayramBack_APowerCutAroundPrepareRollback(t *testing.T) {
+	for state, wantImage := range map[string]string{jobs.RollbackPrepareDone: "payramapp/payram:3.12.0", jobs.RollbackPrepareStarted: "payramapp/payram:3.14.0"} {
+		t.Run(state, func(t *testing.T) {
+			exec := &prepareExec{}
+			srv, docker, job, _ := failedV314UpdateOn(t, &switchBackDatabase{now: stateAtBackup()}, "exited", exec)
+			job.RollbackPrepare, job.StoppedForCheck = state, true
+			srv.jobStore.Save(job)
+			runFailedSwitchBack(srv, job)
+			if docker.did("start payram") && state == jobs.RollbackPrepareStarted && docker.get("payram-prepared").image == "" {
+				t.Errorf("a container that may be locked was started: %v", docker.calls)
+			}
+			if c := docker.get("payram"); c.image != wantImage || c.status != "running" {
+				t.Errorf("payram = %+v, want %s running (%v)", c, wantImage, docker.calls)
+			}
+			if len(exec.prepareCalls()) != 0 {
+				t.Errorf("the command ran again: %v", exec.calls)
+			}
+			saved, _ := srv.jobStore.LoadLatest()
+			if told := strings.Contains(saved.Message, "payram-prepared"); told != (state == jobs.RollbackPrepareStarted) {
+				t.Errorf("what became of the locked container must be said: %s", saved.Message)
+			}
+		})
 	}
 }
 

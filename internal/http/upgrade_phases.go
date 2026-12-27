@@ -91,6 +91,7 @@ func (s *Server) runUpgrade(ctx context.Context, job *jobs.Job, plan *UpgradePla
 	}
 	// The release this update started from (job.FromVersion moves with each hop).
 	startedFrom := container.ReleaseVersion(current.Labels, current.ImageTag, job.FromVersion)
+	job.StartedFrom = baseVersionTag(startedFrom)
 
 	if isDryRun {
 		s.executeDryRun(job, imageRepo, tag, containerName, spec)
@@ -111,6 +112,14 @@ func (s *Server) runUpgrade(ctx context.Context, job *jobs.Job, plan *UpgradePla
 
 	for i, hop := range hops {
 		if i > 0 {
+			// The step before is finished. Until this one creates its container,
+			// a failure (a download) or a restart finds PayRam unchanged.
+			job.SwitchStage, job.SwitchedAt = jobs.SwitchStageNone, time.Time{}
+			job.QuiescedPrograms = nil // they were the version's before this one
+			if err := s.jobStore.Save(job); err != nil {
+				s.failBeforeChange(job, "STATE_SAVE_FAILED", fmt.Sprintf("Could not save the update's progress: %v", err))
+				return
+			}
 			if current, spec, tag, ok = s.prepareHop(ctx, job, containerName, manifestData, hop, plan.ArchSupport); !ok {
 				return
 			}
@@ -243,6 +252,13 @@ func (s *Server) failStep(ctx context.Context, sw *switchover.Switch, job *jobs.
 	s.putPayramBack(ctx, sw, job, code, reason, changed)
 }
 
+// isDockerError reports whether a step failed because of what Docker said about
+// a container, not because of PayRam's answer.
+func isDockerError(err error) bool {
+	var stepErr *switchover.StepError
+	return errors.As(err, &stepErr) && stepErr.Code == "DOCKER_ERROR"
+}
+
 // stageReachedCutover reports whether the switch may have stopped PayRam.
 func stageReachedCutover(stage jobs.SwitchStage) bool {
 	switch stage {
@@ -282,7 +298,13 @@ func (s *Server) putPayramBack(ctx context.Context, sw *switchover.Switch, job *
 			return
 		}
 		s.setProgress(job, jobs.JobStateVerifying, fmt.Sprintf("Putting PayRam %s back", from))
-		if err := sw.Restore(ctx, job); err != nil {
+		err := sw.Restore(ctx, job)
+		// Not once a locked container was being replaced (Undone): half of that
+		// cannot be told from all of it.
+		for try := 1; err != nil && sw.Undone() == nil && sw.TryAgain(ctx, try, err.Error()); try++ {
+			err = sw.Restore(ctx, job)
+		}
+		if err != nil {
 			if restored {
 				s.finishFailed(job, jobs.FailureRollbackFailed, causeCode, fmt.Sprintf(
 					"The update to %s failed (%s). The backup taken at %s was restored, so the database matches %s again, but PayRam could not be switched back to %s automatically: %v. PayRam may be down. Start %s (not the new version) by following the recovery steps, or contact PayRam support with the updater log.",
@@ -295,7 +317,18 @@ func (s *Server) putPayramBack(ctx context.Context, sw *switchover.Switch, job *
 			return
 		}
 		probe := s.newProbe(job.CoreBaseURL, job.ContainerName, s.shouldUseLegacyForTarget(s.currentPolicyInit, job.FromVersion))
-		if _, err := sw.WaitHealthy(ctx, job.ContainerName, probe, ""); err != nil {
+		_, err = sw.WaitHealthy(ctx, job.ContainerName, probe, "")
+		// Docker going away now takes PayRam with it, and starts it again when it
+		// is back. No answer within the whole window is final.
+		for try := 1; isDockerError(err) && sw.TryAgain(ctx, try, err.Error()); try++ {
+			// Docker does not start one whose restart policy is "no" (nothing
+			// happens when it runs already).
+			if startErr := sw.Docker.Start(ctx, job.ContainerName); startErr != nil {
+				s.jobStore.AppendLog(fmt.Sprintf("Warning: %v", startErr))
+			}
+			_, err = sw.WaitHealthy(ctx, job.ContainerName, probe, "")
+		}
+		if err != nil {
 			name := recovery.ShellQuote(job.ContainerName)
 			switch {
 			case restored:
@@ -328,7 +361,7 @@ func (s *Server) putPayramBack(ctx context.Context, sw *switchover.Switch, job *
 			safety = fmt.Sprintf(" The database as the new version left it is saved in %s.", job.SafetyBackupPath)
 		}
 		s.finishFailed(job, jobs.FailureUpgradeRolledBackRestored, causeCode, fmt.Sprintf(
-			"The update to %s did not complete (%s). The new version had already changed the database, so the updater restored the backup taken at %s and switched PayRam back to %s, which is running. %s It had sent no payout or sweep and handed out no payment address since the backup, so nothing can be paid twice or missed.%s The new version's container is kept as %s for PayRam support.",
+			"The update to %s did not complete (%s). The new version had already changed the database, so the updater restored the backup taken at %s and switched PayRam back to %s, which is running. %s It had sent no payout and handed out no payment address since the backup, so nothing can be paid twice and every deposit is found again. An invoice created since then has to be created again.%s The new version's container is kept as %s for PayRam support.",
 			target, reason, formatBackupTime(job.BackupTakenAt), from, dataRemovedByRestore, safety, failedName)+databasePort)
 	case changed:
 		why := "The new version did not change the database's structure"
@@ -387,8 +420,12 @@ func (s *Server) newSwitch() *switchover.Switch {
 		Record:   jobRecorder{store: s.jobStore},
 		Timing:   s.switchTiming,
 		Programs: supervisorPrograms{s: s},
-		Database: switchDatabase{containers: s.containerBackupExec, restorer: s.backupManager},
+		Database: switchDatabase{containers: s.containerBackupExec, restorer: s.backupManager, docker: s.dockerRunner},
 		Exec:     s.dockerRunner,
+		WaitForDocker: func(ctx context.Context) bool {
+			job, err := s.jobStore.LoadLatest()
+			return err == nil && job != nil && s.waitForDocker(ctx, job)
+		},
 		RecreateSpec: func(ctx context.Context, name string) (*container.ContainerSpec, error) {
 			return container.NewInspector(s.config.DockerBin, logger.StdLogger()).SameSpec(ctx, name)
 		},
@@ -572,62 +609,20 @@ func (s *Server) preflightChecks(ctx context.Context, job *jobs.Job, containerNa
 
 	// Query actual database size for accurate space calculation
 	s.jobStore.AppendLog("Pre-flight: Querying database size...")
-	var backupSpaceGB float64 = 2.0 // Default fallback if query fails
-
-	inspector := backup.NewDockerInspector(s.config.DockerBin, nil)
-	dbConfig, err := inspector.GetDBConfig(ctx, containerName)
-	if err == nil {
-		dbSizeChecker := diskspace.NewDBSizeChecker(s.config.DockerBin)
-
-		// Convert ContainerDBConfig to diskspace.DBConfig
-		diskspaceDBConfig := &diskspace.DBConfig{
-			Host:     dbConfig.Host,
-			Port:     dbConfig.Port,
-			Database: dbConfig.Database,
-			Username: dbConfig.Username,
-			Password: dbConfig.Password,
-		}
-
-		dbSizeBytes, queryErr := dbSizeChecker.GetDatabaseSize(ctx, containerName, diskspaceDBConfig)
-		if queryErr == nil && dbSizeBytes > 0 {
-			dbSizeGB := float64(dbSizeBytes) / (1024 * 1024 * 1024)
-			// Require 1.5x database size for backup (accounts for compression variation and safety margin)
-			backupSpaceGB = dbSizeGB * 1.5
-			if backupSpaceGB < 1.0 {
-				backupSpaceGB = 1.0 // Minimum 1GB
-			}
-			s.jobStore.AppendLog(fmt.Sprintf("Database size: %.2f GB, requiring %.2f GB backup space (1.5x for safety)", dbSizeGB, backupSpaceGB))
-		} else {
-			s.jobStore.AppendLog(fmt.Sprintf("Warning: Unable to query database size, assuming %.1f GB for backup space calculation", backupSpaceGB))
-		}
+	dbSizeBytes, err := s.containerBackupExec.DatabaseSize(ctx, containerName)
+	if err != nil {
+		dbSizeBytes = 0
+	}
+	need := diskspace.ForUpdate(s.config.Backup.Dir, dbSizeBytes)
+	if need.DatabaseGB > 0 {
+		s.jobStore.AppendLog(fmt.Sprintf("Database size: %.2f GB, requiring %.2f GB backup space (1.5x for safety)", need.DatabaseGB, need.BackupGB))
 	} else {
-		s.jobStore.AppendLog(fmt.Sprintf("Warning: Unable to detect database config, assuming %.1f GB for backup space calculation", backupSpaceGB))
+		s.jobStore.AppendLog(fmt.Sprintf("Warning: Unable to query database size, assuming %.1f GB for backup space calculation", need.BackupGB))
 	}
 
 	// Check disk space requirements with dynamic backup space
 	s.jobStore.AppendLog("Pre-flight: Checking disk space availability...")
-	requirements := []diskspace.SpaceRequirement{
-		{
-			Path:          s.config.Backup.Dir,
-			MinFreeGB:     backupSpaceGB,
-			PurposeDesc:   "Backup directory",
-			FailIfMissing: true,
-		},
-		{
-			Path:          "/var/lib/docker",
-			MinFreeGB:     4.0, // ~4GB for typical Payram image
-			PurposeDesc:   "Docker storage",
-			FailIfMissing: false, // Don't fail if custom Docker root
-		},
-		{
-			Path:          "/",
-			MinFreeGB:     0.5, // At least 500MB for general operations
-			PurposeDesc:   "System root",
-			FailIfMissing: true,
-		},
-	}
-
-	results, allSufficient := diskspace.CheckAvailableSpace(requirements)
+	results, allSufficient := diskspace.CheckAvailableSpace(need.Requirements)
 
 	// Log all check results
 	for _, line := range diskspace.FormatCheckResults(results) {
@@ -681,23 +676,43 @@ func (s *Server) supervisorctlStop(ctx context.Context, containerName string, pr
 	return nil
 }
 
-// supervisorctlStart starts programs inside the container. A program that is
+// supervisorctlStart starts programs inside the container and sees that they
+// stay up (backup.StartPrograms, as after a restore); those that do not are
+// started once more. An error means PayRam itself is down, and the caller
+// restarts the container. A program that is
 // already running is fine: after a partial stop, starting everything that
 // was stopped is the way back.
 func (s *Server) supervisorctlStart(ctx context.Context, containerName string, programs []string) error {
 	if len(programs) == 0 {
 		return nil
 	}
-	args := append([]string{"exec", containerName, "supervisorctl", "start"}, programs...)
-	cmd := exec.CommandContext(ctx, s.config.DockerBin, args...)
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		if allStarted(string(output)) {
-			return nil
-		}
-		return fmt.Errorf("supervisorctl start failed: %w: %s", err, strings.TrimSpace(string(output)))
+	wait := s.programsWait
+	if wait == (backup.ProgramsWait{}) {
+		wait = backup.DefaultProgramsWait
 	}
-	return nil
+	supervisorctl := func(ctx context.Context, args ...string) (string, error) {
+		if args[0] == "status" {
+			return s.supervisorctlStatus(ctx, containerName)
+		}
+		cmd := exec.CommandContext(ctx, s.config.DockerBin, append([]string{"exec", containerName, "supervisorctl"}, args...)...)
+		output, err := cmd.CombinedOutput()
+		if err != nil && !allStarted(string(output)) {
+			return string(output), fmt.Errorf("supervisorctl start failed: %w: %s", err, strings.TrimSpace(string(output)))
+		}
+		return string(output), nil
+	}
+	err := backup.StartPrograms(ctx, supervisorctl, containerName, programs, wait)
+	var down *backup.ProgramsNotRunningError
+	if !errors.As(err, &down) {
+		return err
+	}
+	err = backup.StartPrograms(ctx, supervisorctl, containerName, down.Names(), wait)
+	if errors.As(err, &down) && !down.PayramDown() {
+		// Restarting PayRam would take it offline and not help this one.
+		s.jobStore.AppendLog(fmt.Sprintf("Warning: %v", down))
+		return nil
+	}
+	return err
 }
 
 // allStarted reports whether supervisorctl's output says every program is
@@ -887,7 +902,7 @@ func (s *Server) takePreUpgradeBackup(ctx context.Context, job *jobs.Job, contai
 			})
 
 			// Prune old backups (using legacy manager for retention logic)
-			if _, err := s.backupManager.PruneBackups(s.backupManager.Config.Retention); err != nil {
+			if _, err := s.backupManager.PruneBackups(s.backupManager.Config.Retention, backupResult.Path); err != nil {
 				s.jobStore.AppendLog(fmt.Sprintf("Warning: failed to prune old backups: %v", err))
 			}
 			return backupResult.Path, nil

@@ -139,10 +139,14 @@ func TestUndoPrepare_RunningContainerIsUnlockedThenRestarted(t *testing.T) {
 			m.exec.prepare = tc.result
 			ctx := context.Background()
 			_ = m.w.PrepareRollback(ctx, "payram")
+			m.d.containers["payram"].restart = "no" // as the database check leaves it
 
-			res := m.w.UndoPrepare(ctx, "payram", "")
+			res := m.w.UndoPrepare(ctx, "payram", "unless-stopped")
 			if res.Outcome != PreparedRestarted {
 				t.Fatalf("outcome = %s (%s)", res.Outcome, res.Message)
+			}
+			if got := m.d.containers["payram"].restart; got != "unless-stopped" {
+				t.Errorf("restart policy = %q, want the merchant's back", got)
 			}
 			m.assertV314Runs(t)
 			if m.exec.cancelCalls() != 1 {

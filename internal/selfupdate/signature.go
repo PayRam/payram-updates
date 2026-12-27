@@ -3,12 +3,12 @@ package selfupdate
 import (
 	"bufio"
 	"bytes"
-	"crypto/ed25519"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"regexp"
 	"strings"
+
+	"github.com/payram/payram-updater/internal/ed25519sig"
 )
 
 // releaseTag is the only tag shape a self-update installs: vMAJOR.MINOR.PATCH.
@@ -49,18 +49,16 @@ func VerifySums(tag string, sums, signature []byte, publicKey string) error {
 	if strings.TrimSpace(publicKey) == "" {
 		return ErrNoSigningKey
 	}
-	key, err := base64.StdEncoding.DecodeString(strings.TrimSpace(publicKey))
-	if err != nil || len(key) != ed25519.PublicKeySize {
+	switch err := ed25519sig.Verify(publicKey, SignedMessage(tag, sums), signature); {
+	case err == nil:
+		return nil
+	case errors.Is(err, ed25519sig.ErrKey):
 		return fmt.Errorf("%w: the built-in key is not a base64 Ed25519 public key", ErrNoSigningKey)
-	}
-	sig, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(signature)))
-	if err != nil || len(sig) != ed25519.SignatureSize {
+	case errors.Is(err, ed25519sig.ErrFormat):
 		return fmt.Errorf("%w (SHA256SUMS.sig is not a base64 Ed25519 signature)", ErrBadSignature)
-	}
-	if !ed25519.Verify(ed25519.PublicKey(key), SignedMessage(tag, sums), sig) {
+	default:
 		return fmt.Errorf("%w for %s", ErrBadSignature, tag)
 	}
-	return nil
 }
 
 // ParseSums reads a sha256sum-style file ("<64 hex>  <name>" per line; a

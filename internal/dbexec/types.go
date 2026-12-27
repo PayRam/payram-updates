@@ -53,6 +53,10 @@ type DBCreds struct {
 	Username string
 	Password string
 	SSLMode  string
+	// SSLRootCert is the host path of the CA certificate an external database
+	// is verified with (PayRam's data folder's tls/db-ca.crt, see
+	// HostDatabaseCAFile); "" for none. Only the tools run on the host use it.
+	SSLRootCert string
 }
 
 // Validate checks that required credentials are present.

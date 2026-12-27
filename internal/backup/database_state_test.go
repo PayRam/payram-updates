@@ -31,21 +31,24 @@ func TestMoneyRecordDigestSQL_CountsAMissingColumnAsEmpty(t *testing.T) {
 	}
 }
 
-func TestMoneyRecordDigestSQL_SweepLocksOnly(t *testing.T) {
-	var locks moneyRecord
+func TestMoneyRecordDigestSQL_OnlySignedBitcoinSweeps(t *testing.T) {
+	var sweeps moneyRecord
 	for _, record := range moneyRecords {
 		if record.Table == "generic_data_stores" {
-			locks = record
+			t.Fatal("a sweep to the merchant's own wallet does not stop the way back")
+		}
+		if record.Table == "sweep_transactions" {
+			sweeps = record
 		}
 	}
-	columns := map[string]bool{"generic_data_stores.id": true, "generic_data_stores.type": true, "generic_data_stores.status": true, "generic_data_stores.data": true, "generic_data_stores.valid_till": true}
-	statement := moneyRecordDigestSQL(locks, columns)
-	if !strings.Contains(statement, "WHERE type LIKE '%sweep%'") || !strings.Contains(statement, "extract(epoch FROM valid_till)") {
+	columns := map[string]bool{"sweep_transactions.id": true, "sweep_transactions.tx_hash": true, "sweep_transactions.signed_payload": true}
+	statement := moneyRecordDigestSQL(sweeps, columns)
+	if !strings.Contains(statement, "WHERE coalesce(tx_hash, '') <> '' OR coalesce(signed_payload, '') <> '' OR status = 'sweep_initiated'") {
 		t.Fatalf("statement: %s", statement)
 	}
-	delete(columns, "generic_data_stores.type")
-	if got := moneyRecordDigestSQL(locks, columns); got != "" {
-		t.Fatalf("without the type column the filter cannot run, so the table is skipped: %s", got)
+	delete(columns, "sweep_transactions.signed_payload")
+	if got := moneyRecordDigestSQL(sweeps, columns); got != "" {
+		t.Fatalf("without the signed_payload column the filter cannot run, so the table is skipped: %s", got)
 	}
 }
 

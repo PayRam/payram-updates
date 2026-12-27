@@ -19,14 +19,6 @@ type BackupConfig struct {
 	PGPassword string
 }
 
-const (
-	// DefaultAutoUpdateEnabled controls the default auto-update setting.
-	// Change this constant to flip the default behavior globally.
-	DefaultAutoUpdateEnabled = false
-	// DefaultAutoUpdateIntervalHours is the default check interval in hours.
-	DefaultAutoUpdateIntervalHours = 24
-)
-
 // Config holds all configuration for the payram-updater service.
 // STATELESS DESIGN: This updater does not persist runtime configuration.
 // Container runtime details (ports, env vars, mounts, networks) are discovered
@@ -55,10 +47,8 @@ type Config struct {
 	TargetContainerName       string // Optional: overrides manifest container_name
 	ImageRepoOverride         string // Optional: for testing with different image repos (e.g., payram-dummy)
 	DebugVersionMode          bool   // When true, allows arbitrary version names and uses release list ordering
-	AutoUpdateEnabled         bool
-	AutoUpdateInterval        int // Hours
-	BackupTimeoutSeconds      int // How long a pre-upgrade backup may write nothing (default 600s)
-	HealthCheckTimeoutSeconds int // How long a new version gets to answer its health check (default 600s; it migrates first)
+	BackupTimeoutSeconds      int    // How long a pre-upgrade backup may write nothing (default 600s)
+	HealthCheckTimeoutSeconds int    // How long a new version gets to answer its health check (default 600s; it migrates first)
 	SupervisorExclude         []string
 	SupervisorInclude         []string
 	Backup                    BackupConfig
@@ -114,8 +104,6 @@ func Load() (*Config, error) {
 		ImageRepoOverride:         os.Getenv("IMAGE_REPO_OVERRIDE"),   // Optional: for testing (e.g., "payram-dummy")
 		SelfUpdateReleaseURL:      strings.TrimRight(os.Getenv("SELF_UPDATE_RELEASE_URL"), "/"),
 		DebugVersionMode:          getEnvString("DEBUG_VERSION_MODE", "") == "true",
-		AutoUpdateEnabled:         DefaultAutoUpdateEnabled,
-		AutoUpdateInterval:        DefaultAutoUpdateIntervalHours,
 		BackupTimeoutSeconds:      getEnvPositiveInt("BACKUP_TIMEOUT_SECONDS", 600),
 		HealthCheckTimeoutSeconds: getEnvInt("HEALTH_CHECK_TIMEOUT_SECONDS", 600),
 		SupervisorExclude:         parseCSV(getEnvString("SUPERVISOR_EXCLUDE", "postgres,postgresql")),
@@ -146,10 +134,6 @@ func Load() (*Config, error) {
 
 	if cfg.CoreBaseURL != "" && !strings.HasPrefix(cfg.CoreBaseURL, "http://") && !strings.HasPrefix(cfg.CoreBaseURL, "https://") {
 		return nil, fmt.Errorf("CORE_BASE_URL must start with http:// or https://, got '%s'", cfg.CoreBaseURL)
-	}
-
-	if cfg.AutoUpdateEnabled && cfg.AutoUpdateInterval < 1 {
-		return nil, fmt.Errorf("AUTO_UPDATE_INTERVAL_HOURS must be at least 1 when auto update is enabled, got %d", cfg.AutoUpdateInterval)
 	}
 
 	return cfg, nil

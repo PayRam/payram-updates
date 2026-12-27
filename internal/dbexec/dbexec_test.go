@@ -202,7 +202,11 @@ func TestDiscoverDBContext_FromEnv(t *testing.T) {
 
 func TestDiscoverDBContext_RunningContainerNamesAppContainer(t *testing.T) {
 	executor := &mockExecutor{executeFunc: func(ctx context.Context, name string, args []string, env []string) ([]byte, error) {
-		return []byte(`["POSTGRES_HOST=db.internal","POSTGRES_DATABASE=payram","POSTGRES_USERNAME=payram","POSTGRES_PASSWORD=x"]`), nil
+		envJSON := `["POSTGRES_HOST=db.internal","POSTGRES_DATABASE=payram","POSTGRES_USERNAME=payram","POSTGRES_PASSWORD=x"]`
+		if strings.Contains(strings.Join(args, " "), "{{json .Mounts}}") {
+			return []byte(envJSON + "\n[]"), nil
+		}
+		return []byte(envJSON), nil
 	}}
 	dbCtx, err := DiscoverDBContext(context.Background(), executor, DiscoverOpts{ContainerName: "payram-core", Logger: &mockLogger{}})
 	if err != nil {
