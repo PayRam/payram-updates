@@ -87,6 +87,22 @@ func TestStartProgramsAgain_ProgramsThatDoNotComeBackAreNamed(t *testing.T) {
 	}
 }
 
+// What keeps merchants and customers out makes PayRam down; a listener that keeps
+// stopping does not (QA s6-32: nginx and payram-web were left out).
+func TestProgramsNotRunningError_PayramDown(t *testing.T) {
+	for name, down := range map[string]bool{
+		"payram-core": true, "redis-server": true, "nginx": true, "payram-web": true,
+		"eth-listener": false, "webhook-processor": false, "account-processor": false,
+	} {
+		if got := (&ProgramsNotRunningError{States: map[string]string{name: "FATAL"}}).PayramDown(); got != down {
+			t.Errorf("%s FATAL: down %v, want %v", name, got, down)
+		}
+	}
+	if !(&ProgramsNotRunningError{States: map[string]string{"eth-listener": "UNKNOWN"}}).PayramDown() {
+		t.Error("a state nobody can read is not told as fine")
+	}
+}
+
 // The restore itself reports it: restored, but not a success.
 func TestRestoreBackup_ReportsProgramsThatDidNotComeBack(t *testing.T) {
 	after := strings.Replace(runningWithRedis, "payram-core      RUNNING   pid 10, uptime 1:00:00", "payram-core      BACKOFF   Exited too quickly", 1)

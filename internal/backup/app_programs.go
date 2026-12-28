@@ -51,12 +51,14 @@ type ProgramsNotRunningError struct {
 	Cause error
 }
 
-// PayramDown reports whether PayRam itself is down: its API, or the Redis that
-// every program needs. Any other program can keep stopping for a reason of its
-// own (a blockchain node that does not answer).
+// PayramDown reports whether PayRam itself is down: its API, the Redis that
+// every program needs, or what serves the dashboard and the payment pages
+// (nginx and payram-web; the health check asks the API directly and does not
+// see them). Any other program can keep stopping for a reason of its own (a
+// blockchain node that does not answer).
 func (e *ProgramsNotRunningError) PayramDown() bool {
 	for name, state := range e.States {
-		if state == "UNKNOWN" || isRedis(name) || strings.Contains(name, "payram-core") {
+		if state == "UNKNOWN" || isRedis(name) || name == "nginx" || name == "payram-web" || strings.Contains(name, "payram-core") {
 			return true
 		}
 	}
