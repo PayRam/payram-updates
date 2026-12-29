@@ -170,6 +170,7 @@ func TestHandleUpgradeRun_RefusedPlanReleasesTheSlot(t *testing.T) {
 	policyPath := buildPolicyFile(t, "3.10.0", []string{"3.10.0"}, nil)
 	srv := newTestServer(t, policyPath, writeManifest(t, "payramapp/payram"))
 	srv.jobStore = jobs.NewStore(t.TempDir())
+	srv.versionLookup = func(context.Context) string { return "3.10.0" }
 
 	req := httptest.NewRequest(http.MethodPost, "/upgrade/run", strings.NewReader(`{"requestedTarget":"9.9.9","currentVersion":"3.10.0"}`))
 	w := httptest.NewRecorder()
@@ -195,7 +196,7 @@ func TestStartUpgrade_CountsTheJob(t *testing.T) {
 	srv.config.StateDir = t.TempDir()
 	srv.config.DockerBin = "false" // every docker call fails: the job ends before changing anything
 
-	plan := srv.PlanUpgrade(context.Background(), jobs.JobModeDashboard, "3.10.0", "")
+	plan := srv.PlanUpgrade(context.Background(), jobs.JobModeDashboard, "3.10.0", "3.9.0")
 	if plan.State == jobs.JobStateFailed {
 		t.Fatalf("plan failed: %s", plan.Message)
 	}

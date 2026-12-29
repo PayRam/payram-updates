@@ -338,7 +338,7 @@ deposit and payout recorded after the backup was taken.
 | `UPGRADE_RESTORE_DECLINED` | No: you answered "no" to the restore, so both versions are stopped. | Follow the playbook and contact PayRam support. |
 | `ROLLBACK_FAILED` | Maybe not. The new version failed and switching back failed too. | Follow the playbook: it shows how to start `<name>-previous`, the version that ran before. Do not restore a backup unless support asks. |
 | `UPGRADE_INTERRUPTED` | Yes. The updater stopped mid-update (restart, crash, reboot) and put PayRam back when it came up. | Retry the update. |
-| `DOCKER_CREATE_FAILED`, `TARGET_NOT_ALLOWED`, `DOCKER_PULL_FAILED`, `BACKUP_FAILED`, `BACKUP_TIMEOUT`, `DISK_SPACE_LOW`, `POLICY_FETCH_FAILED`, `MANIFEST_FETCH_FAILED`, ... | Yes, unchanged: the update stopped before PayRam was touched. | Fix the cause shown in the playbook and retry. |
+| `DOCKER_CREATE_FAILED`, `TARGET_NOT_ALLOWED`, `CURRENT_VERSION_UNKNOWN`, `DOCKER_PULL_FAILED`, `BACKUP_FAILED`, `BACKUP_TIMEOUT`, `DISK_SPACE_LOW`, `POLICY_FETCH_FAILED`, `MANIFEST_FETCH_FAILED`, ... | Yes, unchanged: the update stopped before PayRam was touched. | Fix the cause shown in the playbook and retry. |
 | `HEALTHCHECK_FAILED`, `VERSION_MISMATCH`, `DOCKER_ERROR` (from older updater versions) | Often yes: check first. Updater v0.2.3 reports `HEALTHCHECK_FAILED` on every install that publishes only ports 80/443, even when PayRam is healthy. | Run the health check above. If it replies ok, run `payram-updater sync` and you are done. |
 
 During an update the updater saves its progress at least every 30 seconds. If

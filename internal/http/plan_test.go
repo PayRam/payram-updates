@@ -193,20 +193,20 @@ func TestPlanUpgrade_BreakpointCapping(t *testing.T) {
 			wantResolved:    "1.9.9",
 		},
 
-		// --- no currentVersion: gate logic skipped, upgrade proceeds as-is ---
+		// --- the running version is unknown: refused, never a guess ---
 		{
-			name:            "no currentVersion, targeting 1.8.0 (breakpoint) proceeds as-is",
+			name:            "no currentVersion, targeting 1.8.0 (breakpoint) is refused",
 			currentVersion:  "",
 			requestedTarget: "1.8.0",
-			wantState:       jobs.JobStateReady,
-			wantResolved:    "1.8.0",
+			wantState:       jobs.JobStateFailed,
+			wantFailureCode: "CURRENT_VERSION_UNKNOWN",
 		},
 		{
-			name:            "no currentVersion, targeting 1.9.9 proceeds as-is",
+			name:            "no currentVersion, targeting 1.9.9 is refused",
 			currentVersion:  "",
 			requestedTarget: "1.9.9",
-			wantState:       jobs.JobStateReady,
-			wantResolved:    "1.9.9",
+			wantState:       jobs.JobStateFailed,
+			wantFailureCode: "CURRENT_VERSION_UNKNOWN",
 		},
 		// --- arm64 builds report "<version>-arm64": the same release, not a pre-release ---
 		{
@@ -294,13 +294,13 @@ func TestPlanUpgrade_StopPoints(t *testing.T) {
 			wantState:       jobs.JobStateReady,
 			wantResolved:    "1.9.9",
 		},
-		// no currentVersion → gate logic skipped
+		// no currentVersion → refused: the stop point may lie on the way
 		{
-			name:            "no currentVersion, targeting 2.0.0 (stop point) proceeds as-is",
+			name:            "no currentVersion, targeting 2.0.0 (stop point) is refused",
 			currentVersion:  "",
 			requestedTarget: "2.0.0",
-			wantState:       jobs.JobStateReady,
-			wantResolved:    "2.0.0",
+			wantState:       jobs.JobStateFailed,
+			wantFailureCode: "CURRENT_VERSION_UNKNOWN",
 		},
 	}
 
@@ -507,11 +507,11 @@ func TestHandleUpgradePlan_UsesTheRunningVersionNotTheCallers(t *testing.T) {
 			wantFailureCode: jobs.FailureTargetNotAllowed,
 		},
 		{
-			// the running version cannot be told: gate logic is skipped
-			name:         "unknown running version, non-breakpoint target proceeds",
-			running:      "",
-			body:         `{"requestedTarget":"1.9.9"}`,
-			wantResolved: "1.9.9",
+			// the running version cannot be told: nothing is planned on a guess
+			name:            "unknown running version is refused",
+			running:         "",
+			body:            `{"requestedTarget":"1.9.9"}`,
+			wantFailureCode: "CURRENT_VERSION_UNKNOWN",
 		},
 	}
 
@@ -592,5 +592,48 @@ func TestHandleUpgradeRun_UsesTheRunningVersionNotTheCallers(t *testing.T) {
 	}
 	if job.ResolvedTarget != "1.8.0" {
 		t.Errorf("expected job resolvedTarget 1.8.0, got %q", job.ResolvedTarget)
+	}
+}
+
+// Docker answers too slowly to tell which version PayRam runs. An update a
+// person starts is then refused: installing the newest release could skip one
+// that has to be passed first, or one that is only installed by hand.
+func TestUpgrade_SlowDockerIsRefusedNotGuessed(t *testing.T) {
+	gate := []map[string]string{{"version": "3.15.1", "reason": "Has to be passed first."}}
+	byHand := []map[string]string{{"version": "3.15.2", "reason": "Has to be installed by hand on the server."}}
+	releases := []string{"3.15.0", "3.15.1", "3.15.2"}
+	docker := filepath.Join(t.TempDir(), "docker")
+	if err := os.WriteFile(docker, []byte("#!/bin/sh\nexec sleep 3\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, policyPath := range map[string]string{
+		"a version to pass first": buildPolicyFile(t, "3.15.2", releases, gate),
+		"by hand only":            buildPolicyFileWithStopPoints(t, "3.15.2", releases, nil, byHand),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			srv := New(&config.Config{
+				PolicyURL: policyPath, RuntimeManifestURL: buildManifestFile(t), FetchTimeoutSeconds: 1,
+				StateDir: t.TempDir(), DockerBin: docker, ExecutionMode: "dry-run",
+			}, jobs.NewStore(t.TempDir()))
+			t.Cleanup(func() { srv.upgradeWg.Wait() })
+			for path, handler := range map[string]http.HandlerFunc{"/upgrade/plan": srv.HandleUpgradePlan(), "/upgrade/run": srv.HandleUpgradeRun()} {
+				w := httptest.NewRecorder()
+				handler(w, httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"requestedTarget":"latest"}`)))
+				var resp RunResponse
+				if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+					t.Fatal(err)
+				}
+				if resp.State != string(jobs.JobStateFailed) || resp.FailureCode != "CURRENT_VERSION_UNKNOWN" || !strings.HasSuffix(resp.Message, "Try again in a minute.") {
+					t.Errorf("%s: %+v, want a refusal that says to try again", path, resp)
+				}
+			}
+			if job, _ := srv.jobStore.LoadLatest(); job != nil {
+				t.Errorf("an update was started: %+v", job)
+			}
+			if srv.upgradeRunning.Load() {
+				t.Error("the refusal must release the update slot")
+			}
+		})
 	}
 }

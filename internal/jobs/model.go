@@ -100,6 +100,10 @@ const (
 	// release policy allows (unknown version, downgrade, foreign image).
 	// Refused before anything was touched.
 	FailureTargetNotAllowed = "TARGET_NOT_ALLOWED"
+	// FailureCurrentVersionUnknown: the version PayRam runs could not be read
+	// (Docker answers too slowly), so the release policy could not be checked.
+	// Refused before anything was touched.
+	FailureCurrentVersionUnknown = "CURRENT_VERSION_UNKNOWN"
 	// FailureContainerNotReplaceable: PayRam's container is set up so that
 	// the updater could not switch back to it (started with --rm). Refused
 	// before anything was touched.

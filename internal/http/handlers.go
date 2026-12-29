@@ -137,8 +137,8 @@ func writeModeError(w http.ResponseWriter, err error) {
 }
 
 // lookupCurrentVersion asks the running PayRam which version it is (its API,
-// or its image label). "" when it cannot be told; the release checks that
-// need it are then skipped, as for an updater that never knew it.
+// or its image label). "" when it cannot be told; a dashboard update is then
+// refused (see planWithPolicy).
 func (s *Server) lookupCurrentVersion(ctx context.Context) string {
 	if s.versionLookup != nil {
 		return s.versionLookup(ctx)
@@ -154,7 +154,7 @@ func (s *Server) lookupCurrentVersionWith(ctx context.Context, initVersion strin
 	}
 	version, err := s.runningVersion(ctx, initVersion)
 	if err != nil {
-		logger.Warnf("Server", "lookupCurrentVersion", "Could not tell which version PayRam runs (%v); the breakpoint and downgrade checks are skipped for this request", err)
+		logger.Warnf("Server", "lookupCurrentVersion", "Could not tell which version PayRam runs (%v); a dashboard update is refused until it can", err)
 		return ""
 	}
 	return version

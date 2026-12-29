@@ -278,6 +278,7 @@ func TestPlaybookClassification(t *testing.T) {
 		{jobs.FailureRollbackFailed, PayRamUncertain, SeverityManual, DataRiskPossible},
 		{jobs.FailureDockerCreateFailed, PayRamUnchanged, SeverityManual, DataRiskNone},
 		{jobs.FailureTargetNotAllowed, PayRamUnchanged, SeverityManual, DataRiskNone},
+		{jobs.FailureCurrentVersionUnknown, PayRamUnchanged, SeverityRetryable, DataRiskNone},
 		{"DOCKER_PULL_FAILED", PayRamUnchanged, SeverityRetryable, DataRiskNone},
 		{"POLICY_FETCH_FAILED", PayRamUnchanged, SeverityRetryable, DataRiskNone},
 		{"BACKUP_FAILED", PayRamUnchanged, SeverityRetryable, DataRiskNone},
