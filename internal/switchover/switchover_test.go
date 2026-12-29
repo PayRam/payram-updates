@@ -591,6 +591,31 @@ func TestSwitch_NothingIsChangedWhenProgressCannotBeSaved(t *testing.T) {
 	}
 }
 
+// Automatic updates retry an interrupted job whose saved stage is before
+// STOPPED, so that stage is saved before PayRam's container is touched.
+func TestCutover_SavesTheStageBeforeItTouchesPayram(t *testing.T) {
+	d := newFakeDocker()
+	w, rec, _ := newSwitch(d)
+	job := newJob()
+	if err := w.CreateNext(context.Background(), job, newSpec()); err != nil {
+		t.Fatal(err)
+	}
+	before := len(d.calls)
+	rec.fail = true
+	if err := w.Cutover(context.Background(), job, oldImage, "unless-stopped"); err == nil || len(d.calls) != before {
+		t.Fatalf("PayRam was touched before the stage was saved (%v): %v", err, d.calls[before:])
+	}
+
+	rec.fail = false
+	d.fail["update:payram"] = 1 // the first thing Cutover does to it
+	if err := w.Cutover(context.Background(), job, oldImage, "unless-stopped"); err == nil {
+		t.Fatal("the injected failure did not end the switch")
+	}
+	if last := rec.saved[len(rec.saved)-1]; last.SwitchStage != jobs.SwitchStageStopped {
+		t.Fatalf("saved stage %q when PayRam was touched", last.SwitchStage)
+	}
+}
+
 // TestRestore_FromEveryPointAnUpdateCanBeCutOff covers a crash, restart or
 // reboot at each point of the switch: Restore must bring the old PayRam back.
 func TestRestore_FromEveryPointAnUpdateCanBeCutOff(t *testing.T) {

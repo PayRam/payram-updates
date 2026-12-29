@@ -270,6 +270,8 @@ func (w *Switch) Cutover(ctx context.Context, job *jobs.Job, currentImage, curre
 	job.PreviousContainer = previous
 	job.PreviousImage = currentImage
 	job.PreviousRestartPolicy = currentRestartPolicy
+	// Save this before touching the container. Automatic updates retry an
+	// interrupted job whose stage is earlier, because nothing was changed.
 	job.SwitchStage = jobs.SwitchStageStopped
 	if err := w.save(job); err != nil {
 		return err
