@@ -112,8 +112,9 @@ func runInit() {
 	}
 	if settings.AutoUpdateEnabled && !wasEnabled {
 		// As when the dashboard turns them on: a release waits its full time.
-		if err := autoupdate.ForgetWait(autoupdate.StatePath(filepath.Dir(settingsPath))); err != nil {
-			fmt.Fprintf(os.Stderr, "Automatic updates were not turned on: %v\nCheck that the disk is not full, then run this again.\n", err)
+		statePath := autoupdate.StatePath(filepath.Dir(settingsPath))
+		if err := autoupdate.ForgetWait(statePath); err != nil {
+			fmt.Fprintf(os.Stderr, "Automatic updates were not turned on: %v\n%s\n", err, autoupdate.NotSavedAdvice(err, statePath))
 			os.Exit(1)
 		}
 	}

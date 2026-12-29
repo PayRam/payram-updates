@@ -510,7 +510,7 @@ curl http://127.0.0.1:2567/auto-update
 # {"enabled":true,"status":"waiting","target":"3.15.1","installAt":"...","reason":"...","checkedAt":"..."}
 # POST /auto-update/settings {"enabled":true|false}: only PayRam core (signed) or root's
 # `payram-updater auto-update on|off`. Answers like the GET; 400 INVALID_REQUEST, 401 CALL_REFUSED,
-# 500 STATE_UNAVAILABLE (nothing changed)
+# 500 STATE_UNAVAILABLE (nothing changed; `error` says what to do: make room on the disk, or which file to delete)
 curl http://127.0.0.1:2567/releases
 # {"currentVersion":"3.15.0","latest":"3.15.1","releases":[{"version":"3.15.1","publishedAt":"...",
 #   "autoUpdate":true,"manualReason":"...","summary":"...","notesUrl":"...","isNewer":true}]}
