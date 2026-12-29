@@ -6,12 +6,14 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -574,5 +576,78 @@ func TestAutoUpdate_AfterARestartInTheMiddleOfAnUpdate(t *testing.T) {
 				t.Fatalf("job %s (%s), automatic updates %+v", ended.FailureCode, ended.Message, status)
 			}
 		})
+	}
+}
+
+// A check that waits for a slow server must not hold up the switch, and must
+// obey it: it looks at the setting again before it starts anything.
+func TestAutoUpdateSettings_DoNotWaitForARunningCheck(t *testing.T) {
+	root := func(r *http.Request) {
+		r.RemoteAddr = "127.0.0.1:4000"
+		r.Header.Set(cli.TokenHeader, "root-token")
+	}
+	for _, slow := range []string{"PayRam's version", "the update's preparation"} {
+		for _, presses := range [][]bool{{false}, {false, true}} {
+			t.Run(fmt.Sprintf("%s, %v", slow, presses), func(t *testing.T) {
+				rig := newAutoUpdateRig(t, true)
+				rig.cliToken = "root-token"
+				rig.check(t)
+				rig.clock = rig.clock.Add(48 * time.Hour) // due
+
+				reached, release := make(chan struct{}), make(chan struct{})
+				var once sync.Once
+				wait := func() { once.Do(func() { close(reached); <-release }) }
+				if slow == "PayRam's version" {
+					rig.versionLookup = func(context.Context) string { wait(); return "3.14.0" }
+				} else {
+					web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						wait()
+						_, _ = w.Write([]byte(`{"image":{"repo":"payramapp/payram"}}`))
+					}))
+					t.Cleanup(web.Close)
+					rig.config.RuntimeManifestURL = web.URL
+				}
+				checked := make(chan struct{})
+				go func() { defer close(checked); rig.runAutoUpdateCheck(context.Background()) }()
+				<-reached
+
+				answered := make(chan struct{})
+				go func() {
+					defer close(answered)
+					for _, on := range presses {
+						w := rig.postSettings(fmt.Sprintf(`{"enabled":%v}`, on), root)
+						var status AutoUpdateResponse
+						if json.Unmarshal(w.Body.Bytes(), &status) != nil || w.Code != http.StatusOK || status.Enabled != on ||
+							(status.Status == autoupdate.StatusOff) == on || (on && status.Reason == "") || rig.autoUpdateEnabled() != on {
+							t.Errorf("enabled %v: %d %s", on, w.Code, w.Body)
+						}
+					}
+				}()
+				select {
+				case <-answered:
+				case <-time.After(3 * time.Second):
+					t.Error("the answer waited for the running check")
+				}
+				close(release)
+				<-answered
+				<-checked
+				rig.upgradeWg.Wait()
+
+				if job, _ := rig.jobStore.LoadLatest(); job != nil {
+					t.Fatalf("started after it was turned off: %+v", job)
+				}
+				// Turned off, the wait is forgotten; on again, it starts anew.
+				var status AutoUpdateResponse
+				rig.get(t, "/auto-update", &status)
+				on := presses[len(presses)-1]
+				if status.Enabled != on || (on && (status.Status != autoupdate.StatusWaiting || status.InstallAt.Before(rig.clock.Add(24*time.Hour)))) {
+					t.Fatalf("afterwards: %+v", status)
+				}
+				state, err := autoupdate.LoadState(autoupdate.StatePath(rig.config.StateDir))
+				if err != nil || state.AllowedSince.IsZero() == on || state.Sequence != 5 || state.Attempts != 0 {
+					t.Fatalf("state %+v, %v", state, err)
+				}
+			})
+		}
 	}
 }
