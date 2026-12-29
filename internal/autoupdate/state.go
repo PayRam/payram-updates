@@ -57,7 +57,7 @@ func (s State) AfterUpdate(job *jobs.Job) State {
 	}
 	if !runsPreviousVersion(job) {
 		s.NeedsPerson = true
-	} else if retryable[job.FailureCode] {
+	} else if changedNothing(job) {
 		return s
 	}
 	// Also when a person is needed: once they put PayRam right, the release

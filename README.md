@@ -204,7 +204,7 @@ It does not install, and says why, when:
 |---|---|
 | `waiting` | the release installs at the time shown |
 | `manual_required` | PayRam marked this release, or one before it, as one you install yourself |
-| `retry_scheduled` | the last try failed before anything changed (a download, disk space, the backup, Docker); it is tried once more a day later |
+| `retry_scheduled` | the last try failed before anything changed (a download, disk space, the backup, Docker, or the updater was restarted before the switch); it is tried once more a day later |
 | `paused` | the new version was switched back, or you went back from it, or a failure needs you; the next release starts fresh (after a failure that needs you: once an update you start succeeds), and the dashboard's button always works |
 | `untrusted_policy` | the update policy is not signed by PayRam, or is older than one already seen |
 | `check_failed` | the policy could not be read, PayRam is not answering, the last update stopped before it finished, or the update could not be prepared |

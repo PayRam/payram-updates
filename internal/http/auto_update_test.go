@@ -21,7 +21,9 @@ import (
 	"github.com/payram/payram-updater/internal/cli"
 	"github.com/payram/payram-updater/internal/config"
 	"github.com/payram/payram-updater/internal/container"
+	"github.com/payram/payram-updater/internal/dockerexec"
 	"github.com/payram/payram-updater/internal/jobs"
+	"github.com/payram/payram-updater/internal/logger"
 	"github.com/payram/payram-updater/internal/policy"
 )
 
@@ -525,5 +527,52 @@ func TestSupervisorctlStart_RedisFirstAndAllMustStayUp(t *testing.T) {
 	var down *backup.ProgramsNotRunningError
 	if err := s.supervisorctlStart(context.Background(), "payram", programs); !errors.As(err, &down) || down.States["payram-core"] != "FATAL" {
 		t.Fatalf("PayRam down must be an error, so that the container is restarted: %v", err)
+	}
+}
+
+// The updater was killed in the middle of an automatic update and starts again.
+// In the backup nothing had changed yet: tried once more. After the switch
+// began, a person looks.
+func TestAutoUpdate_AfterARestartInTheMiddleOfAnUpdate(t *testing.T) {
+	for stage, want := range map[jobs.SwitchStage]struct {
+		code   string
+		status autoupdate.Status
+	}{
+		jobs.SwitchStageNone:     {jobs.FailureUpgradeInterrupted, autoupdate.StatusRetryScheduled},
+		jobs.SwitchStagePrepared: {jobs.FailureUpgradeInterrupted, autoupdate.StatusRetryScheduled},
+		jobs.SwitchStageQuiesced: {jobs.FailureUpgradeInterrupted, autoupdate.StatusRetryScheduled},
+		jobs.SwitchStageStopped:  {jobs.FailureUpgradeRolledBack, autoupdate.StatusPaused},
+		jobs.SwitchStageSwitched: {jobs.FailureUpgradeRolledBack, autoupdate.StatusPaused},
+	} {
+		t.Run("stage "+string(stage), func(t *testing.T) {
+			rig := newAutoUpdateRig(t, true)
+			rig.check(t)
+			failed, docker, job := failedUpdateServer(t, &switchBackDatabase{now: stateAtBackup()}, "exited")
+			if stage != jobs.SwitchStageSwitched {
+				delete(docker.containers, "payram-previous")
+				docker.containers["payram"] = &dockerContainer{image: "payramapp/payram:3.14.0", status: "running", restart: "unless-stopped"}
+			}
+			if stage == jobs.SwitchStageStopped {
+				docker.containers["payram"].status = "exited"
+			}
+			rig.config.DockerBin = "true" // Docker answers
+			rig.dockerRunner = &dockerexec.Runner{DockerBin: "true", Logger: logger.StdLogger()}
+			rig.switchTiming, rig.switchWiring, rig.versionLabel = failed.switchTiming, failed.switchWiring, failed.versionLabel
+			job.Source, job.State, job.SwitchStage = jobs.SourceAutomatic, jobs.JobStateBackingUp, stage
+			job.ResolvedTarget, job.FromVersion = "3.15.0", "3.14.0"
+			job.SwitchedAt = time.Time{}
+			if err := rig.jobStore.Save(job); err != nil {
+				t.Fatal(err)
+			}
+
+			rig.repairInterruptedUpgrade(context.Background())
+
+			ended, _ := rig.jobStore.LoadLatest()
+			var status AutoUpdateResponse
+			rig.get(t, "/auto-update", &status)
+			if ended.FailureCode != want.code || status.Status != want.status {
+				t.Fatalf("job %s (%s), automatic updates %+v", ended.FailureCode, ended.Message, status)
+			}
+		})
 	}
 }
