@@ -6,12 +6,14 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -21,7 +23,9 @@ import (
 	"github.com/payram/payram-updater/internal/cli"
 	"github.com/payram/payram-updater/internal/config"
 	"github.com/payram/payram-updater/internal/container"
+	"github.com/payram/payram-updater/internal/dockerexec"
 	"github.com/payram/payram-updater/internal/jobs"
+	"github.com/payram/payram-updater/internal/logger"
 	"github.com/payram/payram-updater/internal/policy"
 )
 
@@ -525,5 +529,125 @@ func TestSupervisorctlStart_RedisFirstAndAllMustStayUp(t *testing.T) {
 	var down *backup.ProgramsNotRunningError
 	if err := s.supervisorctlStart(context.Background(), "payram", programs); !errors.As(err, &down) || down.States["payram-core"] != "FATAL" {
 		t.Fatalf("PayRam down must be an error, so that the container is restarted: %v", err)
+	}
+}
+
+// The updater was killed in the middle of an automatic update and starts again.
+// In the backup nothing had changed yet: tried once more. After the switch
+// began, a person looks.
+func TestAutoUpdate_AfterARestartInTheMiddleOfAnUpdate(t *testing.T) {
+	for stage, want := range map[jobs.SwitchStage]struct {
+		code   string
+		status autoupdate.Status
+	}{
+		jobs.SwitchStageNone:     {jobs.FailureUpgradeInterrupted, autoupdate.StatusRetryScheduled},
+		jobs.SwitchStagePrepared: {jobs.FailureUpgradeInterrupted, autoupdate.StatusRetryScheduled},
+		jobs.SwitchStageQuiesced: {jobs.FailureUpgradeInterrupted, autoupdate.StatusRetryScheduled},
+		jobs.SwitchStageStopped:  {jobs.FailureUpgradeRolledBack, autoupdate.StatusPaused},
+		jobs.SwitchStageSwitched: {jobs.FailureUpgradeRolledBack, autoupdate.StatusPaused},
+	} {
+		t.Run("stage "+string(stage), func(t *testing.T) {
+			rig := newAutoUpdateRig(t, true)
+			rig.check(t)
+			failed, docker, job := failedUpdateServer(t, &switchBackDatabase{now: stateAtBackup()}, "exited")
+			if stage != jobs.SwitchStageSwitched {
+				delete(docker.containers, "payram-previous")
+				docker.containers["payram"] = &dockerContainer{image: "payramapp/payram:3.14.0", status: "running", restart: "unless-stopped"}
+			}
+			if stage == jobs.SwitchStageStopped {
+				docker.containers["payram"].status = "exited"
+			}
+			rig.config.DockerBin = "true" // Docker answers
+			rig.dockerRunner = &dockerexec.Runner{DockerBin: "true", Logger: logger.StdLogger()}
+			rig.switchTiming, rig.switchWiring, rig.versionLabel = failed.switchTiming, failed.switchWiring, failed.versionLabel
+			job.Source, job.State, job.SwitchStage = jobs.SourceAutomatic, jobs.JobStateBackingUp, stage
+			job.ResolvedTarget, job.FromVersion = "3.15.0", "3.14.0"
+			job.SwitchedAt = time.Time{}
+			if err := rig.jobStore.Save(job); err != nil {
+				t.Fatal(err)
+			}
+
+			rig.repairInterruptedUpgrade(context.Background())
+
+			ended, _ := rig.jobStore.LoadLatest()
+			var status AutoUpdateResponse
+			rig.get(t, "/auto-update", &status)
+			if ended.FailureCode != want.code || status.Status != want.status {
+				t.Fatalf("job %s (%s), automatic updates %+v", ended.FailureCode, ended.Message, status)
+			}
+		})
+	}
+}
+
+// A check that waits for a slow server must not hold up the switch, and must
+// obey it: it looks at the setting again before it starts anything.
+func TestAutoUpdateSettings_DoNotWaitForARunningCheck(t *testing.T) {
+	root := func(r *http.Request) {
+		r.RemoteAddr = "127.0.0.1:4000"
+		r.Header.Set(cli.TokenHeader, "root-token")
+	}
+	for _, slow := range []string{"PayRam's version", "the update's preparation"} {
+		for _, presses := range [][]bool{{false}, {false, true}} {
+			t.Run(fmt.Sprintf("%s, %v", slow, presses), func(t *testing.T) {
+				rig := newAutoUpdateRig(t, true)
+				rig.cliToken = "root-token"
+				rig.check(t)
+				rig.clock = rig.clock.Add(48 * time.Hour) // due
+
+				reached, release := make(chan struct{}), make(chan struct{})
+				var once sync.Once
+				wait := func() { once.Do(func() { close(reached); <-release }) }
+				if slow == "PayRam's version" {
+					rig.versionLookup = func(context.Context) string { wait(); return "3.14.0" }
+				} else {
+					web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						wait()
+						_, _ = w.Write([]byte(`{"image":{"repo":"payramapp/payram"}}`))
+					}))
+					t.Cleanup(web.Close)
+					rig.config.RuntimeManifestURL = web.URL
+				}
+				checked := make(chan struct{})
+				go func() { defer close(checked); rig.runAutoUpdateCheck(context.Background()) }()
+				<-reached
+
+				answered := make(chan struct{})
+				go func() {
+					defer close(answered)
+					for _, on := range presses {
+						w := rig.postSettings(fmt.Sprintf(`{"enabled":%v}`, on), root)
+						var status AutoUpdateResponse
+						if json.Unmarshal(w.Body.Bytes(), &status) != nil || w.Code != http.StatusOK || status.Enabled != on ||
+							(status.Status == autoupdate.StatusOff) == on || (on && status.Reason == "") || rig.autoUpdateEnabled() != on {
+							t.Errorf("enabled %v: %d %s", on, w.Code, w.Body)
+						}
+					}
+				}()
+				select {
+				case <-answered:
+				case <-time.After(3 * time.Second):
+					t.Error("the answer waited for the running check")
+				}
+				close(release)
+				<-answered
+				<-checked
+				rig.upgradeWg.Wait()
+
+				if job, _ := rig.jobStore.LoadLatest(); job != nil {
+					t.Fatalf("started after it was turned off: %+v", job)
+				}
+				// Turned off, the wait is forgotten; on again, it starts anew.
+				var status AutoUpdateResponse
+				rig.get(t, "/auto-update", &status)
+				on := presses[len(presses)-1]
+				if status.Enabled != on || (on && (status.Status != autoupdate.StatusWaiting || status.InstallAt.Before(rig.clock.Add(24*time.Hour)))) {
+					t.Fatalf("afterwards: %+v", status)
+				}
+				state, err := autoupdate.LoadState(autoupdate.StatePath(rig.config.StateDir))
+				if err != nil || state.AllowedSince.IsZero() == on || state.Sequence != 5 || state.Attempts != 0 {
+					t.Fatalf("state %+v, %v", state, err)
+				}
+			})
+		}
 	}
 }

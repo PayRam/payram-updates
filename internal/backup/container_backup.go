@@ -15,6 +15,7 @@ import (
 
 	"github.com/payram/payram-updater/internal/container"
 	"github.com/payram/payram-updater/internal/dbexec"
+	"github.com/payram/payram-updater/internal/diskspace"
 )
 
 // Failure codes in BackupResult.FailureCode. They match the recovery
@@ -186,7 +187,7 @@ func (e *ContainerBackupExecutor) ResolveDatabase(ctx context.Context, container
 // DatabaseSize is the size in bytes of containerName's database, asked the way
 // the backup reaches it (so with the same TLS mode and CA certificate).
 func (e *ContainerBackupExecutor) DatabaseSize(ctx context.Context, containerName string) (int64, error) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, diskspace.DatabaseSizeTimeout)
 	defer cancel()
 	target, err := e.ResolveDatabase(ctx, containerName)
 	if err != nil {

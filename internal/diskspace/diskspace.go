@@ -23,10 +23,18 @@ type CheckResult struct {
 	PurposeDesc   string
 	ErrorMessage  string
 	PathNotExists bool
-	// Disk identifies the file system Path is on: folders with the same Disk
-	// share its free space.
+	// Disk identifies the disk Path is on: folders with the same Disk share its
+	// free space, also when they are on two volumes of one pool.
 	Disk uint64
+
+	totalBytes, freeBytes uint64
 }
+
+// statfs and deviceOf are replaced in tests.
+var (
+	statfs   = syscall.Statfs
+	deviceOf = func(st *syscall.Stat_t) uint64 { return uint64(st.Dev) }
+)
 
 // CheckAvailableSpace checks if sufficient disk space is available for the given requirements.
 // Returns slice of check results and overall success boolean.
@@ -36,6 +44,14 @@ func CheckAvailableSpace(requirements []SpaceRequirement) ([]CheckResult, bool) 
 
 	for _, req := range requirements {
 		result := checkSinglePath(req)
+		// Each volume of a pool (APFS, Btrfs) has its own device number, but
+		// they all report the pool's size and free space.
+		for _, other := range results {
+			if other.totalBytes > 0 && other.totalBytes == result.totalBytes && other.freeBytes == result.freeBytes {
+				result.Disk = other.Disk
+				break
+			}
+		}
 		results = append(results, result)
 
 		// Path doesn't exist
@@ -74,13 +90,13 @@ func checkSinglePath(req SpaceRequirement) CheckResult {
 
 	if err == nil {
 		if st, ok := info.Sys().(*syscall.Stat_t); ok {
-			result.Disk = uint64(st.Dev)
+			result.Disk = deviceOf(st)
 		}
 	}
 
 	// Get filesystem stats
 	var stat syscall.Statfs_t
-	if err := syscall.Statfs(req.Path, &stat); err != nil {
+	if err := statfs(req.Path, &stat); err != nil {
 		result.ErrorMessage = fmt.Sprintf("failed to stat filesystem: %v", err)
 		result.Sufficient = false
 		return result
@@ -91,6 +107,7 @@ func checkSinglePath(req SpaceRequirement) CheckResult {
 	availableBytes := stat.Bavail * uint64(stat.Bsize)
 	availableGB := float64(availableBytes) / (1024 * 1024 * 1024)
 
+	result.totalBytes, result.freeBytes = stat.Blocks*uint64(stat.Bsize), availableBytes
 	result.AvailableGB = availableGB
 	result.Sufficient = availableGB >= req.MinFreeGB
 

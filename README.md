@@ -204,7 +204,7 @@ It does not install, and says why, when:
 |---|---|
 | `waiting` | the release installs at the time shown |
 | `manual_required` | PayRam marked this release, or one before it, as one you install yourself |
-| `retry_scheduled` | the last try failed before anything changed (a download, disk space, the backup, Docker); it is tried once more a day later |
+| `retry_scheduled` | the last try failed before anything changed (a download, disk space, the backup, Docker, or the updater was restarted before the switch); it is tried once more a day later |
 | `paused` | the new version was switched back, or you went back from it, or a failure needs you; the next release starts fresh (after a failure that needs you: once an update you start succeeds), and the dashboard's button always works |
 | `untrusted_policy` | the update policy is not signed by PayRam, or is older than one already seen |
 | `check_failed` | the policy could not be read, PayRam is not answering, the last update stopped before it finished, or the update could not be prepared |
@@ -279,12 +279,13 @@ This shows:
 
 The `disk` check uses the same numbers as the check that stops an update: 1.5
 times the database (at least 1 GB, or 2 GB when its size cannot be read) in the
-backup folder, 4 GB in `/var/lib/docker` and 0.5 GB on `/`.
+backup folder, 4 GB in `/var/lib/docker` and 0.5 GB on `/`. File systems with the same total and
+the same free space (volumes of one pool) count as one disk.
 
 | Status | Meaning |
 |--------|---------|
 | `OK` | There is enough room. |
-| `WARNING` | An update can start, but the folders that share a disk need more together than is free there, or less than 25% above the need is free. |
+| `WARNING` | An update can start, but the folders that share a disk need more together than is free there, or less than 25% above the need is free, or the size of the database could not be read, so the need is a guess. |
 | `FAILED` | An update would stop with `DISK_SPACE_LOW` before changing anything. |
 
 ```json

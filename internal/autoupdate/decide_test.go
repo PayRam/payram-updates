@@ -232,7 +232,8 @@ func TestDecide_AfterAFailure(t *testing.T) {
 		"unknown place, another release":    {failedJob("3.14.1", "SOMETHING_NEW", "X", dayAgo), due, StatusPaused},
 		"money moved, another release":      {failedJob("3.14.1", jobs.FailureUpgradeMoneyMoved, "HEALTHCHECK_FAILED", dayAgo), due, StatusPaused},
 		"PayRam may be down, other release": {failedJob("3.14.1", jobs.FailureRollbackFailed, "HEALTHCHECK_FAILED", dayAgo), due, StatusPaused},
-		"interrupted by a restart":          {failedJob("3.15.0", jobs.FailureUpgradeInterrupted, "", dayAgo), due, StatusPaused},
+		"interrupted after the switch":      {failedJob("3.15.0", jobs.FailureUpgradeRolledBack, jobs.FailureUpgradeInterrupted, dayAgo), due, StatusPaused},
+		"interrupted in an older updater":   {failedJob("3.15.0", jobs.FailureUpgradeInterrupted, "", dayAgo), due, StatusPaused},
 		"ended well but still old, twice":   {&jobs.Job{State: jobs.JobStateReady, ResolvedTarget: "3.15.0"}, twice, StatusPaused},
 		"last update succeeded":             {&jobs.Job{State: jobs.JobStateReady, ResolvedTarget: "3.14.0"}, due, StatusDue},
 	}
@@ -459,6 +460,28 @@ func TestDecide_AFailureBeforeTheSwitchIsTriedOnceMore(t *testing.T) {
 		if d := Decide(in); d.Status != StatusPaused {
 			t.Fatalf("%s after the switch: %+v", code, d)
 		}
+	}
+}
+
+// An updater that stopped before the switch (in the backup, say) changed
+// nothing either, and the merchant is told so.
+func TestDecide_AnInterruptedBackupIsTriedOnceMore(t *testing.T) {
+	in := input(readPolicy(t, "3.15.0", map[string]string{"3.15.0": allowed}, ""))
+	in.State = State{Target: "3.15.0", AllowedSince: start.Add(-99 * time.Hour), Attempts: 1}
+	in.LastJob = failedJob("3.15.0", jobs.FailureUpgradeInterrupted, "", start)
+	in.LastJob.Source = jobs.SourceAutomatic
+	d := Decide(in)
+	if d.Status != StatusRetryScheduled || !d.InstallAt.Equal(start.Add(RetryAfter)) ||
+		d.Reason != "The update to 3.15.0 was interrupted before anything was changed, and PayRam still runs 3.14.0. It is tried once more." {
+		t.Fatalf("%+v", d)
+	}
+	in.Now = start.Add(RetryAfter)
+	if d := Decide(in); d.Status != StatusDue {
+		t.Fatalf("a day later: %+v", d)
+	}
+	in.State.Attempts = maxAttempts
+	if d := Decide(in); d.Status != StatusPaused || !strings.Contains(d.Reason, "tried twice") {
+		t.Fatalf("interrupted twice: %+v", d)
 	}
 }
 

@@ -34,12 +34,20 @@ const (
 	settingsAnswerWithin = 5 * time.Second
 )
 
-// autoUpdateCache keeps the last decision. mu also makes one check at a time
-// read and write the state file.
+// errTurnedOff: the merchant turned automatic updates off while one was being
+// prepared.
+var errTurnedOff = errors.New("automatic updates were turned off")
+
+// autoUpdateCache keeps the last decision. mu makes one check at a time run,
+// and is held while it waits for the network and Docker.
 type autoUpdateCache struct {
 	mu        sync.Mutex
-	decision  *autoupdate.Decision
 	checkedAt time.Time
+	// saved guards decision and the settings and state files. It is only held
+	// for moments, never while something slow is asked, so the merchant's
+	// switch does not wait for a check. Whoever needs both takes mu first.
+	saved    sync.Mutex
+	decision *autoupdate.Decision
 	// wake makes the loop check at once.
 	wake chan struct{}
 }
@@ -107,14 +115,19 @@ func (s *Server) runAutoUpdateCheck(ctx context.Context) time.Duration {
 	if decision.Status != autoupdate.StatusDue {
 		return nextAutoUpdateCheck(decision, s.currentTime())
 	}
-	if err := s.startAutomaticUpdate(ctx, decision, signed, current); err != nil {
+	if err := s.startAutomaticUpdate(ctx, decision, signed, current); errors.Is(err, errTurnedOff) {
+		logger.Infof("Server", "runAutoUpdateCheck", "The automatic update to %s was not started: %v", decision.Target, err)
+		return autoupdate.CheckEvery
+	} else if err != nil {
 		decision = autoupdate.Decision{
 			Status: autoupdate.StatusCheckFailed,
 			Target: decision.Target,
 			Reason: fmt.Sprintf("The update to %s could not be prepared, so nothing was changed. It is tried again within an hour.", decision.Target),
 		}
 		logger.Warnf("Server", "runAutoUpdateCheck", "The automatic update to %s was not started: %v; it is checked again in %s", decision.Target, err, autoUpdateDecisionFor)
+		s.autoUpdate.saved.Lock()
 		s.autoUpdate.decision = &decision
+		s.autoUpdate.saved.Unlock()
 	}
 	return nextAutoUpdateCheck(decision, s.currentTime())
 }
@@ -129,28 +142,36 @@ func (s *Server) decideAutoUpdate(ctx context.Context) (autoupdate.Decision, *po
 		UpdaterVersion: s.config.UpdaterVersion,
 		Now:            s.currentTime().UTC(),
 	}
-	remember := func(d autoupdate.Decision) autoupdate.Decision {
+	rememberLocked := func(d autoupdate.Decision) autoupdate.Decision {
 		if ctx.Err() != nil {
 			return d // the asker went away in the middle: not what the next one should see
 		}
 		s.autoUpdate.decision, s.autoUpdate.checkedAt = &d, in.Now
 		return d
 	}
+	remember := func(d autoupdate.Decision) autoupdate.Decision {
+		s.autoUpdate.saved.Lock()
+		defer s.autoUpdate.saved.Unlock()
+		return rememberLocked(d)
+	}
 	// PayRam may answer a moment later (it starts with the server), so the next
 	// one who asks looks again.
 	notAnswering := func(reason string) autoupdate.Decision {
+		s.autoUpdate.saved.Lock()
+		defer s.autoUpdate.saved.Unlock()
 		s.autoUpdate.decision, s.autoUpdate.checkedAt = nil, in.Now
 		return autoupdate.Decision{Status: autoupdate.StatusCheckFailed, Reason: reason}
 	}
 	if !in.Enabled {
 		return remember(autoupdate.Decide(in)), nil, ""
 	}
-	state, err := autoupdate.LoadState(statePath)
-	if err != nil {
+	damagedState := func(err error) autoupdate.Decision {
 		logger.Error("Server", "decideAutoUpdate", err)
-		return remember(autoupdate.Decision{Status: autoupdate.StatusCheckFailed, Reason: fmt.Sprintf("The updater cannot read what it noted about earlier updates, so nothing is installed by itself. Start the update yourself, and delete %s to let automatic updates begin again.", statePath)}), nil, ""
+		return autoupdate.Decision{Status: autoupdate.StatusCheckFailed, Reason: fmt.Sprintf("The updater cannot read what it noted about earlier updates, so nothing is installed by itself. Start the update yourself, and delete %s to let automatic updates begin again.", statePath)}
 	}
-	in.State = state
+	if _, err := autoupdate.LoadState(statePath); err != nil {
+		return remember(damagedState(err)), nil, ""
+	}
 	job, err := s.jobStore.LoadLatest()
 	if err != nil {
 		// Without the last update's result nothing may start.
@@ -180,15 +201,23 @@ func (s *Server) decideAutoUpdate(ctx context.Context) (autoupdate.Decision, *po
 		}
 	}
 
+	// The merchant may have used the switch while the above was asked, which
+	// also changes the state: both are read now, and stay until this is saved.
+	s.autoUpdate.saved.Lock()
+	defer s.autoUpdate.saved.Unlock()
+	in.Enabled = s.autoUpdateEnabled()
+	if in.State, err = autoupdate.LoadState(statePath); err != nil {
+		return rememberLocked(damagedState(err)), nil, ""
+	}
 	decision := autoupdate.Decide(in)
 	if !reflect.DeepEqual(decision.State, in.State) {
 		if err := autoupdate.SaveState(statePath, decision.State); err != nil {
 			// Without it the wait could not survive a restart.
 			logger.Error("Server", "decideAutoUpdate", err)
-			return remember(autoupdate.Decision{Status: autoupdate.StatusCheckFailed, Target: decision.Target, Reason: "The updater could not save its state, so no update is started by itself."}), nil, ""
+			return rememberLocked(autoupdate.Decision{Status: autoupdate.StatusCheckFailed, Target: decision.Target, Reason: "The updater could not save its state, so no update is started by itself."}), nil, ""
 		}
 	}
-	return remember(decision), in.Policy, in.CurrentVersion
+	return rememberLocked(decision), in.Policy, in.CurrentVersion
 }
 
 // startAutomaticUpdate plans the update as the dashboard's button does, on
@@ -209,9 +238,6 @@ func (s *Server) startAutomaticUpdate(ctx context.Context, decision autoupdate.D
 	} else if last != nil && last.IsActive() {
 		return errUpgradeBusy
 	}
-	if !s.autoUpdateEnabled() {
-		return errors.New("automatic updates were turned off")
-	}
 
 	planCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -226,21 +252,38 @@ func (s *Server) startAutomaticUpdate(ctx context.Context, decision autoupdate.D
 	// planning accepts PayRam's alone. Ports or folders in it are left out.
 	plan.Manifest = &manifest.Manifest{Image: plan.Manifest.Image}
 
-	// Counted before it starts: an updater that dies on the way must not try
-	// again without end.
-	state := decision.State
-	state.Attempts++
-	if err := autoupdate.SaveState(autoupdate.StatePath(s.config.StateDir), state); err != nil {
-		return err
-	}
 	job := newUpgradeJob(plan, jobs.SourceAutomatic)
-	if err := s.jobStore.Save(job); err != nil {
+	if err := s.saveAutomaticJob(job, decision); err != nil {
 		return err
 	}
 	s.jobStore.AppendLog(fmt.Sprintf("Starting automatic update %s: %s to %s", job.JobID, current, plan.ResolvedTarget))
 	started = true
 	s.startUpgrade(job, plan)
 	return nil
+}
+
+// saveAutomaticJob saves the job of an automatic update that starts now, unless
+// the merchant turned automatic updates off since decision was made.
+func (s *Server) saveAutomaticJob(job *jobs.Job, decision autoupdate.Decision) error {
+	s.autoUpdate.saved.Lock()
+	defer s.autoUpdate.saved.Unlock()
+	path := autoupdate.StatePath(s.config.StateDir)
+	state, err := autoupdate.LoadState(path)
+	if err != nil {
+		return err
+	}
+	// Off and on again leaves its mark in the state: no release is waited for,
+	// and this one waits its full time again.
+	if !s.autoUpdateEnabled() || state.Target != decision.State.Target {
+		return errTurnedOff
+	}
+	// Counted before it starts: an updater that dies on the way must not try
+	// again without end.
+	state.Attempts++
+	if err := autoupdate.SaveState(path, state); err != nil {
+		return err
+	}
+	return s.jobStore.Save(job)
 }
 
 // newUpgradeJob is the job for a plan that is ready to run.
@@ -258,6 +301,8 @@ func newUpgradeJob(plan *UpgradePlan, source jobs.Source) *jobs.Job {
 func (s *Server) noteUpdateEnded(job *jobs.Job) {
 	s.autoUpdate.mu.Lock()
 	defer s.autoUpdate.mu.Unlock()
+	s.autoUpdate.saved.Lock()
+	defer s.autoUpdate.saved.Unlock()
 	s.autoUpdate.decision = nil
 	path := autoupdate.StatePath(s.config.StateDir)
 	before, err := autoupdate.LoadState(path)
@@ -354,18 +399,51 @@ func (s *Server) HandleAutoUpdate() http.HandlerFunc {
 }
 
 func (s *Server) autoUpdateStatus(ctx context.Context) AutoUpdateResponse {
-	enabled := s.autoUpdateEnabled()
+	if !s.autoUpdateEnabled() {
+		return s.autoUpdateOff()
+	}
 	s.autoUpdate.mu.Lock()
 	defer s.autoUpdate.mu.Unlock()
-	last := s.autoUpdate.decision
-	fresh := last != nil && s.currentTime().Sub(s.autoUpdate.checkedAt) < autoUpdateDecisionFor &&
-		enabled == (last.Status != autoupdate.StatusOff)
-	// An update that started since then is what the merchant wants to see.
-	if fresh && !s.upgradeRunning.Load() {
-		return AutoUpdateResponse{Enabled: enabled, Decision: *last, CheckedAt: s.autoUpdate.checkedAt}
+	return s.autoUpdateStatusLocked(ctx)
+}
+
+// autoUpdateStatusOnceSaved answers a change of the setting. It does not wait
+// for a check that runs: that one looks at the setting again by itself.
+func (s *Server) autoUpdateStatusOnceSaved(ctx context.Context) AutoUpdateResponse {
+	if !s.autoUpdateEnabled() {
+		return s.autoUpdateOff()
 	}
-	decision, _, _ := s.decideAutoUpdate(ctx)
-	return AutoUpdateResponse{Enabled: enabled, Decision: decision, CheckedAt: s.autoUpdate.checkedAt}
+	if !s.autoUpdate.mu.TryLock() {
+		return AutoUpdateResponse{Enabled: true, Decision: autoupdate.Decision{
+			Status: autoupdate.StatusCheckFailed,
+			Reason: "Automatic updates are on. The updater is still looking for the newest version; look again in a minute.",
+		}}
+	}
+	defer s.autoUpdate.mu.Unlock()
+	return s.autoUpdateStatusLocked(ctx)
+}
+
+// autoUpdateOff is the answer while automatic updates are off: nothing has to
+// be looked up for it.
+func (s *Server) autoUpdateOff() AutoUpdateResponse {
+	return AutoUpdateResponse{Decision: autoupdate.Decision{Status: autoupdate.StatusOff}, CheckedAt: s.currentTime().UTC()}
+}
+
+// autoUpdateStatusLocked needs autoUpdate.mu.
+func (s *Server) autoUpdateStatusLocked(ctx context.Context) AutoUpdateResponse {
+	s.autoUpdate.saved.Lock()
+	last := s.autoUpdate.decision
+	s.autoUpdate.saved.Unlock()
+	fresh := last != nil && last.Status != autoupdate.StatusOff && s.currentTime().Sub(s.autoUpdate.checkedAt) < autoUpdateDecisionFor
+	// An update that started since then is what the merchant wants to see.
+	if !fresh || s.upgradeRunning.Load() {
+		decision, _, _ := s.decideAutoUpdate(ctx)
+		last = &decision
+	}
+	if !s.autoUpdateEnabled() { // turned off meanwhile
+		return s.autoUpdateOff()
+	}
+	return AutoUpdateResponse{Enabled: true, Decision: *last, CheckedAt: s.autoUpdate.checkedAt}
 }
 
 // HandleAutoUpdateSettings answers POST /auto-update/settings
@@ -398,13 +476,15 @@ func (s *Server) HandleAutoUpdateSettings() http.HandlerFunc {
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), settingsAnswerWithin)
 		defer cancel()
-		writeJSON(w, http.StatusOK, s.autoUpdateStatus(ctx))
+		writeJSON(w, http.StatusOK, s.autoUpdateStatusOnceSaved(ctx))
 	}
 }
 
+// setAutoUpdateEnabled saves the setting. It does not wait for a check that
+// runs (see autoUpdateCache.saved).
 func (s *Server) setAutoUpdateEnabled(enabled bool) error {
-	s.autoUpdate.mu.Lock()
-	defer s.autoUpdate.mu.Unlock()
+	s.autoUpdate.saved.Lock()
+	defer s.autoUpdate.saved.Unlock()
 	path := s.autoUpdateSettingsPath()
 	settings, err := autoupdate.Load(path)
 	if err != nil {
