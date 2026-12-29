@@ -651,3 +651,31 @@ func TestAutoUpdateSettings_DoNotWaitForARunningCheck(t *testing.T) {
 		}
 	}
 }
+
+// The job of an update in two steps that was cut off in the second: PayRam
+// already runs the release in between, so "not changed" would be untrue.
+func TestRepair_ATwoStepUpdateSaysWhichStepItReached(t *testing.T) {
+	for startedFrom, want := range map[string]string{
+		"3.0.9": "The updater was restarted in the middle of the update. The update's first step is finished: PayRam went from 3.0.9 to 3.1.3 and keeps running 3.1.3.",
+		"3.1.3": "The updater was restarted in the middle of the update. PayRam was not changed and keeps running 3.1.3.",
+	} {
+		srv, docker, job := failedUpdateServer(t, &switchBackDatabase{now: stateAtBackup()}, "exited")
+		delete(docker.containers, "payram-previous")
+		docker.containers["payram"] = &dockerContainer{image: "payramapp/payram:3.1.3", status: "running", restart: "unless-stopped"}
+		srv.config.DockerBin, srv.config.StateDir = "true", t.TempDir() // Docker answers
+		srv.dockerRunner = &dockerexec.Runner{DockerBin: "true", Logger: logger.StdLogger()}
+		job.State, job.SwitchStage, job.StartedFrom = jobs.JobStateExecuting, jobs.SwitchStageNone, startedFrom
+		if err := srv.jobStore.Save(job); err != nil {
+			t.Fatal(err)
+		}
+		srv.repairInterruptedUpgrade(context.Background())
+		if ended, _ := srv.jobStore.LoadLatest(); ended.FailureCode != jobs.FailureUpgradeInterrupted || ended.Message != want {
+			t.Errorf("%s: %q, want %q", ended.FailureCode, ended.Message, want)
+		}
+
+		srv.failBeforeChange(job, "RUNTIME_INSPECTION_FAILED", "Docker did not answer")
+		if ended, _ := srv.jobStore.LoadLatest(); strings.Contains(ended.Message, "Nothing was changed") != (startedFrom == "3.1.3") {
+			t.Errorf("started from %s: %q", startedFrom, ended.Message)
+		}
+	}
+}
