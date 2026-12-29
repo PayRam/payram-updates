@@ -279,7 +279,8 @@ This shows:
 
 The `disk` check uses the same numbers as the check that stops an update: 1.5
 times the database (at least 1 GB, or 2 GB when its size cannot be read) in the
-backup folder, 4 GB in `/var/lib/docker` and 0.5 GB on `/`.
+backup folder, 4 GB in `/var/lib/docker` and 0.5 GB on `/`. File systems with the same total and
+the same free space (volumes of one pool) count as one disk.
 
 | Status | Meaning |
 |--------|---------|
