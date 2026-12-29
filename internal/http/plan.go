@@ -92,7 +92,7 @@ func (s *Server) planWithPolicy(ctx context.Context, plan *UpgradePlan, policyDa
 	if mode == jobs.JobModeDashboard && currentVersion == "" {
 		plan.State = jobs.JobStateFailed
 		plan.FailureCode = jobs.FailureCurrentVersionUnknown
-		plan.Message = "The updater could not tell which version PayRam runs, so the update was not started and nothing was changed. Try again in a minute."
+		plan.Message = "The updater could not tell which version PayRam runs, so the update was not started and nothing was changed. Check that PayRam is running, then try again in a minute."
 		return plan
 	}
 
@@ -170,6 +170,8 @@ func (s *Server) planWithPolicy(ctx context.Context, plan *UpgradePlan, policyDa
 		cur, curErr := policy.ParseVersion(currentVersion)
 		_, tgtErr := policy.ParseVersion(resolvedTarget)
 
+		// A branch build ("develop") cannot be compared, so no gate is checked.
+		// Refusing it would block updates that work today.
 		if curErr == nil && tgtErr == nil {
 			// Find the lowest gate (breakpoint or stop point) crossed by this upgrade.
 			// crossed = current < gate <= target

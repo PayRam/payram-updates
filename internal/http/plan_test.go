@@ -3,6 +3,8 @@ package http
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +14,7 @@ import (
 
 	"github.com/payram/payram-updater/internal/config"
 	"github.com/payram/payram-updater/internal/jobs"
+	"github.com/payram/payram-updater/internal/logger"
 )
 
 // minimalManifest is a valid manifest JSON that satisfies the manifest client.
@@ -208,6 +211,13 @@ func TestPlanUpgrade_BreakpointCapping(t *testing.T) {
 			wantState:       jobs.JobStateFailed,
 			wantFailureCode: "CURRENT_VERSION_UNKNOWN",
 		},
+		{
+			name:            "a branch build crosses a breakpoint: nothing to compare, stays ready",
+			currentVersion:  "develop",
+			requestedTarget: "1.9.9",
+			wantState:       jobs.JobStateReady,
+			wantResolved:    "1.9.9",
+		},
 		// --- arm64 builds report "<version>-arm64": the same release, not a pre-release ---
 		{
 			name:            "1.8.0-arm64 (past the breakpoint) to 1.9.9 goes straight to 1.9.9",
@@ -301,6 +311,13 @@ func TestPlanUpgrade_StopPoints(t *testing.T) {
 			requestedTarget: "2.0.0",
 			wantState:       jobs.JobStateFailed,
 			wantFailureCode: "CURRENT_VERSION_UNKNOWN",
+		},
+		{
+			name:            "a branch build crosses a stop point: nothing to compare, stays ready",
+			currentVersion:  "develop",
+			requestedTarget: "2.0.0",
+			wantState:       jobs.JobStateReady,
+			wantResolved:    "2.0.0",
 		},
 	}
 
@@ -595,26 +612,26 @@ func TestHandleUpgradeRun_UsesTheRunningVersionNotTheCallers(t *testing.T) {
 	}
 }
 
-// Docker answers too slowly to tell which version PayRam runs. An update a
-// person starts is then refused: installing the newest release could skip one
-// that has to be passed first, or one that is only installed by hand.
-func TestUpgrade_SlowDockerIsRefusedNotGuessed(t *testing.T) {
+// Docker answers too slowly to tell which version PayRam runs, or PayRam is
+// stopped. An update a person starts is then refused: installing the newest
+// release could skip one that has to be passed first, or one that is only
+// installed by hand.
+func TestUpgrade_UnknownVersionIsRefusedNotGuessed(t *testing.T) {
+	logger.Init() // as the daemon does, before the cases use it at the same time
 	gate := []map[string]string{{"version": "3.15.1", "reason": "Has to be passed first."}}
 	byHand := []map[string]string{{"version": "3.15.2", "reason": "Has to be installed by hand on the server."}}
 	releases := []string{"3.15.0", "3.15.1", "3.15.2"}
-	docker := filepath.Join(t.TempDir(), "docker")
-	if err := os.WriteFile(docker, []byte("#!/bin/sh\nexec sleep 3\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	for name, policyPath := range map[string]string{
-		"a version to pass first": buildPolicyFile(t, "3.15.2", releases, gate),
-		"by hand only":            buildPolicyFileWithStopPoints(t, "3.15.2", releases, nil, byHand),
+	slow, stopped := writeDockerScript(t, "exec sleep 3"), writeDockerScript(t, "exit 0") // stopped: `docker ps` lists nothing
+	for name, tc := range map[string]struct{ policyPath, docker string }{
+		"slow Docker, a version to pass first": {buildPolicyFile(t, "3.15.2", releases, gate), slow},
+		"slow Docker, by hand only":            {buildPolicyFileWithStopPoints(t, "3.15.2", releases, nil, byHand), slow},
+		"PayRam is stopped":                    {buildPolicyFile(t, "3.15.2", releases, gate), stopped},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			srv := New(&config.Config{
-				PolicyURL: policyPath, RuntimeManifestURL: buildManifestFile(t), FetchTimeoutSeconds: 1,
-				StateDir: t.TempDir(), DockerBin: docker, ExecutionMode: "dry-run",
+				PolicyURL: tc.policyPath, RuntimeManifestURL: buildManifestFile(t), FetchTimeoutSeconds: 1,
+				StateDir: t.TempDir(), DockerBin: tc.docker, ExecutionMode: "dry-run",
 			}, jobs.NewStore(t.TempDir()))
 			t.Cleanup(func() { srv.upgradeWg.Wait() })
 			for path, handler := range map[string]http.HandlerFunc{"/upgrade/plan": srv.HandleUpgradePlan(), "/upgrade/run": srv.HandleUpgradeRun()} {
@@ -624,8 +641,8 @@ func TestUpgrade_SlowDockerIsRefusedNotGuessed(t *testing.T) {
 				if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
 					t.Fatal(err)
 				}
-				if resp.State != string(jobs.JobStateFailed) || resp.FailureCode != "CURRENT_VERSION_UNKNOWN" || !strings.HasSuffix(resp.Message, "Try again in a minute.") {
-					t.Errorf("%s: %+v, want a refusal that says to try again", path, resp)
+				if resp.State != string(jobs.JobStateFailed) || resp.FailureCode != "CURRENT_VERSION_UNKNOWN" || !strings.HasSuffix(resp.Message, "Check that PayRam is running, then try again in a minute.") {
+					t.Errorf("%s: %+v, want a refusal that says what to do", path, resp)
 				}
 			}
 			if job, _ := srv.jobStore.LoadLatest(); job != nil {
@@ -635,5 +652,45 @@ func TestUpgrade_SlowDockerIsRefusedNotGuessed(t *testing.T) {
 				t.Error("the refusal must release the update slot")
 			}
 		})
+	}
+}
+
+func writeDockerScript(t *testing.T, body string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "docker")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body+"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// PayRam takes the connection and never answers, until the time for the lookup
+// is used up. Docker is fast, so the version is still read from the label.
+func TestHandleUpgradePlan_HangingPayRamIsReadFromItsLabel(t *testing.T) {
+	hanging, err := net.Listen("tcp", "127.0.0.1:0") // connections wait in its queue
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = hanging.Close() })
+	_, port, _ := net.SplitHostPort(hanging.Addr().String())
+	docker := writeDockerScript(t, fmt.Sprintf(`case "$1" in
+ps) echo '{"ID":"abc","Names":"payram","Image":"payramapp/payram:3.15.0","State":"running"}' ;;
+inspect) echo '[{"Id":"abc","Name":"/payram","Image":"sha256:1","Config":{"Image":"payramapp/payram:3.15.0","Labels":{"org.opencontainers.image.version":"3.15.0"}},"HostConfig":{"NetworkMode":"bridge","PortBindings":{"443/tcp":[{"HostIp":"0.0.0.0","HostPort":"%s"}]}}}]' ;;
+*) echo '[]' ;;
+esac`, port))
+	gate := []map[string]string{{"version": "3.15.1", "reason": "Has to be passed first."}}
+	srv := New(&config.Config{
+		PolicyURL:          buildPolicyFile(t, "3.15.2", []string{"3.15.0", "3.15.1", "3.15.2"}, gate),
+		RuntimeManifestURL: buildManifestFile(t), FetchTimeoutSeconds: 1, StateDir: t.TempDir(), DockerBin: docker,
+	}, jobs.NewStore(t.TempDir()))
+
+	w := httptest.NewRecorder()
+	srv.HandleUpgradePlan()(w, httptest.NewRequest(http.MethodPost, "/upgrade/plan", strings.NewReader(`{"requestedTarget":"latest"}`)))
+	var plan UpgradePlan
+	if err := json.NewDecoder(w.Body).Decode(&plan); err != nil {
+		t.Fatal(err)
+	}
+	if plan.State != jobs.JobStateReady || plan.ResolvedTarget != "3.15.1" {
+		t.Errorf("%+v, want 3.15.1, the version to pass first after the label's 3.15.0", plan)
 	}
 }

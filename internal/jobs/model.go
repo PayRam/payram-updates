@@ -101,7 +101,8 @@ const (
 	// Refused before anything was touched.
 	FailureTargetNotAllowed = "TARGET_NOT_ALLOWED"
 	// FailureCurrentVersionUnknown: the version PayRam runs could not be read
-	// (Docker answers too slowly), so the release policy could not be checked.
+	// (PayRam is stopped, or Docker answers too slowly), so the release policy
+	// could not be checked.
 	// Refused before anything was touched.
 	FailureCurrentVersionUnknown = "CURRENT_VERSION_UNKNOWN"
 	// FailureContainerNotReplaceable: PayRam's container is set up so that

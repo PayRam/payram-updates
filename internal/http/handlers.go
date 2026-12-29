@@ -13,6 +13,7 @@ import (
 	"github.com/payram/payram-updater/internal/backup"
 	"github.com/payram/payram-updater/internal/cli"
 	"github.com/payram/payram-updater/internal/container"
+	"github.com/payram/payram-updater/internal/corecompat"
 	"github.com/payram/payram-updater/internal/dockerexec"
 	"github.com/payram/payram-updater/internal/history"
 	"github.com/payram/payram-updater/internal/inspect"
@@ -164,14 +165,22 @@ func (s *Server) lookupCurrentVersionWith(ctx context.Context, initVersion strin
 // its image label. It has its own time budget (the policy fetch before it
 // has another).
 func (s *Server) runningVersion(ctx context.Context, initVersion string) (string, error) {
-	lookupCtx, cancel := context.WithTimeout(ctx, time.Duration(s.config.FetchTimeoutSeconds)*time.Second)
+	timeout := time.Duration(s.config.FetchTimeoutSeconds) * time.Second
+	lookupCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	containerName, err := s.discoverContainerName(lookupCtx)
 	if err != nil {
 		return "", err
 	}
 	version, _, err := s.resolveCoreVersion(lookupCtx, containerName, initVersion)
-	return version, err
+	if err != nil {
+		// Its own time: a PayRam that hangs must not use up the time to read
+		// its label, or an update that is allowed is refused.
+		labelCtx, cancelLabel := context.WithTimeout(ctx, timeout)
+		defer cancelLabel()
+		return corecompat.VersionFromLabels(labelCtx, s.config.DockerBin, containerName)
+	}
+	return version, nil
 }
 
 // maxRequestBody bounds a plan/run request body; both are a few fields.
