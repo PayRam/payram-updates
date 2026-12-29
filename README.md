@@ -339,6 +339,7 @@ deposit and payout recorded after the backup was taken.
 | `ROLLBACK_FAILED` | Maybe not. The new version failed and switching back failed too. | Follow the playbook: it shows how to start `<name>-previous`, the version that ran before. Do not restore a backup unless support asks. |
 | `UPGRADE_INTERRUPTED` | Yes. The updater stopped mid-update (restart, crash, reboot) and put PayRam back when it came up. | Retry the update. |
 | `DOCKER_CREATE_FAILED`, `TARGET_NOT_ALLOWED`, `DOCKER_PULL_FAILED`, `BACKUP_FAILED`, `BACKUP_TIMEOUT`, `DISK_SPACE_LOW`, `POLICY_FETCH_FAILED`, `MANIFEST_FETCH_FAILED`, ... | Yes, unchanged: the update stopped before PayRam was touched. | Fix the cause shown in the playbook and retry. |
+| `CURRENT_VERSION_UNKNOWN` | Not touched: no update was started. | Check that PayRam is running and that `docker ps` answers quickly, then retry. The reason is in `sudo journalctl -u payram-updater`. |
 | `HEALTHCHECK_FAILED`, `VERSION_MISMATCH`, `DOCKER_ERROR` (from older updater versions) | Often yes: check first. Updater v0.2.3 reports `HEALTHCHECK_FAILED` on every install that publishes only ports 80/443, even when PayRam is healthy. | Run the health check above. If it replies ok, run `payram-updater sync` and you are done. |
 
 During an update the updater saves its progress at least every 30 seconds. If
@@ -510,7 +511,7 @@ curl http://127.0.0.1:2567/auto-update
 # {"enabled":true,"status":"waiting","target":"3.15.1","installAt":"...","reason":"...","checkedAt":"..."}
 # POST /auto-update/settings {"enabled":true|false}: only PayRam core (signed) or root's
 # `payram-updater auto-update on|off`. Answers like the GET; 400 INVALID_REQUEST, 401 CALL_REFUSED,
-# 500 STATE_UNAVAILABLE (nothing changed)
+# 500 STATE_UNAVAILABLE (nothing changed; `error` says what to do: make room on the disk, or which file to delete)
 curl http://127.0.0.1:2567/releases
 # {"currentVersion":"3.15.0","latest":"3.15.1","releases":[{"version":"3.15.1","publishedAt":"...",
 #   "autoUpdate":true,"manualReason":"...","summary":"...","notesUrl":"...","isNewer":true}]}

@@ -738,3 +738,46 @@ func TestAutoUpdateSettings_StayOffWhenTheWaitCannotBeSaved(t *testing.T) {
 		t.Fatalf("turned on over a wait it could not clear: %v", err)
 	}
 }
+
+// The answer names what stands in the way: a full disk and a damaged file need
+// different things from the merchant.
+func TestAutoUpdateSettings_SayWhyTheyWereNotSaved(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can write to a read-only folder")
+	}
+	for name, tc := range map[string]struct {
+		state   string
+		mode    os.FileMode
+		damaged bool
+	}{
+		"nothing can be saved":      {`{}`, 0o500, false},
+		"the state file is damaged": {`{half`, 0o700, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rig := newAutoUpdateRig(t, false)
+			rig.cliToken = "root-token"
+			path := autoupdate.StatePath(rig.config.StateDir)
+			if err := os.WriteFile(path, []byte(tc.state), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(rig.config.StateDir, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(rig.config.StateDir, 0o700) })
+			w := rig.postSettings(`{"enabled":true}`, func(r *http.Request) {
+				r.RemoteAddr = "127.0.0.1:4000"
+				r.Header.Set(cli.TokenHeader, "root-token")
+			})
+			var answer struct{ Error, Code string }
+			if err := json.Unmarshal(w.Body.Bytes(), &answer); err != nil {
+				t.Fatal(err)
+			}
+			if w.Code != http.StatusInternalServerError || answer.Code != "STATE_UNAVAILABLE" || rig.autoUpdateEnabled() {
+				t.Fatalf("%d %s, enabled %v", w.Code, w.Body, rig.autoUpdateEnabled())
+			}
+			if strings.Contains(answer.Error, "disk") == tc.damaged || strings.Contains(answer.Error, "delete "+path) != tc.damaged {
+				t.Errorf("error = %q", answer.Error)
+			}
+		})
+	}
+}

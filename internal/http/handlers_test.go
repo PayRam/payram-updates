@@ -1,6 +1,7 @@
 package http
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -533,6 +534,7 @@ func TestHandleUpgradePlan_Success(t *testing.T) {
 	}
 	jobStore := jobs.NewStore(tmpDir)
 	server := New(cfg, jobStore)
+	server.versionLookup = func(context.Context) string { return "v1.6.0" }
 
 	body := strings.NewReader(`{"requestedTarget":"v1.7.0"}`)
 	req := httptest.NewRequest(http.MethodPost, "/upgrade/plan", body)
@@ -681,6 +683,7 @@ func TestHandleUpgradeRun_Success(t *testing.T) {
 	}
 	jobStore := jobs.NewStore(tmpDir)
 	server := New(cfg, jobStore)
+	server.versionLookup = func(context.Context) string { return "v1.6.0" }
 	// The update the request starts writes into tmpDir; let it end before
 	// the temp dir is removed (cleanups run last-in, first-out).
 	t.Cleanup(func() { server.upgradeWg.Wait() })

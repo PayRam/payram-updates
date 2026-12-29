@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"net"
@@ -112,8 +113,9 @@ func runInit() {
 	}
 	if settings.AutoUpdateEnabled && !wasEnabled {
 		// As when the dashboard turns them on: a release waits its full time.
-		if err := autoupdate.ForgetWait(autoupdate.StatePath(filepath.Dir(settingsPath))); err != nil {
-			fmt.Fprintf(os.Stderr, "Automatic updates were not turned on: %v\nCheck that the disk is not full, then run this again.\n", err)
+		statePath := autoupdate.StatePath(filepath.Dir(settingsPath))
+		if err := autoupdate.ForgetWait(statePath); err != nil {
+			fmt.Fprintln(os.Stderr, notTurnedOn(err, statePath))
 			os.Exit(1)
 		}
 	}
@@ -129,6 +131,15 @@ func runInit() {
 	}
 
 	fmt.Printf("Initialization complete. Updated %s\n", settingsPath)
+}
+
+// notTurnedOn is what init prints when automatic updates could not be turned on.
+func notTurnedOn(err error, statePath string) string {
+	advice := autoupdate.NotSavedAdvice(err, statePath)
+	if errors.Is(err, autoupdate.ErrStateUnreadable) {
+		return "Automatic updates were not turned on.\n" + advice // the advice says why already
+	}
+	return fmt.Sprintf("Automatic updates were not turned on: %v\n%s", err, advice)
 }
 
 func runRestart() {

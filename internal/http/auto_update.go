@@ -471,7 +471,7 @@ func (s *Server) HandleAutoUpdateSettings() http.HandlerFunc {
 		}
 		if err := s.setAutoUpdateEnabled(*req.Enabled); err != nil {
 			logger.Error("Server", "HandleAutoUpdateSettings", err)
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "The updater could not save the setting. Nothing was changed. Check that the server's disk is not full, then try again. The reason is in the updater's log: sudo journalctl -u payram-updater", "code": "STATE_UNAVAILABLE"})
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "The updater could not save the setting. Nothing was changed. " + autoupdate.NotSavedAdvice(err, autoupdate.StatePath(s.config.StateDir)) + " The reason is in the updater's log: sudo journalctl -u payram-updater", "code": "STATE_UNAVAILABLE"})
 			return
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), settingsAnswerWithin)
