@@ -471,7 +471,7 @@ func (s *Server) HandleAutoUpdateSettings() http.HandlerFunc {
 		}
 		if err := s.setAutoUpdateEnabled(*req.Enabled); err != nil {
 			logger.Error("Server", "HandleAutoUpdateSettings", err)
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "The updater could not save the setting. Nothing was changed.", "code": "STATE_UNAVAILABLE"})
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "The updater could not save the setting. Nothing was changed. Check that the server's disk is not full, then try again. The reason is in the updater's log: sudo journalctl -u payram-updater", "code": "STATE_UNAVAILABLE"})
 			return
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), settingsAnswerWithin)
@@ -493,18 +493,20 @@ func (s *Server) setAutoUpdateEnabled(enabled bool) error {
 	if settings.AutoUpdateEnabled == enabled {
 		return nil
 	}
+	// Turned on again, a release waits its full time again. Off is saved
+	// whatever happens to the wait, so on makes sure of it first.
+	statePath := autoupdate.StatePath(s.config.StateDir)
+	if enabled {
+		if err := autoupdate.ForgetWait(statePath); err != nil {
+			return err
+		}
+	}
 	settings.AutoUpdateEnabled = enabled
 	if err := autoupdate.Save(path, settings); err != nil {
 		return err
 	}
 	if !enabled {
-		// Turned on again later, a release waits its full time again.
-		statePath := autoupdate.StatePath(s.config.StateDir)
-		state, err := autoupdate.LoadState(statePath)
-		if err == nil {
-			err = autoupdate.SaveState(statePath, state.WithoutWait())
-		}
-		if err != nil {
+		if err := autoupdate.ForgetWait(statePath); err != nil {
 			logger.Error("Server", "setAutoUpdateEnabled", err)
 		}
 	}
