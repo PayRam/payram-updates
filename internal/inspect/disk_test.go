@@ -57,7 +57,7 @@ func TestDiskCheck(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			enough := allEnough(tc.results)
-			check := diskCheck(testBackups, tc.results, enough)
+			check := diskCheck(testBackups, tc.results, enough, true)
 			// Compared as text: the dashboard gets exactly this.
 			got, err := json.Marshal(check)
 			if err != nil {
@@ -78,6 +78,25 @@ func TestDiskCheck(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Without the database's size the need is a guess, and the check says so.
+func TestDiskCheck_SaysWhenTheNeedIsAGuess(t *testing.T) {
+	const guess = " The size of the database could not be read, so 2.0 GB for its backup is a guess. Check again in a few minutes."
+	for name, tc := range map[string]struct {
+		freeGB      float64
+		status, has string
+	}{
+		"plenty": {40, "WARNING", "The next update can start, but it is not certain that the disk space is enough: the disk with "},
+		"tight":  {7, "WARNING", "The next update can start, but may run out of disk space: "},
+		"short":  {1, "FAILED", "The next update will not start, there is not enough free disk space: "},
+	} {
+		results := []diskspace.CheckResult{folder(testBackups, 1, tc.freeGB, 2), folder(diskspace.DockerDir, 1, tc.freeGB, 4)}
+		check := diskCheck(testBackups, results, allEnough(results), false)
+		if check.Status != tc.status || !strings.HasPrefix(check.Message, tc.has) || !strings.HasSuffix(check.Message, guess) {
+			t.Errorf("%s: %+v", name, check)
+		}
 	}
 }
 
@@ -135,7 +154,8 @@ func shortenDiskTimeouts(t *testing.T, size, check time.Duration) {
 }
 
 func TestDatabaseSizeInTime(t *testing.T) {
-	if databaseSizeTimeout != 5*time.Second || diskCheckTimeout > 10*time.Second {
+	// The pre-flight's limit, or the two could answer differently.
+	if databaseSizeTimeout != diskspace.DatabaseSizeTimeout || diskCheckTimeout != databaseSizeTimeout+time.Second {
 		t.Fatalf("limits are %v and %v", databaseSizeTimeout, diskCheckTimeout)
 	}
 	shortenDiskTimeouts(t, 50*time.Millisecond, time.Minute)

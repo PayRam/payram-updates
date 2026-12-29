@@ -18,8 +18,8 @@ const diskMargin = 1.25
 // as the pre-flight does, and how long the whole check may take (a folder on a
 // network disk that is gone can hang) before it is left out.
 var (
-	databaseSizeTimeout = 5 * time.Second
-	diskCheckTimeout    = 6 * time.Second
+	databaseSizeTimeout = diskspace.DatabaseSizeTimeout
+	diskCheckTimeout    = databaseSizeTimeout + time.Second
 )
 
 // measureFolders is replaced in tests.
@@ -57,7 +57,7 @@ func (i *Inspector) startDiskCheck(ctx context.Context) func() *CheckResult {
 	go func() {
 		need := diskspace.ForUpdate(i.backupDir, i.databaseSizeInTime(ctx))
 		results, enough := measure(need.Requirements)
-		done <- diskCheck(i.backupDir, results, enough)
+		done <- diskCheck(i.backupDir, results, enough, need.DatabaseGB > 0)
 	}()
 	return func() *CheckResult {
 		defer cancel()
@@ -101,8 +101,11 @@ func (i *Inspector) databaseSizeInTime(ctx context.Context) int64 {
 // diskCheck turns the pre-flight's own measurements into the check: FAILED when
 // the pre-flight would refuse the update (enough is false), WARNING when the
 // folders on one disk together need more than is free or leave less than
-// diskMargin, else OK. A folder that cannot be read gives no check.
-func diskCheck(backupDir string, results []diskspace.CheckResult, enough bool) *CheckResult {
+// diskMargin, else OK. When the database's size is not known, the need is a
+// guess: the check says so, and is never OK. A folder that cannot be read gives
+// no check.
+func diskCheck(backupDir string, results []diskspace.CheckResult, enough, sizeKnown bool) *CheckResult {
+	guess := ""
 	var disks []diskUse
 	var short []diskspace.CheckResult
 	for _, r := range results {
@@ -117,6 +120,9 @@ func diskCheck(backupDir string, results []diskspace.CheckResult, enough bool) *
 		}
 		if r.ErrorMessage != "" {
 			return nil
+		}
+		if r.Path == backupDir && !sizeKnown {
+			guess = fmt.Sprintf(" The size of the database could not be read, so %.1f GB for its backup is a guess. Check again in a few minutes.", r.RequiredGB)
 		}
 		if !r.Sufficient {
 			short = append(short, r)
@@ -141,7 +147,7 @@ func diskCheck(backupDir string, results []diskspace.CheckResult, enough bool) *
 		}
 		return &CheckResult{
 			Status:  "FAILED",
-			Message: fmt.Sprintf("The next update will not start, there is not enough free disk space: %s. %s", strings.Join(lines, "; "), makeRoom(backupDir, disks, short)),
+			Message: fmt.Sprintf("The next update will not start, there is not enough free disk space: %s. %s%s", strings.Join(lines, "; "), makeRoom(backupDir, disks, short), guess),
 			Details: details(tightest.Path, tightest.AvailableGB, tightest.RequiredGB),
 		}
 	}
@@ -159,9 +165,13 @@ func diskCheck(backupDir string, results []diskspace.CheckResult, enough bool) *
 		Message: fmt.Sprintf("Enough free disk space for the next update: %s.", numbers),
 		Details: details(tightest.neediest().Path, tightest.freeGB, tightest.needGB),
 	}
-	if tightest.freeGB < tightest.needGB*diskMargin {
+	switch {
+	case tightest.freeGB < tightest.needGB*diskMargin:
 		check.Status = "WARNING"
-		check.Message = fmt.Sprintf("The next update can start, but may run out of disk space: %s. %s", numbers, makeRoom(backupDir, disks, tightest.folders))
+		check.Message = fmt.Sprintf("The next update can start, but may run out of disk space: %s. %s%s", numbers, makeRoom(backupDir, disks, tightest.folders), guess)
+	case guess != "":
+		check.Status = "WARNING"
+		check.Message = fmt.Sprintf("The next update can start, but it is not certain that the disk space is enough: %s.%s", numbers, guess)
 	}
 	return check
 }

@@ -139,6 +139,36 @@ func TestPreflightChecks_DockerDownComesFirst(t *testing.T) {
 	}
 }
 
+// A database that takes 7 seconds to say its size gets the same answer from
+// both, and one that never says it gets a guess that is called one.
+func TestUpgradeInspect_ASlowDatabaseSizeIsReadByBoth(t *testing.T) {
+	for name, tc := range map[string]struct {
+		sizeAnswer  string
+		wantRefused bool
+		wantGuess   bool
+	}{
+		"after 7 seconds": {"sleep 7; echo 1125899906842624", true, false},
+		"never":           {"exit 1", false, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := diskServer(t, diskDocker(t, tc.sizeAnswer), t.TempDir())
+			s.config.TargetContainerName = "payram"
+			refused := make(chan bool, 1)
+			go func() { refused <- s.preflightChecks(context.Background(), nil, "payram") != nil }()
+			result := inspect.NewInspector(s.jobStore, s.config.DockerBin, "payram", "http://127.0.0.1:1", "", "", false).
+				WithDiskCheck(s.config.Backup.Dir, s.containerBackupExec.DatabaseSize).Run(context.Background())
+			check := result.Checks["disk"]
+			if got := <-refused; got != tc.wantRefused || (check.Status == "FAILED") != got {
+				t.Errorf("pre-flight refused=%v, inspect says %+v", got, check)
+			}
+			if strings.Contains(check.Message, "is a guess") != tc.wantGuess {
+				t.Errorf("inspect says %+v", check)
+			}
+		})
+	}
+}
+
 // The check in /upgrade/inspect says FAILED exactly when the pre-flight
 // refuses the update for its disk space.
 func TestUpgradeInspect_DiskAgreesWithThePreflight(t *testing.T) {

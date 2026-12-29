@@ -284,7 +284,7 @@ backup folder, 4 GB in `/var/lib/docker` and 0.5 GB on `/`.
 | Status | Meaning |
 |--------|---------|
 | `OK` | There is enough room. |
-| `WARNING` | An update can start, but the folders that share a disk need more together than is free there, or less than 25% above the need is free. |
+| `WARNING` | An update can start, but the folders that share a disk need more together than is free there, or less than 25% above the need is free, or the size of the database could not be read, so the need is a guess. |
 | `FAILED` | An update would stop with `DISK_SPACE_LOW` before changing anything. |
 
 ```json
