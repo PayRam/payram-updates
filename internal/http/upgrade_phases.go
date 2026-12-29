@@ -113,7 +113,7 @@ func (s *Server) runUpgrade(ctx context.Context, job *jobs.Job, plan *UpgradePla
 	for i, hop := range hops {
 		if i > 0 {
 			// The step before is finished. Until this one creates its container,
-			// a failure (a download) or a restart finds PayRam unchanged.
+			// a failure (a download) or a restart leaves PayRam on that step's version.
 			job.SwitchStage, job.SwitchedAt = jobs.SwitchStageNone, time.Time{}
 			job.QuiescedPrograms = nil // they were the version's before this one
 			if err := s.jobStore.Save(job); err != nil {
@@ -270,7 +270,8 @@ func stageReachedCutover(stage jobs.SwitchStage) bool {
 
 // putPayramBack undoes whatever the switch did, checks that PayRam answers
 // again, and ends the job with a message saying where PayRam is:
-//   - nothing had changed: the step's code, "PayRam was not changed";
+//   - nothing had changed: the step's code, "PayRam was not changed" (or, in
+//     the second step of two, that the first is finished: see whatChanged);
 //   - the old container had been stopped: first makeDatabaseFitForSwitchBack
 //     decides about the database. When the new version left it fit for the
 //     previous one: UPGRADE_ROLLED_BACK, "switched back to <version>"; when
@@ -341,8 +342,8 @@ func (s *Server) putPayramBack(ctx context.Context, sw *switchover.Switch, job *
 					target, reason, from, err, name))
 			default:
 				s.finishFailed(job, causeCode, "", fmt.Sprintf(
-					"%s. PayRam was not changed, but it is not answering its health check right now (%v). Check `docker logs %s`.",
-					sentence(reason), err, name))
+					"%s. %s, but it is not answering its health check right now (%v). Check `docker logs %s`.",
+					sentence(reason), whatChanged(job), err, name))
 			}
 			return
 		}
@@ -372,13 +373,25 @@ func (s *Server) putPayramBack(ctx context.Context, sw *switchover.Switch, job *
 			"The update to %s did not complete (%s), so PayRam was switched back to %s and is running. %s, so nothing had to be restored and every payment recorded during the update is kept. The new version's container is kept as %s for PayRam support.",
 			target, reason, from, why, failedName)+databasePort)
 	default:
-		s.finishFailed(job, causeCode, "", fmt.Sprintf("%s. PayRam was not changed and keeps running %s.", sentence(reason), from))
+		s.finishFailed(job, causeCode, "", fmt.Sprintf("%s. %s and keeps running %s.", sentence(reason), whatChanged(job), from))
 	}
 }
 
-// failBeforeChange ends a job that failed before anything was touched.
+// whatChanged opens the sentence about a PayRam that the failed step left alone.
+func whatChanged(job *jobs.Job) string {
+	if job.FinishedAStep() {
+		return fmt.Sprintf("The update's first step is finished: PayRam went from %s to %s", job.StartedFrom, job.FromVersion)
+	}
+	return "PayRam was not changed"
+}
+
+// failBeforeChange ends a job whose step failed before anything was touched.
 func (s *Server) failBeforeChange(job *jobs.Job, code, reason string) {
-	s.finishFailed(job, code, "", fmt.Sprintf("%s. Nothing was changed.", sentence(reason)))
+	unchanged := "Nothing was changed"
+	if job.FinishedAStep() {
+		unchanged = whatChanged(job)
+	}
+	s.finishFailed(job, code, "", fmt.Sprintf("%s. %s.", sentence(reason), unchanged))
 }
 
 func (s *Server) finishFailed(job *jobs.Job, code, cause, message string) {

@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -95,22 +96,26 @@ func runInit() {
 		os.Exit(1)
 	}
 
-	settings := &autoupdate.Settings{Initialized: true}
-	if *noAutoUpdate {
-		// No one is asked, so a choice made earlier stays.
-		if path, err := autoupdate.DefaultPath(); err == nil {
-			if existing, err := autoupdate.Load(path); err == nil {
-				settings.AutoUpdateEnabled = existing.AutoUpdateEnabled
-			}
-		}
-	} else {
-		settings.AutoUpdateEnabled = promptYesNo(reader, "Install new PayRam releases automatically, about a day after they come out?", false)
-	}
-
 	settingsPath, err := autoupdate.DefaultPath()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to resolve auto update config path: %v\n", err)
 		os.Exit(1)
+	}
+	settings := &autoupdate.Settings{Initialized: true}
+	existing, err := autoupdate.Load(settingsPath)
+	wasEnabled := err == nil && existing.AutoUpdateEnabled
+	if *noAutoUpdate {
+		// No one is asked, so a choice made earlier stays.
+		settings.AutoUpdateEnabled = wasEnabled
+	} else {
+		settings.AutoUpdateEnabled = promptYesNo(reader, "Install new PayRam releases automatically, about a day after they come out?", false)
+	}
+	if settings.AutoUpdateEnabled && !wasEnabled {
+		// As when the dashboard turns them on: a release waits its full time.
+		if err := autoupdate.ForgetWait(autoupdate.StatePath(filepath.Dir(settingsPath))); err != nil {
+			fmt.Fprintf(os.Stderr, "Automatic updates were not turned on: %v\nCheck that the disk is not full, then run this again.\n", err)
+			os.Exit(1)
+		}
 	}
 
 	if err := autoupdate.Save(settingsPath, settings); err != nil {

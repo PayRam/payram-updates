@@ -485,6 +485,22 @@ func TestDecide_AnInterruptedBackupIsTriedOnceMore(t *testing.T) {
 	}
 }
 
+// The first step of an update in two steps is finished before the second can
+// be interrupted or fail: PayRam changed, and the merchant is told so.
+func TestDecide_ATwoStepUpdateSaysWhichStepItReached(t *testing.T) {
+	for code, happened := range map[string]string{jobs.FailureUpgradeInterrupted: "was interrupted", "DOCKER_PULL_FAILED": "failed"} {
+		in := input(readPolicy(t, "3.15.0", map[string]string{"3.15.0": allowed}, ""))
+		in.State = State{Target: "3.15.0", AllowedSince: start.Add(-99 * time.Hour), Attempts: 1}
+		in.LastJob = failedJob("3.15.0", code, "", start)
+		in.LastJob.Source, in.LastJob.StartedFrom, in.LastJob.FromVersion = jobs.SourceOwner, "3.13.0", "3.14.0"
+		d := Decide(in)
+		if want := "The update to 3.15.0 " + happened + " after its first step, so PayRam runs 3.14.0 now. It is tried once more."; d.Status != StatusRetryScheduled ||
+			!d.InstallAt.Equal(start.Add(RetryAfter)) || d.Reason != want {
+			t.Fatalf("%s: %+v, want %q", code, d, want)
+		}
+	}
+}
+
 func TestDecide_AStuckUpdateIsNotRunning(t *testing.T) {
 	in := input(readPolicy(t, "3.15.0", map[string]string{"3.15.0": allowed}, ""))
 	in.LastJob = &jobs.Job{State: jobs.JobStateBackingUp, ResolvedTarget: "3.15.0", UpdatedAt: start.Add(-time.Minute)}

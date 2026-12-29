@@ -236,11 +236,17 @@ func Decide(in Input) Decision {
 			d.InstallAt = retryAt
 		}
 		d.Status = StatusRetryScheduled
-		happened := "failed"
-		if interruptedBeforeSwitch(last) {
-			happened = "was interrupted before anything was changed,"
+		interrupted := interruptedBeforeSwitch(last)
+		happened := fmt.Sprintf("failed and PayRam still runs %s", in.CurrentVersion)
+		switch {
+		case last.FinishedAStep() && interrupted:
+			happened = fmt.Sprintf("was interrupted after its first step, so PayRam runs %s now", in.CurrentVersion)
+		case last.FinishedAStep():
+			happened = fmt.Sprintf("failed after its first step, so PayRam runs %s now", in.CurrentVersion)
+		case interrupted:
+			happened = fmt.Sprintf("was interrupted before anything was changed, and PayRam still runs %s", in.CurrentVersion)
 		}
-		d.Reason = fmt.Sprintf("The update to %s %s and PayRam still runs %s. It is tried once more.", target, happened, in.CurrentVersion)
+		d.Reason = fmt.Sprintf("The update to %s %s. It is tried once more.", target, happened)
 	}
 
 	if !in.Now.Before(d.InstallAt) {

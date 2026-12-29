@@ -2,6 +2,8 @@ package jobs
 
 import (
 	"time"
+
+	"github.com/hashicorp/go-version"
 )
 
 // JobMode represents how a job was initiated.
@@ -271,6 +273,17 @@ func NewJob(jobID string, mode JobMode, requestedTarget string) *Job {
 		CreatedAt:       now,
 		UpdatedAt:       now,
 	}
+}
+
+// FinishedAStep reports whether an update in two steps finished its first one:
+// PayRam runs FromVersion now, so "nothing was changed" would be untrue.
+func (j *Job) FinishedAStep() bool {
+	started, err := version.NewVersion(j.StartedFrom)
+	if err != nil {
+		return false
+	}
+	from, err := version.NewVersion(j.FromVersion)
+	return err == nil && started.LessThan(from)
 }
 
 // IsActive reports whether the job is still running. It is the one

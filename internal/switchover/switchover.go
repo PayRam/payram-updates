@@ -186,7 +186,7 @@ func (w *Switch) logf(format string, args ...interface{}) {
 func (w *Switch) save(job *jobs.Job) error {
 	job.UpdatedAt = time.Now().UTC()
 	if err := w.Record.Save(job); err != nil {
-		return &StepError{Code: "STATE_SAVE_FAILED", Message: fmt.Sprintf("Could not save the update's progress (%v), so nothing was changed. Check that the updater's state directory is writable and has free space.", err)}
+		return &StepError{Code: "STATE_SAVE_FAILED", Message: fmt.Sprintf("Could not save the update's progress (%v). Check that the updater's state directory is writable and has free space.", err)}
 	}
 	return nil
 }
@@ -246,12 +246,12 @@ func (w *Switch) CreateNext(ctx context.Context, job *jobs.Job, spec *container.
 	w.logf("Creating the new version's container as %s (PayRam keeps running meanwhile)", next)
 	if err := w.Docker.RunWithEnv(ctx, spec.CreateArgs(next), spec.Env); err != nil {
 		w.removeQuietly(ctx, next)
-		return &StepError{Code: jobs.FailureDockerCreateFailed, Message: fmt.Sprintf("The new version's container could not be created, so nothing was changed: %s", shortError(err))}
+		return &StepError{Code: jobs.FailureDockerCreateFailed, Message: fmt.Sprintf("The new version's container could not be created: %s", shortError(err))}
 	}
 	for _, network := range spec.ExtraNetworks {
 		if err := w.Docker.ConnectNetwork(ctx, network, next); err != nil {
 			w.removeQuietly(ctx, next)
-			return &StepError{Code: jobs.FailureDockerCreateFailed, Message: fmt.Sprintf("The new version's container could not join network %s, so nothing was changed: %s", network, shortError(err))}
+			return &StepError{Code: jobs.FailureDockerCreateFailed, Message: fmt.Sprintf("The new version's container could not join network %s: %s", network, shortError(err))}
 		}
 	}
 	w.logf("New container %s created", next)
@@ -270,6 +270,8 @@ func (w *Switch) Cutover(ctx context.Context, job *jobs.Job, currentImage, curre
 	job.PreviousContainer = previous
 	job.PreviousImage = currentImage
 	job.PreviousRestartPolicy = currentRestartPolicy
+	// Save this before touching the container. Automatic updates retry an
+	// interrupted job whose stage is earlier, because nothing was changed.
 	job.SwitchStage = jobs.SwitchStageStopped
 	if err := w.save(job); err != nil {
 		return err

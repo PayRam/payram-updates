@@ -651,3 +651,90 @@ func TestAutoUpdateSettings_DoNotWaitForARunningCheck(t *testing.T) {
 		}
 	}
 }
+
+// The job of an update in two steps that was cut off in the second: PayRam
+// already runs the release in between, so "not changed" would be untrue.
+func TestRepair_ATwoStepUpdateSaysWhichStepItReached(t *testing.T) {
+	for startedFrom, want := range map[string]string{
+		"3.0.9": "The updater was restarted in the middle of the update. The update's first step is finished: PayRam went from 3.0.9 to 3.1.3 and keeps running 3.1.3.",
+		"3.1.3": "The updater was restarted in the middle of the update. PayRam was not changed and keeps running 3.1.3.",
+	} {
+		srv, docker, job := failedUpdateServer(t, &switchBackDatabase{now: stateAtBackup()}, "exited")
+		delete(docker.containers, "payram-previous")
+		docker.containers["payram"] = &dockerContainer{image: "payramapp/payram:3.1.3", status: "running", restart: "unless-stopped"}
+		srv.config.DockerBin, srv.config.StateDir = "true", t.TempDir() // Docker answers
+		srv.dockerRunner = &dockerexec.Runner{DockerBin: "true", Logger: logger.StdLogger()}
+		job.State, job.SwitchStage, job.StartedFrom = jobs.JobStateExecuting, jobs.SwitchStageNone, startedFrom
+		if err := srv.jobStore.Save(job); err != nil {
+			t.Fatal(err)
+		}
+		srv.repairInterruptedUpgrade(context.Background())
+		if ended, _ := srv.jobStore.LoadLatest(); ended.FailureCode != jobs.FailureUpgradeInterrupted || ended.Message != want {
+			t.Errorf("%s: %q, want %q", ended.FailureCode, ended.Message, want)
+		}
+
+		srv.failBeforeChange(job, "RUNTIME_INSPECTION_FAILED", "Docker did not answer")
+		if ended, _ := srv.jobStore.LoadLatest(); strings.Contains(ended.Message, "Nothing was changed") != (startedFrom == "3.1.3") {
+			t.Errorf("started from %s: %q", startedFrom, ended.Message)
+		}
+	}
+}
+
+// Off could not note that the wait starts again (a full disk). On does it
+// again, or stays off: the release never installs sooner than its full wait.
+func TestAutoUpdateSettings_OnAgainAlwaysWaitsTheFullTime(t *testing.T) {
+	rig := newAutoUpdateRig(t, true)
+	rig.check(t)
+	rig.clock = rig.clock.Add(48 * time.Hour) // due
+	path := autoupdate.StatePath(rig.config.StateDir)
+	old, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rig.setAutoUpdateEnabled(false); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, old, 0o600); err != nil { // as if that save had failed
+		t.Fatal(err)
+	}
+
+	if err := os.Chmod(rig.config.StateDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(rig.config.StateDir, 0o700) })
+	rig.cliToken = "root-token"
+	w := rig.postSettings(`{"enabled":true}`, func(r *http.Request) {
+		r.RemoteAddr = "127.0.0.1:4000"
+		r.Header.Set(cli.TokenHeader, "root-token")
+	})
+	if os.Geteuid() != 0 && (w.Code != http.StatusInternalServerError || !strings.Contains(w.Body.String(), "STATE_UNAVAILABLE") || rig.autoUpdateEnabled()) {
+		t.Fatalf("nothing can be saved: %d %s, enabled %v", w.Code, w.Body, rig.autoUpdateEnabled())
+	}
+
+	if err := os.Chmod(rig.config.StateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := rig.setAutoUpdateEnabled(true); err != nil || !rig.autoUpdateEnabled() {
+		t.Fatalf("not turned on: %v", err)
+	}
+	if job := rig.check(t); job != nil {
+		t.Fatalf("started without its wait: %+v", job)
+	}
+	var status AutoUpdateResponse
+	rig.get(t, "/auto-update", &status)
+	if status.Status != autoupdate.StatusWaiting || status.InstallAt.Before(rig.clock.Add(24*time.Hour)) {
+		t.Fatalf("%+v", status)
+	}
+}
+
+// Only the wait's file cannot be written: the setting stays off too.
+func TestAutoUpdateSettings_StayOffWhenTheWaitCannotBeSaved(t *testing.T) {
+	rig := newAutoUpdateRig(t, false)
+	path := autoupdate.StatePath(rig.config.StateDir)
+	if err := os.WriteFile(path, []byte("{half"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := rig.setAutoUpdateEnabled(true); err == nil || rig.autoUpdateEnabled() {
+		t.Fatalf("turned on over a wait it could not clear: %v", err)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"time"
 
@@ -155,6 +156,18 @@ func SaveState(path string, state State) error {
 		return err
 	}
 	return atomicfile.Write(path, append(data, '\n'), 0600)
+}
+
+// ForgetWait saves the state WithoutWait, unless it is that already.
+func ForgetWait(path string) error {
+	state, err := LoadState(path)
+	if err != nil {
+		return err
+	}
+	if cleared := state.WithoutWait(); !reflect.DeepEqual(cleared, state) {
+		return SaveState(path, cleared)
+	}
+	return nil
 }
 
 // randomShare is replaced in tests.
