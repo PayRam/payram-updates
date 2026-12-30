@@ -1,5 +1,12 @@
 package diskspace
 
+import "time"
+
+// DatabaseSizeTimeout is how long an update and the disk check wait for the
+// database to say its size. One limit for both: with two, a slow database gets
+// a check that promises what the update then refuses.
+const DatabaseSizeTimeout = 10 * time.Second
+
 const (
 	bytesPerGB = 1024 * 1024 * 1024
 

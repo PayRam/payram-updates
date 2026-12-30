@@ -3,11 +3,13 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -95,22 +97,27 @@ func runInit() {
 		os.Exit(1)
 	}
 
-	settings := &autoupdate.Settings{Initialized: true}
-	if *noAutoUpdate {
-		// No one is asked, so a choice made earlier stays.
-		if path, err := autoupdate.DefaultPath(); err == nil {
-			if existing, err := autoupdate.Load(path); err == nil {
-				settings.AutoUpdateEnabled = existing.AutoUpdateEnabled
-			}
-		}
-	} else {
-		settings.AutoUpdateEnabled = promptYesNo(reader, "Install new PayRam releases automatically, about a day after they come out?", false)
-	}
-
 	settingsPath, err := autoupdate.DefaultPath()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to resolve auto update config path: %v\n", err)
 		os.Exit(1)
+	}
+	settings := &autoupdate.Settings{Initialized: true}
+	existing, err := autoupdate.Load(settingsPath)
+	wasEnabled := err == nil && existing.AutoUpdateEnabled
+	if *noAutoUpdate {
+		// No one is asked, so a choice made earlier stays.
+		settings.AutoUpdateEnabled = wasEnabled
+	} else {
+		settings.AutoUpdateEnabled = promptYesNo(reader, "Install new PayRam releases automatically, about a day after they come out?", false)
+	}
+	if settings.AutoUpdateEnabled && !wasEnabled {
+		// As when the dashboard turns them on: a release waits its full time.
+		statePath := autoupdate.StatePath(filepath.Dir(settingsPath))
+		if err := autoupdate.ForgetWait(statePath); err != nil {
+			fmt.Fprintln(os.Stderr, notTurnedOn(err, statePath))
+			os.Exit(1)
+		}
 	}
 
 	if err := autoupdate.Save(settingsPath, settings); err != nil {
@@ -124,6 +131,15 @@ func runInit() {
 	}
 
 	fmt.Printf("Initialization complete. Updated %s\n", settingsPath)
+}
+
+// notTurnedOn is what init prints when automatic updates could not be turned on.
+func notTurnedOn(err error, statePath string) string {
+	advice := autoupdate.NotSavedAdvice(err, statePath)
+	if errors.Is(err, autoupdate.ErrStateUnreadable) {
+		return "Automatic updates were not turned on.\n" + advice // the advice says why already
+	}
+	return fmt.Sprintf("Automatic updates were not turned on: %v\n%s", err, advice)
 }
 
 func runRestart() {

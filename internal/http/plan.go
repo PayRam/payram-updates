@@ -44,10 +44,10 @@ type UpgradePlan struct {
 // - Validates policy constraints
 // - Resolves target version
 //
-// currentVersion is the running version of the core container. When non-empty it
-// enables gate enforcement: breakpoints force automatic stepping-stone upgrades
+// currentVersion is the running version of the core container. The gates are
+// checked against it: breakpoints force automatic stepping-stone upgrades
 // (no SSH), stop points require manual SSH through that version before the
-// dashboard can continue. When empty, gate logic is skipped.
+// dashboard can continue. When empty, a DASHBOARD update is refused.
 func (s *Server) PlanUpgrade(ctx context.Context, mode jobs.JobMode, requestedTarget string, currentVersion string) *UpgradePlan {
 	plan := &UpgradePlan{
 		Mode:            mode,
@@ -85,6 +85,16 @@ func (s *Server) PlanUpgrade(ctx context.Context, mode jobs.JobMode, requestedTa
 func (s *Server) planWithPolicy(ctx context.Context, plan *UpgradePlan, policyData *policy.Policy, currentVersion string) *UpgradePlan {
 	mode, requestedTarget := plan.Mode, plan.RequestedTarget
 	plan.policyData = policyData
+
+	// Never plan on a guess: without the running version, a release that has to
+	// be passed first, one that is installed by hand, or a downgrade goes
+	// unseen. Root's manual mode does not check these.
+	if mode == jobs.JobModeDashboard && currentVersion == "" {
+		plan.State = jobs.JobStateFailed
+		plan.FailureCode = jobs.FailureCurrentVersionUnknown
+		plan.Message = "The updater could not tell which version PayRam runs, so the update was not started and nothing was changed. Check that PayRam is running, then try again in a minute."
+		return plan
+	}
 
 	// Step 2: Fetch manifest
 	plan.State = jobs.JobStateManifestFetching
@@ -136,7 +146,7 @@ func (s *Server) planWithPolicy(ctx context.Context, plan *UpgradePlan, policyDa
 		}
 	}
 
-	// Gate enforcement (DASHBOARD mode only, requires currentVersion).
+	// Gate enforcement (DASHBOARD mode only).
 	//
 	// Two kinds of upgrade gates are supported:
 	//
@@ -156,11 +166,12 @@ func (s *Server) planWithPolicy(ctx context.Context, plan *UpgradePlan, policyDa
 	//     • 1.9.7 → 2.0.0: MANUAL_UPGRADE_REQUIRED
 	//
 	// When both kinds exist, the lowest-version gate wins.
-	// When currentVersion is empty, gate logic is skipped.
-	if mode == jobs.JobModeDashboard && policyData != nil && currentVersion != "" {
+	if mode == jobs.JobModeDashboard && policyData != nil {
 		cur, curErr := policy.ParseVersion(currentVersion)
 		_, tgtErr := policy.ParseVersion(resolvedTarget)
 
+		// A branch build ("develop") cannot be compared, so no gate is checked.
+		// Refusing it would block updates that work today.
 		if curErr == nil && tgtErr == nil {
 			// Find the lowest gate (breakpoint or stop point) crossed by this upgrade.
 			// crossed = current < gate <= target

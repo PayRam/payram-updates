@@ -425,6 +425,22 @@ var playbooks = map[string]Playbook{
 		PayRamState: PayRamUnchanged,
 	},
 
+	jobs.FailureCurrentVersionUnknown: {
+		Code:        jobs.FailureCurrentVersionUnknown,
+		Severity:    SeverityRetryable,
+		Title:       "Running Version Unknown",
+		UserMessage: msgUnchanged + "The updater could not tell which version PayRam runs, so it could not check whether the update is allowed. Usually Docker was answering slowly.",
+		SSHSteps: numbered(
+			stepCheckHealth,
+			"Check that Docker answers within a few seconds (read-only): docker ps",
+			"Retry the update from the dashboard in a minute.",
+			stepSendLogs,
+		),
+		DocsURL:     "https://docs.payram.com/troubleshooting/docker",
+		DataRisk:    DataRiskNone,
+		PayRamState: PayRamUnchanged,
+	},
+
 	jobs.FailureContainerNotReplaceable: {
 		Code:        jobs.FailureContainerNotReplaceable,
 		Severity:    SeverityManual,

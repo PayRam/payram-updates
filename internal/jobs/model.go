@@ -2,6 +2,8 @@ package jobs
 
 import (
 	"time"
+
+	"github.com/hashicorp/go-version"
 )
 
 // JobMode represents how a job was initiated.
@@ -98,6 +100,11 @@ const (
 	// release policy allows (unknown version, downgrade, foreign image).
 	// Refused before anything was touched.
 	FailureTargetNotAllowed = "TARGET_NOT_ALLOWED"
+	// FailureCurrentVersionUnknown: the version PayRam runs could not be read
+	// (PayRam is stopped, or Docker answers too slowly), so the release policy
+	// could not be checked.
+	// Refused before anything was touched.
+	FailureCurrentVersionUnknown = "CURRENT_VERSION_UNKNOWN"
 	// FailureContainerNotReplaceable: PayRam's container is set up so that
 	// the updater could not switch back to it (started with --rm). Refused
 	// before anything was touched.
@@ -271,6 +278,17 @@ func NewJob(jobID string, mode JobMode, requestedTarget string) *Job {
 		CreatedAt:       now,
 		UpdatedAt:       now,
 	}
+}
+
+// FinishedAStep reports whether an update in two steps finished its first one:
+// PayRam runs FromVersion now, so "nothing was changed" would be untrue.
+func (j *Job) FinishedAStep() bool {
+	started, err := version.NewVersion(j.StartedFrom)
+	if err != nil {
+		return false
+	}
+	from, err := version.NewVersion(j.FromVersion)
+	return err == nil && started.LessThan(from)
 }
 
 // IsActive reports whether the job is still running. It is the one

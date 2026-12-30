@@ -7,6 +7,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"time"
 
@@ -57,7 +58,7 @@ func (s State) AfterUpdate(job *jobs.Job) State {
 	}
 	if !runsPreviousVersion(job) {
 		s.NeedsPerson = true
-	} else if retryable[job.FailureCode] {
+	} else if changedNothing(job) {
 		return s
 	}
 	// Also when a person is needed: once they put PayRam right, the release
@@ -128,8 +129,20 @@ func StatePath(stateDir string) string {
 	return filepath.Join(stateDir, "auto-update-state.json")
 }
 
+// ErrStateUnreadable: the state's file is there but damaged, or cannot be read.
+var ErrStateUnreadable = errors.New("could not read what was noted about earlier updates")
+
+// NotSavedAdvice says what to do when automatic updates could not be turned on
+// or off because of err: a full disk and an unreadable state need different things.
+func NotSavedAdvice(err error, statePath string) string {
+	if errors.Is(err, ErrStateUnreadable) {
+		return fmt.Sprintf("The updater cannot read what it noted about earlier updates. On the server, delete %s, then try again.", statePath)
+	}
+	return "Check that the server's disk is not full, then try again."
+}
+
 // LoadState reads the state; a missing file is an empty state. A file that
-// cannot be read is an error, not an empty state: it may hold a pause.
+// cannot be read is ErrStateUnreadable, not an empty state: it may hold a pause.
 func LoadState(path string) (State, error) {
 	var state State
 	data, err := os.ReadFile(path)
@@ -140,7 +153,7 @@ func LoadState(path string) (State, error) {
 		err = json.Unmarshal(data, &state)
 	}
 	if err != nil {
-		return State{}, fmt.Errorf("could not read %s: %w", path, err)
+		return State{}, fmt.Errorf("%w (%s): %w", ErrStateUnreadable, path, err)
 	}
 	return state, nil
 }
@@ -155,6 +168,18 @@ func SaveState(path string, state State) error {
 		return err
 	}
 	return atomicfile.Write(path, append(data, '\n'), 0600)
+}
+
+// ForgetWait saves the state WithoutWait, unless it is that already.
+func ForgetWait(path string) error {
+	state, err := LoadState(path)
+	if err != nil {
+		return err
+	}
+	if cleared := state.WithoutWait(); !reflect.DeepEqual(cleared, state) {
+		return SaveState(path, cleared)
+	}
+	return nil
 }
 
 // randomShare is replaced in tests.

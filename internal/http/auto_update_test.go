@@ -6,12 +6,14 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -21,7 +23,9 @@ import (
 	"github.com/payram/payram-updater/internal/cli"
 	"github.com/payram/payram-updater/internal/config"
 	"github.com/payram/payram-updater/internal/container"
+	"github.com/payram/payram-updater/internal/dockerexec"
 	"github.com/payram/payram-updater/internal/jobs"
+	"github.com/payram/payram-updater/internal/logger"
 	"github.com/payram/payram-updater/internal/policy"
 )
 
@@ -525,5 +529,255 @@ func TestSupervisorctlStart_RedisFirstAndAllMustStayUp(t *testing.T) {
 	var down *backup.ProgramsNotRunningError
 	if err := s.supervisorctlStart(context.Background(), "payram", programs); !errors.As(err, &down) || down.States["payram-core"] != "FATAL" {
 		t.Fatalf("PayRam down must be an error, so that the container is restarted: %v", err)
+	}
+}
+
+// The updater was killed in the middle of an automatic update and starts again.
+// In the backup nothing had changed yet: tried once more. After the switch
+// began, a person looks.
+func TestAutoUpdate_AfterARestartInTheMiddleOfAnUpdate(t *testing.T) {
+	for stage, want := range map[jobs.SwitchStage]struct {
+		code   string
+		status autoupdate.Status
+	}{
+		jobs.SwitchStageNone:     {jobs.FailureUpgradeInterrupted, autoupdate.StatusRetryScheduled},
+		jobs.SwitchStagePrepared: {jobs.FailureUpgradeInterrupted, autoupdate.StatusRetryScheduled},
+		jobs.SwitchStageQuiesced: {jobs.FailureUpgradeInterrupted, autoupdate.StatusRetryScheduled},
+		jobs.SwitchStageStopped:  {jobs.FailureUpgradeRolledBack, autoupdate.StatusPaused},
+		jobs.SwitchStageSwitched: {jobs.FailureUpgradeRolledBack, autoupdate.StatusPaused},
+	} {
+		t.Run("stage "+string(stage), func(t *testing.T) {
+			rig := newAutoUpdateRig(t, true)
+			rig.check(t)
+			failed, docker, job := failedUpdateServer(t, &switchBackDatabase{now: stateAtBackup()}, "exited")
+			if stage != jobs.SwitchStageSwitched {
+				delete(docker.containers, "payram-previous")
+				docker.containers["payram"] = &dockerContainer{image: "payramapp/payram:3.14.0", status: "running", restart: "unless-stopped"}
+			}
+			if stage == jobs.SwitchStageStopped {
+				docker.containers["payram"].status = "exited"
+			}
+			rig.config.DockerBin = "true" // Docker answers
+			rig.dockerRunner = &dockerexec.Runner{DockerBin: "true", Logger: logger.StdLogger()}
+			rig.switchTiming, rig.switchWiring, rig.versionLabel = failed.switchTiming, failed.switchWiring, failed.versionLabel
+			job.Source, job.State, job.SwitchStage = jobs.SourceAutomatic, jobs.JobStateBackingUp, stage
+			job.ResolvedTarget, job.FromVersion = "3.15.0", "3.14.0"
+			job.SwitchedAt = time.Time{}
+			if err := rig.jobStore.Save(job); err != nil {
+				t.Fatal(err)
+			}
+
+			rig.repairInterruptedUpgrade(context.Background())
+
+			ended, _ := rig.jobStore.LoadLatest()
+			var status AutoUpdateResponse
+			rig.get(t, "/auto-update", &status)
+			if ended.FailureCode != want.code || status.Status != want.status {
+				t.Fatalf("job %s (%s), automatic updates %+v", ended.FailureCode, ended.Message, status)
+			}
+		})
+	}
+}
+
+// A check that waits for a slow server must not hold up the switch, and must
+// obey it: it looks at the setting again before it starts anything.
+func TestAutoUpdateSettings_DoNotWaitForARunningCheck(t *testing.T) {
+	root := func(r *http.Request) {
+		r.RemoteAddr = "127.0.0.1:4000"
+		r.Header.Set(cli.TokenHeader, "root-token")
+	}
+	for _, slow := range []string{"PayRam's version", "the update's preparation"} {
+		for _, presses := range [][]bool{{false}, {false, true}} {
+			t.Run(fmt.Sprintf("%s, %v", slow, presses), func(t *testing.T) {
+				rig := newAutoUpdateRig(t, true)
+				rig.cliToken = "root-token"
+				rig.check(t)
+				rig.clock = rig.clock.Add(48 * time.Hour) // due
+
+				reached, release := make(chan struct{}), make(chan struct{})
+				var once sync.Once
+				wait := func() { once.Do(func() { close(reached); <-release }) }
+				if slow == "PayRam's version" {
+					rig.versionLookup = func(context.Context) string { wait(); return "3.14.0" }
+				} else {
+					web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						wait()
+						_, _ = w.Write([]byte(`{"image":{"repo":"payramapp/payram"}}`))
+					}))
+					t.Cleanup(web.Close)
+					rig.config.RuntimeManifestURL = web.URL
+				}
+				checked := make(chan struct{})
+				go func() { defer close(checked); rig.runAutoUpdateCheck(context.Background()) }()
+				<-reached
+
+				answered := make(chan struct{})
+				go func() {
+					defer close(answered)
+					for _, on := range presses {
+						w := rig.postSettings(fmt.Sprintf(`{"enabled":%v}`, on), root)
+						var status AutoUpdateResponse
+						if json.Unmarshal(w.Body.Bytes(), &status) != nil || w.Code != http.StatusOK || status.Enabled != on ||
+							(status.Status == autoupdate.StatusOff) == on || (on && status.Reason == "") || rig.autoUpdateEnabled() != on {
+							t.Errorf("enabled %v: %d %s", on, w.Code, w.Body)
+						}
+					}
+				}()
+				select {
+				case <-answered:
+				case <-time.After(3 * time.Second):
+					t.Error("the answer waited for the running check")
+				}
+				close(release)
+				<-answered
+				<-checked
+				rig.upgradeWg.Wait()
+
+				if job, _ := rig.jobStore.LoadLatest(); job != nil {
+					t.Fatalf("started after it was turned off: %+v", job)
+				}
+				// Turned off, the wait is forgotten; on again, it starts anew.
+				var status AutoUpdateResponse
+				rig.get(t, "/auto-update", &status)
+				on := presses[len(presses)-1]
+				if status.Enabled != on || (on && (status.Status != autoupdate.StatusWaiting || status.InstallAt.Before(rig.clock.Add(24*time.Hour)))) {
+					t.Fatalf("afterwards: %+v", status)
+				}
+				state, err := autoupdate.LoadState(autoupdate.StatePath(rig.config.StateDir))
+				if err != nil || state.AllowedSince.IsZero() == on || state.Sequence != 5 || state.Attempts != 0 {
+					t.Fatalf("state %+v, %v", state, err)
+				}
+			})
+		}
+	}
+}
+
+// The job of an update in two steps that was cut off in the second: PayRam
+// already runs the release in between, so "not changed" would be untrue.
+func TestRepair_ATwoStepUpdateSaysWhichStepItReached(t *testing.T) {
+	for startedFrom, want := range map[string]string{
+		"3.0.9": "The updater was restarted in the middle of the update. The update's first step is finished: PayRam went from 3.0.9 to 3.1.3 and keeps running 3.1.3.",
+		"3.1.3": "The updater was restarted in the middle of the update. PayRam was not changed and keeps running 3.1.3.",
+	} {
+		srv, docker, job := failedUpdateServer(t, &switchBackDatabase{now: stateAtBackup()}, "exited")
+		delete(docker.containers, "payram-previous")
+		docker.containers["payram"] = &dockerContainer{image: "payramapp/payram:3.1.3", status: "running", restart: "unless-stopped"}
+		srv.config.DockerBin, srv.config.StateDir = "true", t.TempDir() // Docker answers
+		srv.dockerRunner = &dockerexec.Runner{DockerBin: "true", Logger: logger.StdLogger()}
+		job.State, job.SwitchStage, job.StartedFrom = jobs.JobStateExecuting, jobs.SwitchStageNone, startedFrom
+		if err := srv.jobStore.Save(job); err != nil {
+			t.Fatal(err)
+		}
+		srv.repairInterruptedUpgrade(context.Background())
+		if ended, _ := srv.jobStore.LoadLatest(); ended.FailureCode != jobs.FailureUpgradeInterrupted || ended.Message != want {
+			t.Errorf("%s: %q, want %q", ended.FailureCode, ended.Message, want)
+		}
+
+		srv.failBeforeChange(job, "RUNTIME_INSPECTION_FAILED", "Docker did not answer")
+		if ended, _ := srv.jobStore.LoadLatest(); strings.Contains(ended.Message, "Nothing was changed") != (startedFrom == "3.1.3") {
+			t.Errorf("started from %s: %q", startedFrom, ended.Message)
+		}
+	}
+}
+
+// Off could not note that the wait starts again (a full disk). On does it
+// again, or stays off: the release never installs sooner than its full wait.
+func TestAutoUpdateSettings_OnAgainAlwaysWaitsTheFullTime(t *testing.T) {
+	rig := newAutoUpdateRig(t, true)
+	rig.check(t)
+	rig.clock = rig.clock.Add(48 * time.Hour) // due
+	path := autoupdate.StatePath(rig.config.StateDir)
+	old, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rig.setAutoUpdateEnabled(false); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, old, 0o600); err != nil { // as if that save had failed
+		t.Fatal(err)
+	}
+
+	if err := os.Chmod(rig.config.StateDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(rig.config.StateDir, 0o700) })
+	rig.cliToken = "root-token"
+	w := rig.postSettings(`{"enabled":true}`, func(r *http.Request) {
+		r.RemoteAddr = "127.0.0.1:4000"
+		r.Header.Set(cli.TokenHeader, "root-token")
+	})
+	if os.Geteuid() != 0 && (w.Code != http.StatusInternalServerError || !strings.Contains(w.Body.String(), "STATE_UNAVAILABLE") || rig.autoUpdateEnabled()) {
+		t.Fatalf("nothing can be saved: %d %s, enabled %v", w.Code, w.Body, rig.autoUpdateEnabled())
+	}
+
+	if err := os.Chmod(rig.config.StateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := rig.setAutoUpdateEnabled(true); err != nil || !rig.autoUpdateEnabled() {
+		t.Fatalf("not turned on: %v", err)
+	}
+	if job := rig.check(t); job != nil {
+		t.Fatalf("started without its wait: %+v", job)
+	}
+	var status AutoUpdateResponse
+	rig.get(t, "/auto-update", &status)
+	if status.Status != autoupdate.StatusWaiting || status.InstallAt.Before(rig.clock.Add(24*time.Hour)) {
+		t.Fatalf("%+v", status)
+	}
+}
+
+// Only the wait's file cannot be written: the setting stays off too.
+func TestAutoUpdateSettings_StayOffWhenTheWaitCannotBeSaved(t *testing.T) {
+	rig := newAutoUpdateRig(t, false)
+	path := autoupdate.StatePath(rig.config.StateDir)
+	if err := os.WriteFile(path, []byte("{half"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := rig.setAutoUpdateEnabled(true); err == nil || rig.autoUpdateEnabled() {
+		t.Fatalf("turned on over a wait it could not clear: %v", err)
+	}
+}
+
+// The answer names what stands in the way: a full disk and a damaged file need
+// different things from the merchant.
+func TestAutoUpdateSettings_SayWhyTheyWereNotSaved(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can write to a read-only folder")
+	}
+	for name, tc := range map[string]struct {
+		state   string
+		mode    os.FileMode
+		damaged bool
+	}{
+		"nothing can be saved":      {`{}`, 0o500, false},
+		"the state file is damaged": {`{half`, 0o700, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rig := newAutoUpdateRig(t, false)
+			rig.cliToken = "root-token"
+			path := autoupdate.StatePath(rig.config.StateDir)
+			if err := os.WriteFile(path, []byte(tc.state), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(rig.config.StateDir, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(rig.config.StateDir, 0o700) })
+			w := rig.postSettings(`{"enabled":true}`, func(r *http.Request) {
+				r.RemoteAddr = "127.0.0.1:4000"
+				r.Header.Set(cli.TokenHeader, "root-token")
+			})
+			var answer struct{ Error, Code string }
+			if err := json.Unmarshal(w.Body.Bytes(), &answer); err != nil {
+				t.Fatal(err)
+			}
+			if w.Code != http.StatusInternalServerError || answer.Code != "STATE_UNAVAILABLE" || rig.autoUpdateEnabled() {
+				t.Fatalf("%d %s, enabled %v", w.Code, w.Body, rig.autoUpdateEnabled())
+			}
+			if strings.Contains(answer.Error, "disk") == tc.damaged || strings.Contains(answer.Error, "delete "+path) != tc.damaged {
+				t.Errorf("error = %q", answer.Error)
+			}
+		})
 	}
 }

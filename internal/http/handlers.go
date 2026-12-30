@@ -13,6 +13,7 @@ import (
 	"github.com/payram/payram-updater/internal/backup"
 	"github.com/payram/payram-updater/internal/cli"
 	"github.com/payram/payram-updater/internal/container"
+	"github.com/payram/payram-updater/internal/corecompat"
 	"github.com/payram/payram-updater/internal/dockerexec"
 	"github.com/payram/payram-updater/internal/history"
 	"github.com/payram/payram-updater/internal/inspect"
@@ -137,8 +138,8 @@ func writeModeError(w http.ResponseWriter, err error) {
 }
 
 // lookupCurrentVersion asks the running PayRam which version it is (its API,
-// or its image label). "" when it cannot be told; the release checks that
-// need it are then skipped, as for an updater that never knew it.
+// or its image label). "" when it cannot be told; a dashboard update is then
+// refused (see planWithPolicy).
 func (s *Server) lookupCurrentVersion(ctx context.Context) string {
 	if s.versionLookup != nil {
 		return s.versionLookup(ctx)
@@ -154,7 +155,7 @@ func (s *Server) lookupCurrentVersionWith(ctx context.Context, initVersion strin
 	}
 	version, err := s.runningVersion(ctx, initVersion)
 	if err != nil {
-		logger.Warnf("Server", "lookupCurrentVersion", "Could not tell which version PayRam runs (%v); the breakpoint and downgrade checks are skipped for this request", err)
+		logger.Warnf("Server", "lookupCurrentVersion", "Could not tell which version PayRam runs (%v); a dashboard update is refused until it can", err)
 		return ""
 	}
 	return version
@@ -164,14 +165,22 @@ func (s *Server) lookupCurrentVersionWith(ctx context.Context, initVersion strin
 // its image label. It has its own time budget (the policy fetch before it
 // has another).
 func (s *Server) runningVersion(ctx context.Context, initVersion string) (string, error) {
-	lookupCtx, cancel := context.WithTimeout(ctx, time.Duration(s.config.FetchTimeoutSeconds)*time.Second)
+	timeout := time.Duration(s.config.FetchTimeoutSeconds) * time.Second
+	lookupCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	containerName, err := s.discoverContainerName(lookupCtx)
 	if err != nil {
 		return "", err
 	}
 	version, _, err := s.resolveCoreVersion(lookupCtx, containerName, initVersion)
-	return version, err
+	if err != nil {
+		// Its own time: a PayRam that hangs must not use up the time to read
+		// its label, or an update that is allowed is refused.
+		labelCtx, cancelLabel := context.WithTimeout(ctx, timeout)
+		defer cancelLabel()
+		return corecompat.VersionFromLabels(labelCtx, s.config.DockerBin, containerName)
+	}
+	return version, nil
 }
 
 // maxRequestBody bounds a plan/run request body; both are a few fields.

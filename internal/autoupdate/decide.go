@@ -53,8 +53,8 @@ const (
 )
 
 // retryable are the failures that end before PayRam changes and can pass on
-// their own. Every other failure, one this list does not know included, waits
-// for a person.
+// their own. Every other failure (but see interruptedBeforeSwitch), one this
+// list does not know included, waits for a person.
 var retryable = map[string]bool{
 	"DOCKER_PULL_FAILED":         true,
 	"DOCKER_DAEMON_DOWN":         true,
@@ -76,6 +76,21 @@ var retryable = map[string]bool{
 	"DOCKER_ERROR":         true,
 	"SUPERVISORCTL_FAILED": true,
 	"STATE_SAVE_FAILED":    true,
+}
+
+// changedNothing reports whether a failed update ended before PayRam changed,
+// for a reason that can pass on its own.
+func changedNothing(job *jobs.Job) bool {
+	return retryable[job.FailureCode] || interruptedBeforeSwitch(job)
+}
+
+// interruptedBeforeSwitch reports whether the updater stopped (restart, crash,
+// reboot) before the switch began, in the backup for example. After it, the
+// repair ends the job with a code that says where PayRam is, and
+// UPGRADE_INTERRUPTED is only its CauseCode. A job without a Source comes from
+// an updater that did not note how far it got.
+func interruptedBeforeSwitch(job *jobs.Job) bool {
+	return job.FailureCode == jobs.FailureUpgradeInterrupted && job.CauseCode == "" && job.Source != ""
 }
 
 // needsPerson are the failures after which PayRam may be down, half updated or
@@ -221,7 +236,17 @@ func Decide(in Input) Decision {
 			d.InstallAt = retryAt
 		}
 		d.Status = StatusRetryScheduled
-		d.Reason = fmt.Sprintf("The update to %s failed and PayRam still runs %s. It is tried once more.", target, in.CurrentVersion)
+		interrupted := interruptedBeforeSwitch(last)
+		happened := fmt.Sprintf("failed and PayRam still runs %s", in.CurrentVersion)
+		switch {
+		case last.FinishedAStep() && interrupted:
+			happened = fmt.Sprintf("was interrupted after its first step, so PayRam runs %s now", in.CurrentVersion)
+		case last.FinishedAStep():
+			happened = fmt.Sprintf("failed after its first step, so PayRam runs %s now", in.CurrentVersion)
+		case interrupted:
+			happened = fmt.Sprintf("was interrupted before anything was changed, and PayRam still runs %s", in.CurrentVersion)
+		}
+		d.Reason = fmt.Sprintf("The update to %s %s. It is tried once more.", target, happened)
 	}
 
 	if !in.Now.Before(d.InstallAt) {
